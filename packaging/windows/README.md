@@ -71,28 +71,62 @@ installs.
 5. Verify Authenticode on the MSI, `cdm.exe`, `cdm-gui.exe`, and
    `cdm_native_host.exe`.
 
-## Building the Phase 1 targets
+## Testing Phase 1 on a Windows x64 machine
 
-Use an x64 Visual Studio developer shell with clang-cl, the Windows SDK, CMake,
-Ninja, Python 3, Node, and the stable x86_64-pc-windows-msvc Rust toolchain.
-Set `VCPKG_ROOT` to a bootstrapped vcpkg checkout at the commit in the
-local `vcpkg.json` manifest. From the repository root run
+Use **Developer PowerShell for Visual Studio 2022** configured for x64. Install
+the Desktop development with C++ workload, the Windows SDK, clang-cl and
+CMake/Ninja tools for Windows. Have Git, Python 3, Node.js and the stable
+x86_64-pc-windows-msvc Rust toolchain on PATH. WiX is only needed for packaging.
+
+After pushing the port branch from Linux, clone it on Windows:
+
+```powershell
+git clone --branch port/windows https://github.com/opu-hossain/cdm.git
+cd cdm
+```
+
+For the first build, set up a dedicated vcpkg checkout. These commands read
+the dependency baseline from the repository and persist the checkout under
+your user profile:
+
+```powershell
+$env:VCPKG_ROOT = Join-Path $env:LOCALAPPDATA 'cdm-tools/vcpkg'
+$baseline = (Get-Content -Raw packaging/windows/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+git init -q $env:VCPKG_ROOT
+git -C $env:VCPKG_ROOT fetch --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+git -C $env:VCPKG_ROOT checkout --detach FETCH_HEAD
+& "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+```
+
+In a new developer shell, set `VCPKG_ROOT` to that same path again.
+From the cdm repository root, configure once and run the fast checks:
 
 ```powershell
 cmake --preset windows-x64
-cmake --build --preset windows-x64
-ctest --preset windows-x64 --verbose
-.\build-windows-x64\cdm-gui.exe --ipc-version
+cmake --build --preset windows-x64-core-check
+ctest --preset windows-x64
 ```
 
-The foundation builds the production segmenter and vendored parsers, both
-browser bundles and the locked Rust client. The C test exercises 64-bit range
-planning, C11 atomics, parsing and the dependency DLLs, including curl's
-Schannel backend. CI also launches the staged client and waits for its CDM
-window. The daemon, CLI, browser host and installer have later native gates.
-Linux retains the Criterion tests, GNU linker-wrap tests and PTY-based
-daemon integration fixtures. Their Windows behavioral coverage is assigned
-to the runtime phases in the [port plan](../../docs/superpowers/plans/2026-12-12-windows-port.md).
+Expect three passing tests with Node installed: the C foundation executable
+(range planning, atomics, parsers and dependency DLLs) and two browser tests.
+For the full Phase 1 desktop check, reuse that build directory:
+
+```powershell
+cmake --build --preset windows-x64
+.\build-windows-x64\cdm-gui.exe --ipc-version
+.\build-windows-x64\cdm-gui.exe
+```
+
+Compare the printed number with `IPC_PROTOCOL_VERSION` in
+`src/platform/ipc_protocol.h` (currently 21). Confirm the CDM window opens
+and close it. The daemon, CLI and browser host are later milestones.
+
+For another revision, run `git pull --ff-only` on Windows and repeat the
+configure/build/test commands in the same checkout. To report a failure,
+include `git rev-parse --short HEAD`, the failed command and its first error.
+CTest writes its detailed output to
+`build-windows-x64/Testing/Temporary/LastTest.log`. Cargo build errors are
+in `build-windows-x64/cargo-gui.err`.
 
 ### Fast iteration from Linux
 
@@ -118,6 +152,4 @@ Look for `Format: COFF-x86-64`. The local tests exercise Linux libraries.
 Run native Windows tests when changing a Windows API or DLL boundary and at
 each phase gate. A persistent Windows PC or VM can use the same
 `windows-x64` preset above and retain its build directory, vcpkg packages
-and Cargo target directory between runs. For hosted checks, dispatch CI
-with `windows_only=true`. The workflow saves compiled vcpkg packages after
-configuration so a later GUI failure still leaves them available for reuse.
+and Cargo target directory between runs.

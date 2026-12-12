@@ -59,7 +59,8 @@
         "DOWNLOADMGR_FOUNDATION_ONLY": "ON",
         "BUILD_TESTING": "ON",
         "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
-      }
+      },
+      "description": "Native Phase 1 tests and desktop client on a Windows x64 developer machine."
     }
   ],
   "buildPresets": [
@@ -78,6 +79,15 @@
     {
       "name": "windows-x64",
       "configurePreset": "windows-x64"
+    },
+    {
+      "name": "windows-x64-core-check",
+      "displayName": "Build Phase 1 C tests and browser bundles",
+      "configurePreset": "windows-x64",
+      "targets": [
+        "test_foundation",
+        "browser_extension_bundle"
+      ]
     }
   ],
   "testPresets": [
@@ -90,6 +100,9 @@
       "configurePreset": "windows-x64",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
       }
     }
   ]

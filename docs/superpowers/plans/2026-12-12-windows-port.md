@@ -21,18 +21,18 @@
 - Keep queue, SQLite and scheduler ownership in the daemon. Retain the wire protocol, SQLite migrations, export JSON, media restart state and native-messaging contract. Handle incompatible absolute destinations in imported records explicitly.
 - Use UTF-8 in the core and existing serialized fields, UTF-16 at Windows OS boundaries, and 64-bit sizes and offsets. Reject unrepresentable values at entry, before reserving a file or accepting a job. Preserve `DOWNLOADMGR_ROOT` independently of config and DB locations.
 - Keep OS code behind C platform interfaces and Rust platform/transport modules. Use the repository’s GPUI skills and verification loop when changing the client. Keep optional runtime tools external.
-- For every phase, run the Linux build and full CTest suite. For Rust changes run `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test` inside `cdm-gui/`. Add each Windows gate to native CI when it can run unattended. Record interactive results against a specific build and Windows version.
+- For every phase, run the Linux build and full CTest suite. For Rust changes run `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test` inside `cdm-gui/`. Run the Windows gates on the dedicated Windows machine using the checked-in presets. Record interactive results against a specific build and Windows version.
 - Prioritize five failure cases across phases: a junction crossing the download root (2), a stalled subscriber during shutdown (3), a partial transfer larger than 4 GiB (4), a GUI process that starts but never displays the offer (6), and an upgrade interrupted while old binaries are open (7).
 
 ## Phase 1 — Native build and test foundation
 
-**Implementation status.** Branch `port/windows` adds the `windows-x64` preset, pinned vcpkg manifest, native CTest target, and a Windows CI job for the C components, browser bundles and staged GPUI executable. Local Linux verification passed all 74 runtime-suite entries and all three foundation-suite entries. The native Windows build, dependency load, protocol probe and visible-window checks await a Windows run. The recipe is in the [Windows build instructions](../../../packaging/windows/README.md).
+**Implementation status.** Branch `port/windows` adds the `windows-x64` preset, pinned vcpkg manifest, native CTest target and a fast build preset for the C components and browser bundles. The full preset also stages the GPUI executable for interactive testing. Local Linux verification passed all 74 runtime-suite entries and all three foundation-suite entries. The native Windows build, dependency load, protocol probe and visible-window checks await a Windows run. The recipe is in the [Windows build instructions](../../../packaging/windows/README.md).
 
-- [ ] Add a Windows configure/build/test preset and runner in `CMakePresets.json` and `.github/workflows/ci.yml`. Split OS dependency discovery, install rules and target source lists in `CMakeLists.txt`. Resolve curl ≥7.60, SQLite ≥3.24, libxml2 ≥2.9 and OpenSSL Crypto through CMake targets. Check curl DLL import definitions and TLS trust. Retain Python extension bundling and run the Node tests.
+- [ ] Add Windows configure/build/test presets in `CMakePresets.json` for a dedicated x64 Windows machine. Split OS dependency discovery, install rules and target source lists in `CMakeLists.txt`. Resolve curl ≥7.60, SQLite ≥3.24, libxml2 ≥2.9 and OpenSSL Crypto through CMake targets. Check curl DLL import definitions and TLS trust. Retain Python extension bundling and run the Node tests.
 - [ ] Compile the vendored parsers and a shared component such as the segmenter with C11 atomics and the selected CRT. Build a Windows CTest lane with working assertions. Classify Criterion suites, GNU linker wraps in `tests/CMakeLists.txt`, and Python PTY/Unix socket fixtures. Use native test drivers or injected dependencies where the originals cannot run. Track each behavioral replacement in the owning phase.
 - [ ] Probe the locked GPUI dependency and toolchain with a release client build and `cdm-gui.exe --ipc-version`. Fix executable staging in `cmake/BuildRustGui.cmake` and its CMake caller. Exercise an actual GPUI window on the target desktop early enough to change toolchain decisions.
 
-**Exit.** A clean Windows runner configures with testing on, builds named production components, executes their tests and validates extension bundles. Record compiler, dependency baseline, Rust toolchain and GPUI probe results. Give later phases explicit build targets for incomplete subsystems.
+**Exit.** A fresh checkout on the Windows machine configures with testing on, builds named production components, executes their tests and validates extension bundles. Record compiler, dependency baseline, Rust toolchain and GPUI probe results. Give later phases explicit build targets for incomplete subsystems.
 
 ## Phase 2 — Files, paths, process launch and local state
 
@@ -88,4 +88,4 @@ The desktop work can begin after phase 3. Full media-offer acceptance needs phas
 
 ## First implementation increment
 
-Open the Windows CI/preset change from phase 1 with a small native CTest target, a locked GPUI probe and the existing Linux jobs. Its result should identify the first real compiler or dependency failure and establish a repeatable Windows test command before the daemon extraction begins.
+Run the Phase 1 presets from a fresh checkout on the Windows machine, starting with the native CTest target and then the locked GPUI probe. Its result should identify the first real compiler or dependency failure and establish a repeatable Windows test command before the daemon extraction begins.
