@@ -93,3 +93,31 @@ window. The daemon, CLI, browser host and installer have later native gates.
 Linux retains the Criterion tests, GNU linker-wrap tests and PTY-based
 daemon integration fixtures. Their Windows behavioral coverage is assigned
 to the runtime phases in the [port plan](../../docs/superpowers/plans/2026-12-12-windows-port.md).
+
+### Fast iteration from Linux
+
+Use the same foundation test target locally for changes to shared C code and
+the extensions. Configure once and reuse the build directory between edits.
+
+```sh
+cmake -S . -B build-foundation -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOWNLOADMGR_FOUNDATION_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-foundation
+ctest --test-dir build-foundation --output-on-failure
+```
+
+For a quick Windows compiler check of the production segmenter, run the
+following from the same checkout. This source uses compiler-provided headers,
+so clang-cl can compile it on Linux without installing the Windows SDK.
+
+```sh
+clang-cl --target=x86_64-pc-windows-msvc /nologo /std:c11 /W4 /WX /c src/engine/segmenter.c /Fobuild-foundation/segmenter-win64.obj
+llvm-readobj --file-headers build-foundation/segmenter-win64.obj
+```
+
+Look for `Format: COFF-x86-64`. The local tests exercise Linux libraries.
+Run native Windows tests when changing a Windows API or DLL boundary and at
+each phase gate. A persistent Windows PC or VM can use the same
+`windows-x64` preset above and retain its build directory, vcpkg packages
+and Cargo target directory between runs. For hosted checks, dispatch CI
+with `windows_only=true`. The workflow saves compiled vcpkg packages after
+configuration so a later GUI failure still leaves them available for reuse.

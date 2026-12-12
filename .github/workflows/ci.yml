@@ -241,6 +241,8 @@ jobs:
     name: Windows x64 foundation
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/build-vcpkg-cache
     steps:
       - uses: actions/checkout@v7
       - uses: ilammy/msvc-dev-cmd@v1
@@ -269,10 +271,27 @@ jobs:
           & "$root/bootstrap-vcpkg.bat" -disableMetrics
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "CDM_MSVC_VERSION=$env:VCToolsVersion" >> $env:GITHUB_ENV
           clang-cl --version
           rustc --version --verbose
 
-      - run: cmake --preset windows-x64
+      - name: Restore compiled Windows dependencies
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: windows-2022-x64-vcpkg-${{ env.CDM_MSVC_VERSION }}-${{ hashFiles('packaging/windows/vcpkg.json') }}
+      - name: Configure Windows foundation
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          cmake --preset windows-x64
+      - name: Save compiled Windows dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
       - run: cmake --build --preset windows-x64 --target test_foundation browser_extension_bundle
       - run: ctest --preset windows-x64 --verbose --no-tests=error
       - run: cmake --build --preset windows-x64 --target cdm_gui
