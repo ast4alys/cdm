@@ -1013,9 +1013,8 @@ fn timestamp_utc(seconds: libc::time_t, millis: u32) -> String {
 fn timestamp_windows() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    use windows_sys::Win32::System::Time::{
-        GetTimeZoneInformation, TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_INFORMATION,
-    };
+    use windows_sys::Win32::System::SystemServices::TIME_ZONE_ID_DAYLIGHT;
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
     let mut now: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe {
