@@ -1,0 +1,91 @@
+# Native Windows port implementation plan
+
+**Goal.** Ship cdm for standard-user Windows desktops while continuing to ship Linux from the same tree. The first usable milestone is a CLI download that survives a daemon restart. The release milestone adds the desktop, browser offers, media, and a tested upgrade path.
+
+**Basis.** Source review at `a7070b4`, read alongside [the original platform design](../../platform-port.md) and [the GUI boundaries](../../ui/cross-platform.md). This is a proposed execution order. Native builds, interactive checks, and installer trials are future gates. The existing Linux build directory listed 74 CTest entries during review. That is a discovery count only.
+
+**Proposed first target.** Windows 11 x64, local NTFS, a per-user background daemon, and the existing per-user WiX MSI design. Start with clang-cl, Ninja, Windows SDK, an MSVC-compatible x64 dependency set from a pinned vcpkg baseline, and the Rust MSVC target. Confirm the combination in phase 1 before committing to a compiler support promise. Qualify ARM64 separately before advertising its artifacts. Defer portable ZIP distribution until its update and recovery gate passes. Windows 10, network destinations, and other filesystems need their own qualification if product scope expands.
+
+## Findings that change the old plan
+
+| Area | Current tree | Consequence |
+|---|---|---|
+| Build and tests | `CMakeLists.txt` requires pkg-config/libnotify and builds engine, update and platform sources together in `downloadmgr_core`. All presets select Unix Makefiles. The Rust staging paths omit the executable suffix. The workflows use Ubuntu. | A CLI-only switch for Rust still compiles the POSIX update and media code. Start with real library components and native tests, then assemble the production entry point. |
+| OS primitives | `src/platform/thread.c`, `bandwidth.c`, `secrets.c`, and `daemon_autostart.c` have Windows paths, including Credential Manager and the HKCU Run key. `file_io.c` uses ANSI APIs and lacks the Windows directory-creation implementation. `diskspace.c` returns false on Windows. `paths.c` selects AppData but creates parents using POSIX conventions. | Reuse and test each implementation. Config, queue destination validation, file creation and quarantine must agree on the same resolved path. |
+| Daemon and protocol | `ipc_socket.h` exposes integer descriptors and POSIX PID types. `ipc_socket.c` combines connection management, parsing, dispatch and event subscriptions. `ipc_protocol.h` defines v21, a 32,768-byte frame ceiling and 1,024-byte path fields. Rust decodes native-layout payloads and command-specific replies. | Extract transport before changing the event loop. A named pipe must pass the existing byte-level fixtures for both clients. |
+| Clients and media | Rust uses the unsupported transport on Windows. Open/reveal and storage enumeration have fallback implementations. GUI default destinations and config validation still consult HOME. Windows popup spawn reports process creation, while the Unix path waits for the GUI to signal readiness. `engine_runner.c` dispatches native media and rejects the legacy site-grab flag. | Test the real offer window and native YouTube transfer path. Preserve legacy records and their current behavior. |
+| Packaging and updates | WiX, winget templates, install-source detection, a restart helper branch and Win32 activation primitives exist. `src/update/apply.c` stages tar/gzip, while the Windows selector prefers ZIP. The MSI script encodes RCs in the fourth version field, which Windows Installer ignores for upgrades. | Treat MSI upgrades and portable self-update as distinct deliverables. Test RC-to-stable ordering before distributing preview installers. [Windows Installer ProductVersion](https://learn.microsoft.com/en-us/windows/win32/msi/productversion) |
+
+## Shared contracts and verification
+
+- Keep queue, SQLite and scheduler ownership in the daemon. Retain the wire protocol, SQLite migrations, export JSON, media restart state and native-messaging contract. Handle incompatible absolute destinations in imported records explicitly.
+- Use UTF-8 in the core and existing serialized fields, UTF-16 at Windows OS boundaries, and 64-bit sizes and offsets. Reject unrepresentable values at entry, before reserving a file or accepting a job. Preserve `DOWNLOADMGR_ROOT` independently of config and DB locations.
+- Keep OS code behind C platform interfaces and Rust platform/transport modules. Use the repository’s GPUI skills and verification loop when changing the client. Keep optional runtime tools external.
+- For every phase, run the Linux build and full CTest suite. For Rust changes run `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test` inside `cdm-gui/`. Add each Windows gate to native CI when it can run unattended. Record interactive results against a specific build and Windows version.
+- Prioritize five failure cases across phases: a junction crossing the download root (2), a stalled subscriber during shutdown (3), a partial transfer larger than 4 GiB (4), a GUI process that starts but never displays the offer (6), and an upgrade interrupted while old binaries are open (7).
+
+## Phase 1 — Native build and test foundation
+
+**Implementation status.** Branch `port/windows` adds the `windows-x64` preset, pinned vcpkg manifest, native CTest target, and a Windows CI job for the C components, browser bundles and staged GPUI executable. Local Linux verification passed all 74 runtime-suite entries and all three foundation-suite entries. The native Windows build, dependency load, protocol probe and visible-window checks await a Windows run. The recipe is in the [Windows build instructions](../../../packaging/windows/README.md).
+
+- [ ] Add a Windows configure/build/test preset and runner in `CMakePresets.json` and `.github/workflows/ci.yml`. Split OS dependency discovery, install rules and target source lists in `CMakeLists.txt`. Resolve curl ≥7.60, SQLite ≥3.24, libxml2 ≥2.9 and OpenSSL Crypto through CMake targets. Check curl DLL import definitions and TLS trust. Retain Python extension bundling and run the Node tests.
+- [ ] Compile the vendored parsers and a shared component such as the segmenter with C11 atomics and the selected CRT. Build a Windows CTest lane with working assertions. Classify Criterion suites, GNU linker wraps in `tests/CMakeLists.txt`, and Python PTY/Unix socket fixtures. Use native test drivers or injected dependencies where the originals cannot run. Track each behavioral replacement in the owning phase.
+- [ ] Probe the locked GPUI dependency and toolchain with a release client build and `cdm-gui.exe --ipc-version`. Fix executable staging in `cmake/BuildRustGui.cmake` and its CMake caller. Exercise an actual GPUI window on the target desktop early enough to change toolchain decisions.
+
+**Exit.** A clean Windows runner configures with testing on, builds named production components, executes their tests and validates extension bundles. Record compiler, dependency baseline, Rust toolchain and GPUI probe results. Give later phases explicit build targets for incomplete subsystems.
+
+## Phase 2 — Files, paths, process launch and local state
+
+- [ ] Complete `src/platform/{paths,file_io,diskspace,thread,spawn}.c`. Cover user profile and Downloads resolution, Unicode command-line arguments, executable discovery, time, directory creation, exclusive reservation, positioned writes, durable replacement and free space. Keep file, IPC and child-process handles distinct. Centralize wide-character process creation, argument quoting, inherited handle allowlists, deadlines, exit status and child-tree cleanup.
+- [ ] Route destination and import checks in `src/utils/{path,config}.c`, `src/core/queue_manager.c` and `src/persistence/export.c` through one Windows root policy. Check actual parent/target identity at file operations. Specify behavior for junctions, case folding, reserved names, alternate streams, UNC and drive-relative input. Reject unsupported namespaces explicitly.
+- [ ] Exercise SQLite open/migrate/reopen, config replacement, log creation/rotation and Credential Manager round trips through the existing persistence and platform interfaces. Respect `CDM_*_HOME` overrides and portable markers. Use isolated test directories and test credentials.
+
+**Exit.** Tests in the style of `test_file_io`, `test_platform_paths`, `test_spawn` and `test_db` pass under a Unicode profile path with spaces. Concurrent writes past 4 GiB land at the expected offsets. Collision, locked file, root escape, child timeout and excessive UTF-8 path length leave user files intact.
+
+## Phase 3 — Same-user daemon, IPC and CLI lifecycle
+
+- [ ] Extract transport operations from `src/platform/ipc_socket.{c,h}` with the Unix backend passing existing tests first. Retain shared handlers and the 16-client limit. Add an opaque connection type, bounded reads/writes, disconnect, shutdown wakeup and a separate singleton owner.
+- [ ] Implement a SID-scoped local named pipe and mutex with explicit access control, remote-client rejection, bounded overlapped I/O and cancellation. Verify endpoint ownership on connection. Match singleton scope to the per-user DB across concurrent login sessions. The default pipe descriptor grants broader read access. [Microsoft named-pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+- [ ] Port foreground/detached lifecycle, graceful stop, restart, CLI signal/TTY assumptions and PID reporting through `src/{main.c,daemon/daemon.c,cli/cli.c}`. Make status, doctor, log and config commands report native paths and process state. Keep local version/protocol queries usable before daemon startup.
+- [ ] Add native equivalents of `test_daemon_lifecycle.py`, `test_ipc_socket.c` and protocol-sync coverage. Compare C bytes against Rust fixtures, including padding/offsets, partial headers, unframed replies, malformed lengths, legacy HELLO and event interleaving. Use a real Windows subprocess fixture with private state and deterministic startup/teardown.
+
+**Exit.** The production CLI starts one daemon on demand, lists the empty queue, serves independent clients, stops cleanly and reopens the DB. Race two launches, stall a subscriber and stop during pending I/O. Test two standard-user accounts for isolation.
+
+## Phase 4 — HTTP and persistence milestone
+
+- [ ] Connect `src/core/{scheduler,queue_manager}.c`, `src/engine/{segmenter,worker_pool,engine_runner,finalize}.c`, curl, DB and CLI to the verified file/process interfaces. Include per-queue scheduling, bandwidth limits, retries, duplicate detection and cancellation. Check all file-offset conversions for Windows type widths.
+- [ ] Run a loopback HTTP fixture through the real CLI. Add, pause, shut down, restart, resume and compare the completed hash. Cover servers with and without ranges, incorrect ranges, zero-byte responses, filename collisions, interrupted transfers and disk-full errors. Exercise batch, history, import/export and older DB fixtures.
+- [ ] Port configured scanner execution and collision-safe quarantine for primary and companion outputs. An error, timeout or locked output must surface a truthful terminal state. Verify headers and credentials stay out of logs and exports.
+
+**Exit — CLI alpha.** A standard user completes a segmented HTTP download across a restart with matching bytes and one history entry. Repeat with offsets beyond 4 GiB using a bounded fixture. An unsuccessful scan cannot produce a successful completion event.
+
+## Phase 5 — Native media and external tools
+
+- [ ] Replace private staging, locks, restart journals and final publication in `src/engine/{hls,dash,youtube_download,youtube_transfer}.c` using the phase 2 primitives. Preserve `youtube_sabr.c` decoding and the current browser-context recovery semantics.
+- [ ] Finish `spawn.c` ffmpeg probe, remux, merging and queue post-actions. Use the configured executable and shell-free argument vector. Map supported desktop/power actions to their Windows equivalents and surface denial. Preserve existing missing-tool behavior and cleanup after pause, cancel and timeout.
+- [ ] Adapt the HLS/DASH localhost drivers and YouTube/SABR fixtures for Windows. Exercise simultaneous jobs, restart with partial staging, missing ffmpeg, audio/video companions and scanner rejection. Test the existing disabled-site-grab result for legacy rows.
+
+**Exit.** Native fixtures reproduce the Linux output and recovery behavior. No canceled job leaves a helper running or overwrites another job’s output.
+
+## Phase 6 — Desktop, browser offers and login integration
+
+The desktop work can begin after phase 3. Full media-offer acceptance needs phase 5.
+
+- [ ] Implement Rust pipe transport in `cdm-gui/src/ipc/transport/`; adapt sibling discovery in `daemon.rs` and shared destination policy used by `config.rs` and `model.rs`. Complete Windows open/reveal, volume enumeration and offer readiness in `platform.rs`. Retain bundled fonts, GPUI asset setup and thin views. Verify normal launch and event reconnection with a running daemon.
+- [ ] Complete binary stdio, concurrent stdin/daemon events, protocol probe, offer-window readiness timeout and absolute sibling discovery in `src/native_host/{main_host,browser_install}.c` and `spawn.c`. Write per-user registry registrations and browser-specific manifests. Start real-browser qualification with Chrome and Firefox, then verify each additional advertised Chromium-family browser. Keep the four-byte prefix, 1 MiB application limit and both extension implementations in sync. [Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) · [Firefox native messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
+- [ ] Verify the existing HKCU login toggle. Add the Windows tray and notification adapters behind `tray.h` and `src/utils/notify.c`. Let the per-user daemon own tray lifetime and dispatch actions on its existing owner thread. Verify startup opt-in, Explorer restart, notification denial and operation with the GUI closed.
+
+**Exit — desktop beta.** On an interactive desktop, open the app from its installed path, add and reveal a download, and use tray pause/resume/quit. From each supported browser run capture → offer → confirm/dismiss → progress. Verify host disconnect, expired offers, mismatched GUI protocol, and GUI launch without a ready signal. Check headless GPUI interactions and manually check DPI, keyboard shortcuts and theme.
+
+## Phase 7 — Installation, updates and release qualification
+
+- [ ] Stage `cdm.exe`, `cdm_native_host.exe`, `cdm-gui.exe`, dependency DLLs, extension assets and licenses. Exercise `packaging/windows/{cdm.wxs,build-msi.ps1,winget/}` on a clean standard-user machine outside the build environment. Derive a monotonically ordered MSI version in `scripts/version.py` with RC-to-RC, RC-to-stable and patch upgrade tests. Verify MSI product identity and hashes against the generated winget manifests.
+- [ ] Test the documented MSI install-source marker and management policy. Check signed-manifest discovery, verified download behavior and refusal to self-replace managed or unknown installs. Sign staged executables before the MSI, verify signatures, upgrade with the daemon running, and uninstall only owned integrations. Preserve downloads, DB and user config across upgrade.
+- [ ] Qualify portable ZIP as a separate channel. Port `src/update/{checker,state,apply,helper}.c`, complete safe ZIP staging and reconcile portable state placement with versioned executable directories. Review the ANSI calls and directory-link fallback in `src/platform/update_windows.c`. Require a recoverable activation mechanism for a standard user with Developer Mode off. Test bad signature, interrupted swap, open files, relaunch and rollback before emitting ZIP assets.
+- [ ] Wire qualified artifacts only into `.github/workflows/{package-checks,release}.yml`, `scripts/gen-update-manifest.py` and release signing/checksum jobs. Update README, download site, browser setup and release checklist with the verified OS, architecture, channels and limitations. Run native ARM64 gates before publishing its winget entry or feed assets.
+
+**Exit — supported release.** Archive results for clean install, running upgrade, RC-to-stable, uninstall, real browser handoff and a second user. Verify Authenticode on the MSI and all three executables, validate winget metadata, and install the exact signed artifact on a clean machine. Publish the MSI when its gates pass. Publish portable ZIP only after independent update and rollback acceptance.
+
+## First implementation increment
+
+Open the Windows CI/preset change from phase 1 with a small native CTest target, a locked GPUI probe and the existing Linux jobs. Its result should identify the first real compiler or dependency failure and establish a repeatable Windows test command before the daemon extraction begins.

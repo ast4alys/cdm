@@ -1,0 +1,26 @@
+# These targets also build on Linux for local testing of the foundation lane.
+find_package(CURL 7.60 REQUIRED)
+find_package(SQLite3 3.24 REQUIRED)
+find_package(LibXml2 2.9 REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+
+if(WIN32)
+    target_compile_definitions(cdm_vendor PUBLIC CJSON_HIDE_SYMBOLS)
+endif()
+add_library(cdm_segmenter STATIC src/engine/segmenter.c)
+target_include_directories(cdm_segmenter PUBLIC src/engine)
+downloadmgr_enable_warnings(cdm_segmenter)
+
+if(BUILD_TESTING)
+    if(TARGET SQLite3::SQLite3)
+        set(sqlite_target SQLite3::SQLite3)
+    else()
+        set(sqlite_target SQLite::SQLite3)
+    endif()
+    add_executable(test_foundation tests/test_foundation.c)
+    downloadmgr_enable_warnings(test_foundation)
+    target_link_libraries(test_foundation PRIVATE cdm_segmenter cdm_vendor
+        CURL::libcurl ${sqlite_target} LibXml2::LibXml2 OpenSSL::Crypto)
+    add_test(NAME test_foundation COMMAND test_foundation)
+    include(${PROJECT_SOURCE_DIR}/cmake/BrowserTests.cmake)
+endif()

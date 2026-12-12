@@ -230,3 +230,67 @@ jobs:
             done
             exit 1
           fi
+
+  windows-foundation:
+    name: Windows x64 foundation
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: cdm-gui
+          cache-bin: false
+
+      - name: Bootstrap the pinned vcpkg checkout
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content -Raw packaging/windows/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          $root = Join-Path $env:RUNNER_TEMP vcpkg
+          git init -q $root
+          git -C $root fetch --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $root checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$root/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          clang-cl --version
+          rustc --version --verbose
+
+      - run: cmake --preset windows-x64
+      - run: cmake --build --preset windows-x64 --target test_foundation browser_extension_bundle
+      - run: ctest --preset windows-x64 --verbose --no-tests=error
+      - run: cmake --build --preset windows-x64 --target cdm_gui
+
+      - name: Probe staged GUI protocol and native window
+        shell: pwsh
+        run: |
+          $gui = Resolve-Path build-windows-x64/cdm-gui.exe
+          $header = Get-Content -Raw src/platform/ipc_protocol.h
+          $expected = [regex]::Match($header, '(?m)^#define IPC_PROTOCOL_VERSION (\d+)').Groups[1].Value
+          $actual = & $gui --ipc-version
+          if ($LASTEXITCODE -ne 0 -or !$expected -or "$actual" -ne $expected) {
+            throw "GUI protocol '$actual' differs from '$expected'"
+          }
+          $app = Start-Process -FilePath $gui -PassThru -NoNewWindow
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            do {
+              $app.Refresh()
+              if ($app.HasExited) { throw "GUI exited with code $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -eq 'CDM') { break }
+              Start-Sleep -Milliseconds 250
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($app.MainWindowTitle -ne 'CDM') { throw "CDM window did not appear" }
+          } finally {
+            if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          }

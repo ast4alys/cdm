@@ -70,3 +70,26 @@ installs.
    waits for the daemon, swaps the version, and relaunches.
 5. Verify Authenticode on the MSI, `cdm.exe`, `cdm-gui.exe`, and
    `cdm_native_host.exe`.
+
+## Building the Phase 1 targets
+
+Use an x64 Visual Studio developer shell with clang-cl, the Windows SDK, CMake,
+Ninja, Python 3, Node, and the stable x86_64-pc-windows-msvc Rust toolchain.
+Set `VCPKG_ROOT` to a bootstrapped vcpkg checkout at the commit in the
+local `vcpkg.json` manifest. From the repository root run
+
+```powershell
+cmake --preset windows-x64
+cmake --build --preset windows-x64
+ctest --preset windows-x64 --verbose
+.\build-windows-x64\cdm-gui.exe --ipc-version
+```
+
+The foundation builds the production segmenter and vendored parsers, both
+browser bundles and the locked Rust client. The C test exercises 64-bit range
+planning, C11 atomics, parsing and the dependency DLLs, including curl's
+Schannel backend. CI also launches the staged client and waits for its CDM
+window. The daemon, CLI, browser host and installer have later native gates.
+Linux retains the Criterion tests, GNU linker-wrap tests and PTY-based
+daemon integration fixtures. Their Windows behavioral coverage is assigned
+to the runtime phases in the [port plan](../../docs/superpowers/plans/2026-12-12-windows-port.md).

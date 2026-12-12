@@ -43,6 +43,23 @@
         "DOWNLOADMGR_REPRODUCIBLE_BUILD": "ON"
       },
       "generator": "Unix Makefiles"
+    },
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x64 port foundation",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-windows-x64",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-cl",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_MANIFEST_MODE": "ON",
+        "VCPKG_MANIFEST_DIR": "${sourceDir}/packaging/windows",
+        "DOWNLOADMGR_FOUNDATION_ONLY": "ON",
+        "BUILD_TESTING": "ON",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -57,12 +74,23 @@
     {
       "name": "package",
       "configurePreset": "package"
+    },
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64"
     }
   ],
   "testPresets": [
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

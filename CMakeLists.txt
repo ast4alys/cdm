@@ -76,6 +76,36 @@ set(FETCHCONTENT_QUIET OFF)
 
 include(FetchContent)
 
+option(DOWNLOADMGR_FOUNDATION_ONLY "Build portable components and their tests" ${WIN32})
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT DOWNLOADMGR_FOUNDATION_ONLY)
+    # Run before any install rule, including the Rust GUI install.
+    install(CODE "
+        if(NOT EXISTS \"$<TARGET_FILE:cdm>\")
+            message(FATAL_ERROR \"Build cdm before installing it.\")
+        endif()
+    ")
+    set(CDM_STOP_DAEMON_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stop-installed-daemon.py")
+    configure_file(cmake/StopInstalledDaemon.cmake.in
+                   StopInstalledDaemon.cmake @ONLY)
+    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/StopInstalledDaemon.cmake")
+endif()
+
+# Vendor (third‑party) static library
+add_library(cdm_vendor STATIC
+    src/vendor/cJSON.c
+    src/vendor/tomlc17.c
+)
+target_include_directories(cdm_vendor PUBLIC src/vendor)
+
+include(cmake/ClientAssets.cmake)
+
+# Build the verified components first while the Windows runtime is being ported.
+if(DOWNLOADMGR_FOUNDATION_ONLY)
+    include(cmake/Foundation.cmake)
+    return()
+endif()
+
 # System dependencies (pkg-config)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBNOTIFY REQUIRED IMPORTED_TARGET libnotify)
@@ -143,13 +173,6 @@ message(STATUS "  library: ${SQLite3_LIBRARIES}")
 add_library(cdm_sqlite INTERFACE)
 target_include_directories(cdm_sqlite INTERFACE ${SQLite3_INCLUDE_DIRS})
 target_link_libraries(cdm_sqlite INTERFACE ${SQLite3_LIBRARIES})
-
-# Vendor (third‑party) static library
-add_library(cdm_vendor STATIC
-    src/vendor/cJSON.c
-    src/vendor/tomlc17.c
-)
-target_include_directories(cdm_vendor PUBLIC src/vendor)
 
 # Project source groups
 set(PLATFORM_SOURCES
@@ -315,42 +338,6 @@ target_include_directories(cdm PRIVATE
 
 target_link_libraries(cdm PRIVATE downloadmgr_core)
 
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Run before any install rule, including the Rust GUI install.
-    install(CODE "
-        if(NOT EXISTS \"$<TARGET_FILE:cdm>\")
-            message(FATAL_ERROR \"Build cdm before installing it.\")
-        endif()
-    ")
-    set(CDM_STOP_DAEMON_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stop-installed-daemon.py")
-    configure_file(cmake/StopInstalledDaemon.cmake.in
-                   StopInstalledDaemon.cmake @ONLY)
-    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/StopInstalledDaemon.cmake")
-endif()
-
-# Rust/GPUI frontend. `cdm gui` execs a sibling `cdm-gui` binary; there is no
-# C desktop fallback. Keep this opt-in so the daemon/CLI-only build still works
-# without a cargo toolchain, and install `cdm-gui` separately when disabled.
-option(DOWNLOADMGR_BUILD_RUST_GUI
-       "Build the Rust/GPUI frontend (cdm-gui) with cargo" OFF)
-if(DOWNLOADMGR_BUILD_RUST_GUI)
-    find_program(CARGO_EXECUTABLE cargo REQUIRED)
-    set(CDM_GUI_BINARY "${CMAKE_CURRENT_BINARY_DIR}/cdm-gui")
-    add_custom_target(cdm_gui ALL
-        COMMAND "${CMAKE_COMMAND}"
-                "-DCARGO_EXECUTABLE=${CARGO_EXECUTABLE}"
-                "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/Cargo.toml"
-                "-DSOURCE_BINARY=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/target/release/cdm-gui"
-                "-DDESTINATION=${CDM_GUI_BINARY}"
-                "-DLOG_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildRustGui.cmake"
-        COMMENT "Building Rust/GPUI frontend (cdm-gui)"
-        VERBATIM
-    )
-    install(PROGRAMS "${CDM_GUI_BINARY}" DESTINATION ${CMAKE_INSTALL_BINDIR})
-endif()
-
 # Browser native host executable
 add_executable(cdm_native_host
     src/native_host/main_host.c
@@ -361,62 +348,6 @@ target_include_directories(cdm_native_host PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 target_link_libraries(cdm_native_host PRIVATE downloadmgr_core)
-
-add_custom_target(browser_extension_validate ALL
-    COMMAND "${CMAKE_COMMAND}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ValidateBrowserExtensions.cmake"
-    DEPENDS browser/chromium/manifest.json browser/chromium/service_worker.js
-            browser/firefox/manifest.json browser/firefox/background.js
-            browser/chromium/filters.js browser/firefox/filters.js
-            browser/chromium/options.js browser/firefox/options.js
-            browser/chromium/media_overlay.js browser/firefox/media_overlay.js
-            browser/chromium/youtube_probe.js browser/firefox/youtube_probe.js
-            browser/chromium/youtube_sabr_capture.js
-            browser/firefox/youtube_sabr_capture.js
-            browser/chromium/background.js browser/firefox/background.js
-            browser/chromium/media_manifest.js browser/firefox/media_manifest.js
-            browser/chromium/popup.html browser/firefox/popup.html
-            browser/chromium/popup.js browser/firefox/popup.js
-            browser/chromium/popup.css browser/firefox/popup.css
-    VERBATIM
-)
-
-set(_browser_bundle_dir "${CMAKE_CURRENT_BINARY_DIR}/browser")
-foreach(_browser IN ITEMS chromium firefox)
-    set(_browser_zip "${_browser_bundle_dir}/cdm-${_browser}.zip")
-    if(_browser STREQUAL "chromium")
-        set(_browser_script service_worker.js)
-    else()
-        set(_browser_script background.js)
-    endif()
-    add_custom_command(OUTPUT "${_browser_zip}"
-        COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BundleBrowserExtension.py"
-                "${CMAKE_CURRENT_SOURCE_DIR}/browser/${_browser}"
-                "${_browser_zip}"
-        DEPENDS browser/${_browser}/manifest.json
-                browser/${_browser}/${_browser_script}
-                browser/${_browser}/README.md
-                browser/${_browser}/options.html
-                browser/${_browser}/filters.js
-                browser/${_browser}/options.js
-                browser/${_browser}/media_overlay.js
-                browser/${_browser}/youtube_probe.js
-                browser/${_browser}/youtube_sabr_capture.js
-                browser/${_browser}/background.js
-                browser/${_browser}/media_manifest.js
-                browser/${_browser}/popup.html
-                browser/${_browser}/popup.js
-                browser/${_browser}/popup.css
-                cmake/BundleBrowserExtension.py
-        VERBATIM
-    )
-    list(APPEND _browser_bundles "${_browser_zip}")
-    install(DIRECTORY "browser/${_browser}"
-            DESTINATION "${CMAKE_INSTALL_DATADIR}/cdm/browser")
-endforeach()
-add_custom_target(browser_extension_bundle ALL DEPENDS ${_browser_bundles})
-add_dependencies(browser_extension_bundle browser_extension_validate)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
