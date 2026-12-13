@@ -107,8 +107,10 @@ cmake --build --preset windows-x64-core-check
 ctest --preset windows-x64
 ```
 
-Expect three passing tests with Node installed: the C foundation executable
-(range planning, atomics, parsers and dependency DLLs) and two browser tests.
+Expect four passing tests with Node installed. The C foundation executable
+checks range planning, atomics, parsers and dependency DLLs. The native
+disk-space test uses a Unicode directory and file, and two tests cover the
+browser extensions.
 For the full Phase 1 desktop check, reuse that build directory:
 
 ```powershell

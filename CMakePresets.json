@@ -86,6 +86,7 @@
       "configurePreset": "windows-x64",
       "targets": [
         "test_foundation",
+        "test_diskspace",
         "browser_extension_bundle"
       ]
     }
