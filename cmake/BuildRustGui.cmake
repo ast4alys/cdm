@@ -31,31 +31,22 @@ endfunction()
 cdm_strip_lto(CFLAGS)
 cdm_strip_lto(CXXFLAGS)
 
-function(cdm_run_cargo result_var)
-    execute_process(
-        COMMAND "${CARGO_EXECUTABLE}" build --release --locked
-                --manifest-path "${MANIFEST}"
-        RESULT_VARIABLE result
-        OUTPUT_FILE "${LOG_DIR}/cargo-gui.log"
-        ERROR_FILE "${LOG_DIR}/cargo-gui.err"
-    )
-    if(NOT result EQUAL 0)
-        message(STATUS "cargo build failed; output follows")
-        if(EXISTS "${LOG_DIR}/cargo-gui.err")
-            file(READ "${LOG_DIR}/cargo-gui.err" error_text)
-            message(STATUS "${error_text}")
-        endif()
-        if(EXISTS "${LOG_DIR}/cargo-gui.log")
-            file(READ "${LOG_DIR}/cargo-gui.log" output_text)
-            message(STATUS "${output_text}")
-        endif()
-    endif()
-    set(${result_var} "${result}" PARENT_SCOPE)
-endfunction()
-
-cdm_run_cargo(build_result)
-if(NOT build_result EQUAL 0)
-    message(FATAL_ERROR "Rust GUI build failed")
+execute_process(
+    COMMAND "${CARGO_EXECUTABLE}" build --release --locked
+            --manifest-path "${MANIFEST}"
+    COMMAND_ECHO STDOUT
+    RESULT_VARIABLE build_result
+    OUTPUT_VARIABLE cargo_stdout
+    ERROR_VARIABLE cargo_stderr
+    ECHO_OUTPUT_VARIABLE
+    ECHO_ERROR_VARIABLE
+    ENCODING UTF-8
+)
+file(WRITE "${LOG_DIR}/cargo-gui.log" "${cargo_stdout}")
+file(WRITE "${LOG_DIR}/cargo-gui.err" "${cargo_stderr}")
+if(NOT build_result STREQUAL "0")
+    message(FATAL_ERROR
+        "Rust GUI build failed (${build_result}). See ${LOG_DIR}/cargo-gui.err")
 endif()
 
 execute_process(

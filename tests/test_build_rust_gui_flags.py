@@ -26,6 +26,8 @@ def main() -> int:
         fake_cargo.write_text(
             "#!/bin/sh\n"
             f"printf '%s\\n%s\\n' \"$CFLAGS\" \"$CXXFLAGS\" > '{env_file}'\n"
+            "echo 'cargo stdout'\n"
+            "echo 'cargo progress' >&2\n"
             "exit 0\n"
         )
         fake_cargo.chmod(0o755)
@@ -59,6 +61,10 @@ def main() -> int:
         assert "-flto" not in cxxflags, cxxflags
         assert "-fno-plt" in cflags, cflags
         assert destination.read_bytes() == b"fake binary"
+        assert "cargo stdout" in result.stdout, result.stdout
+        assert "cargo progress" in result.stderr, result.stderr
+        assert (tmp / "cargo-gui.log").read_text() == "cargo stdout\n"
+        assert (tmp / "cargo-gui.err").read_text() == "cargo progress\n"
 
     return 0
 

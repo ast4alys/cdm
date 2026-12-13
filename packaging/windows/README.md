@@ -125,8 +125,22 @@ For another revision, run `git pull --ff-only` on Windows and repeat the
 configure/build/test commands in the same checkout. To report a failure,
 include `git rev-parse --short HEAD`, the failed command and its first error.
 CTest writes its detailed output to
-`build-windows-x64/Testing/Temporary/LastTest.log`. Cargo build errors are
-in `build-windows-x64/cargo-gui.err`.
+`build-windows-x64/Testing/Temporary/LastTest.log`. Cargo prints progress
+in the console and saves its output to `build-windows-x64/cargo-gui.log`
+and `build-windows-x64/cargo-gui.err` when the build exits.
+
+If Rust reports `E0786` with corrupt metadata for `sha1_smol` under the
+GUI's Cargo target directory, clean that dependency's release artifacts
+and rebuild the GUI from the repository root:
+
+```powershell
+cargo clean --manifest-path .\cdm-gui\Cargo.toml --release -p sha1_smol
+cmake --build --preset windows-x64 --target cdm_gui
+```
+
+If another crate's metadata is also corrupt, repeat the clean command
+without `-p sha1_smol` to regenerate the full Cargo release profile. The
+CMake build and vcpkg dependencies can be reused.
 
 ### Fast iteration from Linux
 
