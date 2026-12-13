@@ -11,6 +11,19 @@ fn main() {
     println!("cargo:rerun-if-changed=../.release.toml");
     println!("cargo:rerun-if-changed=../scripts/version.py");
 
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // GPUI imports TaskDialogIndirect, which requires Common Controls v6
+        // in the executable's activation context before main runs.
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
+             name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+             processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+        );
+    }
+
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let script = Path::new(&manifest).join("../scripts/version.py");
     let fallback = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_string());
