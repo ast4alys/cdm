@@ -15,8 +15,24 @@ extern "C" {
 
 #ifdef _WIN32
 #include <windows.h>
-typedef HANDLE FileHandle;
-#define INVALID_FILE_HANDLE INVALID_HANDLE_VALUE
+typedef struct WindowsDownloadFile *FileHandle;
+#define INVALID_FILE_HANDLE NULL
+
+/* Identity returned when a Windows download exclusively creates its output. */
+typedef struct {
+  uint64_t volume;
+  unsigned char id[16];
+} FileIdentity;
+
+/* Capture the identity at exclusive creation. Use it for later job mutations. */
+int file_download_reserve(const char *path, uint64_t size, FileIdentity *identity);
+FileHandle file_download_open_owned(const char *path, const FileIdentity *identity);
+int file_download_resize_owned(const char *path, uint64_t size,
+                               const FileIdentity *identity);
+int file_download_remove_owned(const char *path, const FileIdentity *identity);
+
+/* On failure, GetLastError distinguishes missing paths from open errors. */
+bool file_download_size(const char *path, uint64_t *size);
 #else
 typedef int FileHandle;
 #define INVALID_FILE_HANDLE (-1)
@@ -49,7 +65,11 @@ int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset);
  * it)
  */
 int file_preallocate(const char *path, uint64_t total_size);
-/** Resize a zero-length file previously claimed for a queued download. */
+/**
+ * Resize a zero-length file previously claimed for a queued download.
+ * Windows queue callers should use file_download_resize_owned to check the
+ * reservation's identity during the resize.
+ */
 int file_preallocate_reserved(const char *path, uint64_t total_size);
 
 /**

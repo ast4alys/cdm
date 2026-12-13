@@ -32,6 +32,7 @@ if(WIN32)
         src/core/scheduler.c
         src/persistence/db.c
         src/platform/curl_client.c
+        src/platform/download_file_windows.c
         src/platform/file_io.c
         src/platform/install_source.c
         src/platform/ipc_framing.c
@@ -55,7 +56,7 @@ if(WIN32)
     target_include_directories(cdm_windows_runtime PUBLIC src/platform
         PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(cdm_windows_runtime PRIVATE cdm_vendor CURL::libcurl
-        ${sqlite_target} LibXml2::LibXml2 OpenSSL::Crypto advapi32 bcrypt shell32)
+        ${sqlite_target} LibXml2::LibXml2 OpenSSL::Crypto advapi32 bcrypt ntdll shell32)
     downloadmgr_enable_warnings(cdm_windows_runtime)
     downloadmgr_enable_sanitizer(cdm_windows_runtime)
     target_compile_definitions(cdm_windows_runtime PRIVATE
@@ -93,11 +94,17 @@ if(BUILD_TESTING)
     if(WIN32)
         add_executable(test_diskspace
             tests/test_diskspace.c src/platform/diskspace.c src/platform/file_io.c
+            src/platform/download_file_windows.c
             src/platform/paths.c src/platform/spawn.c)
         target_include_directories(test_diskspace PRIVATE src/platform)
-        target_link_libraries(test_diskspace PRIVATE bcrypt)
+        target_link_libraries(test_diskspace PRIVATE bcrypt ntdll)
         downloadmgr_enable_warnings(test_diskspace)
         add_test(NAME test_diskspace COMMAND test_diskspace)
+        add_executable(test_file_io_windows tests/test_file_io_windows.c)
+        target_link_libraries(test_file_io_windows PRIVATE cdm_windows_runtime)
+        downloadmgr_enable_warnings(test_file_io_windows)
+        add_test(NAME test_file_io_windows COMMAND test_file_io_windows)
+        set_tests_properties(test_file_io_windows PROPERTIES TIMEOUT 20)
         add_executable(test_ipc_windows tests/test_ipc_windows.c)
         target_link_libraries(test_ipc_windows PRIVATE cdm_windows_runtime)
         downloadmgr_enable_warnings(test_ipc_windows)

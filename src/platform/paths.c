@@ -15,6 +15,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "file_io_windows.h"
 #else
 #include <unistd.h>
 #endif
@@ -205,6 +206,21 @@ void cdm_path_state_file(const char *name, char *out, size_t out_size) {
 }
 
 #ifdef _WIN32
+bool cdm_path_windows_download_root(char *out, size_t out_size) {
+  /* A configured but invalid override must not broaden the download root. */
+  SetLastError(ERROR_SUCCESS);
+  if (GetEnvironmentVariableW(L"DOWNLOADMGR_ROOT", NULL, 0) ||
+      GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+    return windows_env_dir(L"DOWNLOADMGR_ROOT", out, out_size);
+  return windows_env_dir(L"USERPROFILE", out, out_size);
+}
+
+bool cdm_path_download_destination_allowed(const char *path) {
+  char root[1024];
+  return cdm_path_windows_download_root(root, sizeof(root)) &&
+         file_download_destination_allowed(root, path);
+}
+
 void cdm_path_windows_download_dir(char *out, size_t out_size) {
   if (windows_env_dir(L"DOWNLOADMGR_ROOT", out, out_size))
     return;
@@ -217,25 +233,8 @@ void cdm_path_windows_download_dir(char *out, size_t out_size) {
 
 bool cdm_path_windows_download_dir_allowed(const char *path) {
   char root[1024];
-  if (!windows_env_dir(L"DOWNLOADMGR_ROOT", root, sizeof(root)) &&
-      !windows_env_dir(L"USERPROFILE", root, sizeof(root)))
-    return false;
-  char resolved_root[1024], resolved_path[1024];
-  if (!file_resolve_existing(root, resolved_root, sizeof(resolved_root)) ||
-      !file_resolve_existing(path, resolved_path, sizeof(resolved_path)))
-    return false;
-  wchar_t wide_root[1024], wide_path[1024];
-  int root_length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                        resolved_root, -1, wide_root, _countof(wide_root));
-  int path_length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                        resolved_path, -1, wide_path, _countof(wide_path));
-  if (root_length <= 1 || path_length < root_length)
-    return false;
-  int prefix = root_length - 1;
-  return (wide_root[prefix - 1] == L'\\' || wide_path[prefix] == L'\\' ||
-          wide_path[prefix] == L'\0') &&
-         CompareStringOrdinal(wide_root, prefix, wide_path, prefix, TRUE) == CSTR_EQUAL &&
-         file_ensure_directory(resolved_path) == 0;
+  return cdm_path_windows_download_root(root, sizeof(root)) &&
+         file_download_directory_allowed(root, path);
 }
 #endif
 

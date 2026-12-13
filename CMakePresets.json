@@ -101,6 +101,7 @@
         "cdm_windows_lifecycle_compile",
         "test_foundation",
         "test_diskspace",
+        "test_file_io_windows",
         "test_ipc_windows",
         "browser_extension_bundle"
       ]

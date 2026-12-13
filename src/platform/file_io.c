@@ -241,8 +241,9 @@ bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
 #include <windows.h>
 #include <bcrypt.h>
 #include <wchar.h>
+#include "file_io_windows.h"
 
-static wchar_t *file_wide_path(const char *path) {
+wchar_t *file_wide_path(const char *path) {
   if (!path || !*path)
     return NULL;
   int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
@@ -458,85 +459,6 @@ int file_ensure_directory(const char *path) {
     ok = create_directory(full);
   free(full);
   return ok ? 0 : -1;
-}
-
-FileHandle file_open_rw(const char *path) {
-  HANDLE h =
-      CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  return (FileHandle)h;
-}
-
-int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset) {
-  OVERLAPPED ov = {0};
-  ov.Offset = (DWORD)(offset & 0xFFFFFFFF);
-  ov.OffsetHigh = (DWORD)(offset >> 32);
-
-  DWORD bytesWritten = 0;
-  BOOL result = WriteFile((HANDLE)fd, buf, (DWORD)n, &bytesWritten, &ov);
-  if (!result)
-    return -1;
-  return (bytesWritten == (DWORD)n) ? 0 : -1;
-}
-
-int file_preallocate(const char *path, uint64_t total_size) {
-  HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                         FILE_ATTRIBUTE_NORMAL, NULL);
-  if (h == INVALID_HANDLE_VALUE) {
-    DWORD err = GetLastError();
-    return (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) ? -2 : -1;
-  }
-
-  if (total_size == 0) {
-    CloseHandle(h);
-    return 0;
-  }
-
-  LARGE_INTEGER li;
-  li.QuadPart = (LONGLONG)total_size;
-  if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
-    CloseHandle(h);
-    return -1;
-  }
-  if (!SetEndOfFile(h)) {
-    CloseHandle(h);
-    return -1;
-  }
-  CloseHandle(h);
-  return 0;
-}
-
-int file_preallocate_reserved(const char *path, uint64_t total_size) {
-  HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, NULL);
-  if (h == INVALID_HANDLE_VALUE)
-    return -1;
-  LARGE_INTEGER size;
-  int rc = -1;
-  if (GetFileType(h) == FILE_TYPE_DISK && GetFileSizeEx(h, &size) &&
-      size.QuadPart == 0) {
-    size.QuadPart = (LONGLONG)total_size;
-    if (SetFilePointerEx(h, size, NULL, FILE_BEGIN) && SetEndOfFile(h))
-      rc = 0;
-  }
-  CloseHandle(h);
-  return rc;
-}
-
-uint64_t file_get_size(const char *path) {
-  WIN32_FILE_ATTRIBUTE_DATA fad;
-  if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad))
-    return 0;
-
-  LARGE_INTEGER size;
-  size.HighPart = fad.nFileSizeHigh;
-  size.LowPart = fad.nFileSizeLow;
-  return (uint64_t)size.QuadPart;
-}
-
-void file_close(FileHandle fd) {
-  if ((HANDLE)fd != INVALID_HANDLE_VALUE && fd != NULL)
-    CloseHandle((HANDLE)fd);
 }
 
 #endif /* _WIN32 */
