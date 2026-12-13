@@ -6,6 +6,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #include <winioctl.h>
 #include <winternl.h>
@@ -413,6 +415,36 @@ FileHandle file_download_open_owned(const char *path, const FileIdentity *identi
     return INVALID_FILE_HANDLE;
   }
   return open_writer(path, identity);
+}
+
+FILE *file_download_read_owned(const char *target, const FileIdentity *identity,
+                              uint64_t *size) {
+  if (!identity || !size)
+    return NULL;
+  DownloadPath path = {0};
+  if (!open_download_path(&path, target))
+    return NULL;
+  HANDLE handle = open_output(&path, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN,
+                              FILE_SYNCHRONOUS_IO_NONALERT, identity);
+  close_path(&path);
+  if (handle == INVALID_HANDLE_VALUE)
+    return NULL;
+  LARGE_INTEGER length;
+  if (!GetFileSizeEx(handle, &length)) {
+    close_file(handle);
+    return NULL;
+  }
+  int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
+  if (fd < 0) {
+    close_file(handle);
+    return NULL;
+  }
+  FILE *file = _fdopen(fd, "rb");
+  if (!file)
+    _close(fd);
+  else
+    *size = (uint64_t)length.QuadPart;
+  return file;
 }
 
 int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offset) {

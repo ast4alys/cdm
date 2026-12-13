@@ -504,11 +504,9 @@ int run_daemon(void) {
     iteration++;
 
     int64_t next_tick = dm_monotonic_ms() + 200;
-#ifndef CDM_WINDOWS_LIFECYCLE
     scheduler_tick();
     scheduler_report_progress();
     bandwidth_tick();
-#endif
     int64_t remaining = next_tick - dm_monotonic_ms();
     do {
       ipc_server_poll(remaining > 0 ? (int)remaining : 0);
@@ -524,11 +522,7 @@ int run_daemon(void) {
   stop_update_thread();
 #endif
   ipc_server_stop();
-#ifndef CDM_WINDOWS_LIFECYCLE
   scheduler_shutdown();
-#else
-  queue_manager_clear_browser_contexts();
-#endif
   db_close();
   curl_global_cleanup();
 #ifndef CDM_WINDOWS_LIFECYCLE

@@ -132,8 +132,7 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
 }
 
 static void print_list_row(const IpcDownloadRecord *row) {
-  const char *filename = strrchr(row->dest_path, '/');
-  filename = filename ? filename + 1 : row->dest_path;
+  const char *filename = path_last_component(row->dest_path);
   char percent[16], size[32];
   if (row->progress < 0)
     snprintf(percent, sizeof(percent), "?");
@@ -385,7 +384,7 @@ static bool batch_url_valid(const char *url) {
 
 static int run_batch_add(IpcConnection sock, uint16_t daemon_version, const char *file,
                          const char *dest_dir) {
-  FILE *fp = fopen(file, "r");
+  FILE *fp = file_fopen(file, "r");
   if (!fp) {
     fprintf(stderr, "%s %s\n", tr("cli.error.url_file"), strerror(errno));
     return 2;
@@ -2187,7 +2186,7 @@ int run_cli(int argc, char **argv) {
 
   if (argc >= 4 && strcmp(argv[1], "add") == 0 &&
       strcmp(argv[2], "--file") == 0) {
-    FILE *probe = fopen(argv[3], "r");
+    FILE *probe = file_fopen(argv[3], "r");
     if (!probe) {
       fprintf(stderr, "%s %s\n", tr("cli.error.url_file"), strerror(errno));
       return 2;

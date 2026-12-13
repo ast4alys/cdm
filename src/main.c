@@ -114,9 +114,7 @@ static const char *deferred_command(int argc, char **argv) {
     subcommand = 3;
   }
   if (strcmp(command, "browser") == 0 || strcmp(command, "update") == 0 ||
-      strcmp(command, "update-helper") == 0 || strcmp(command, "add") == 0 ||
-      strcmp(command, "pause") == 0 || strcmp(command, "resume") == 0 ||
-      strcmp(command, "cancel") == 0 || strcmp(command, "import") == 0 ||
+      strcmp(command, "update-helper") == 0 || strcmp(command, "import") == 0 ||
       strcmp(command, "export") == 0)
     return command;
   if (argc > subcommand) {
@@ -185,7 +183,11 @@ static int stop_daemon(void) {
   return 1;
 }
 
+#ifdef _WIN32
+static int run_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
 #ifndef CDM_WINDOWS_LIFECYCLE
   /* Internal restart helper: wait for the old daemon, then exec the new one. */
   if (argc >= 2 && strcmp(argv[1], "update-helper") == 0)
@@ -305,3 +307,34 @@ int main(int argc, char **argv) {
   fprintf(stderr, "  version — Print the product version (also --version)\n");
   return 1;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **wide_argv) {
+  char **argv = calloc((size_t)argc + 1, sizeof(*argv));
+  if (!argv)
+    return 1;
+  int converted = 0;
+  while (converted < argc) {
+    const wchar_t *arg = wide_argv[converted];
+    int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, arg, -1,
+                                     NULL, 0, NULL, NULL);
+    if (!length)
+      break;
+    argv[converted] = malloc((size_t)length);
+    if (!argv[converted] ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, arg, -1,
+                             argv[converted], length, NULL, NULL))
+      break;
+    ++converted;
+  }
+  int result = 1;
+  if (converted == argc)
+    result = run_main(argc, argv);
+  else
+    fputs("cdm: could not convert command line to UTF-8\n", stderr);
+  for (int i = 0; i < argc; ++i)
+    free(argv[i]);
+  free(argv);
+  return result;
+}
+#endif

@@ -7,6 +7,7 @@
 #include "../persistence/db.h"
 #include "../platform/curl_client.h"
 #include "../platform/file_io.h"
+#include "../platform/paths.h"
 #include "../platform/thread.h"
 #include "../platform/spawn.h"
 #include "../utils/config.h"
@@ -24,7 +25,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 /* Types & callback */
 
@@ -89,6 +92,27 @@ static bool chunk_is_complete(const DownloadChunk *c) {
   return c->bytes_done >= (c->range_end - c->range_start + 1);
 }
 
+#ifdef _WIN32
+/* Auto-naming happens before the first write. Exchange the empty reservation
+ * only after SQLite accepts the new name. */
+static int reserve_auto_destination(struct Download *d, const char *requested,
+                                    char *resolved, size_t size,
+                                    FileIdentity *identity) {
+  if (!cdm_path_download_destination_allowed(requested))
+    return 0; /* Keep the URL-derived name if the server's name is unusable. */
+  for (unsigned int attempt = 0; attempt < 1000000; ++attempt) {
+    if (!path_make_unique_except(requested, d->dest_path, resolved, size))
+      return -1;
+    if (!d->reserved_file || strcmp(resolved, d->dest_path) == 0)
+      return 0;
+    int result = file_download_reserve(resolved, 0, identity);
+    if (result != -2)
+      return result;
+  }
+  return -1;
+}
+#endif
+
 static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
   if (!atomic_load(&d->auto_filename) || d->chunk_count > 0)
     return 0;
@@ -100,17 +124,26 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
   char from_header[512];
   bool header_name = path_filename_from_disposition(
       info->content_disposition, from_header, sizeof(from_header));
+#ifdef _WIN32
+  FileIdentity old_identity = d->file_identity;
+  FileIdentity new_identity = {0};
+#endif
 
   if (header_name) {
-    const char *slash = strrchr(old_path, '/');
-    if (slash) {
+    const char *filename = path_last_component(old_path);
+    if (filename != old_path) {
       char directory[sizeof(old_path)];
-      size_t length = slash == old_path ? 1 : (size_t)(slash - old_path);
+      size_t length = (size_t)(filename - old_path);
       memcpy(directory, old_path, length);
       directory[length] = '\0';
       char requested[sizeof(old_path)];
       if (path_join(directory, from_header, requested, sizeof(requested)) &&
           strcmp(requested, old_path) != 0) {
+#ifdef _WIN32
+        if (reserve_auto_destination(d, requested, resolved, sizeof(resolved),
+                                     &new_identity) != 0)
+          return -1;
+#else
         bool linked = !d->reserved_file;
         for (int attempt = 0; attempt < 1000000; attempt++) {
           if (!path_make_unique_except(requested, d->reserved_file ? old_path : NULL,
@@ -127,6 +160,7 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
         }
         if (!linked)
           return -1;
+#endif
       }
     }
   }
@@ -137,9 +171,22 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
   int persisted = db_update_resolved_destination(d->id, resolved);
   if (persisted == 0) {
     snprintf(d->dest_path, sizeof(d->dest_path), "%s", resolved);
+#ifdef _WIN32
+    if (moved && d->reserved_file)
+      d->file_identity = new_identity;
+#endif
     atomic_store(&d->auto_filename, false);
   }
   dm_mutex_unlock(mutex);
+#ifdef _WIN32
+  if (moved && d->reserved_file) {
+    const char *discard = persisted == 0 ? old_path : resolved;
+    const FileIdentity *identity = persisted == 0 ? &old_identity : &new_identity;
+    if (file_download_remove_owned(discard, identity) != 0)
+      LOG_WARN("Could not remove old reservation for download %u", d->id);
+  }
+  return persisted == 0 ? 0 : -1;
+#else
   if (persisted != 0) {
     if (moved && d->reserved_file)
       unlink(resolved);
@@ -148,6 +195,16 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
   if (moved && d->reserved_file && unlink(old_path) != 0)
     LOG_WARN("Could not remove old reserved destination: %s", old_path);
   return 0;
+#endif
+}
+
+static void remove_partial_file(struct Download *d) {
+#ifdef _WIN32
+  if (queue_manager_remove_owned_output(d) != 0)
+    LOG_WARN("Could not remove owned output for download %u", d->id);
+#else
+  unlink(d->dest_path);
+#endif
 }
 
 /**
@@ -155,6 +212,8 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
  * the destination file is removed from disk.
  */
 static void clear_resume_state(struct Download *d, bool also_delete_file) {
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
   memset(d->chunks, 0, sizeof(d->chunks));
   d->chunk_count = 0;
   d->total_size = 0;
@@ -164,8 +223,9 @@ static void clear_resume_state(struct Download *d, bool also_delete_file) {
     atomic_store(&d->chunk_live_bytes[i], 0);
   db_delete_chunks(d->id);
   db_update_total_size(d->id, 0);
+  dm_mutex_unlock(mutex);
   if (also_delete_file && d->dest_path[0] != '\0')
-    unlink(d->dest_path);
+    remove_partial_file(d);
 }
 
 /* Public API */
@@ -176,6 +236,10 @@ static int scan_published_outputs(struct Download *d) {
   config_get(&config);
   if (!config.scanner_command[0])
     return 0;
+#ifdef CDM_WINDOWS_LIFECYCLE
+  LOG_ERROR("Download %u: configured scanner is unavailable on Windows", d->id);
+  return -6;
+#else
   char primary[sizeof(d->dest_path)];
   char companion[sizeof(d->dest_path)] = {0};
   dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
@@ -221,6 +285,16 @@ static int scan_published_outputs(struct Download *d) {
     return -6;
   }
   return 0;
+#endif
+}
+
+static int finalize_download(struct Download *d, uint64_t size,
+                             const char *sha256) {
+#ifdef _WIN32
+  return engine_finalize_owned(d->dest_path, size, sha256, &d->file_identity);
+#else
+  return engine_finalize(d->dest_path, size, sha256);
+#endif
 }
 
 static int engine_run_download_impl(struct Download *d) {
@@ -230,6 +304,23 @@ static int engine_run_download_impl(struct Download *d) {
   if (d->site_grab) return -8;
   if (d->requires_browser_context && (!request || !request->browser_context))
     return -5;
+#ifdef CDM_WINDOWS_LIFECYCLE
+  if (d->media_kind == DOWNLOAD_MEDIA_HLS ||
+      d->media_kind == DOWNLOAD_MEDIA_DASH ||
+      (d->media_kind == DOWNLOAD_MEDIA_VIDEO && d->site_format_id[0]))
+    return -9;
+  if ((d->reserved_file || d->chunk_count > 0) && !d->has_file_identity) {
+    queue_manager_set_site_error(d->id, "Cannot verify ownership of the partial file");
+    return -4;
+  }
+  uint64_t current_size;
+  if (d->has_file_identity &&
+      !file_download_size(d->dest_path, &current_size) &&
+      GetLastError() == ERROR_FILE_NOT_FOUND) {
+    clear_resume_state(d, true);
+    return -4;
+  }
+#else
   if (d->media_kind == DOWNLOAD_MEDIA_HLS) {
     int rc = hls_run_download(d);
     return rc == 0 ? scan_published_outputs(d) : rc;
@@ -250,6 +341,7 @@ static int engine_run_download_impl(struct Download *d) {
     clear_resume_state(d, false);
     return -4;
   }
+#endif
 
   LOG_INFO("Starting download %u", d->id);
 
@@ -283,6 +375,10 @@ static int engine_run_download_impl(struct Download *d) {
       LOG_ERROR("Metadata probe failed for download %u", d->id);
     return -1;
   }
+#ifdef _WIN32
+  if (info.total_size > INT64_MAX)
+    return -3;
+#endif
 
   if (resolve_auto_filename(d, &info) != 0)
     return -1;
@@ -305,10 +401,7 @@ static int engine_run_download_impl(struct Download *d) {
         strcmp(d->last_modified, info.last_modified) != 0));
   if (validator_changed) {
     LOG_INFO("Download %u: validator changed; restarting from byte zero", d->id);
-    dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
-    dm_mutex_lock(mutex);
     clear_resume_state(d, true);
-    dm_mutex_unlock(mutex);
   }
 
   if (strcmp(d->etag, info.etag) != 0 ||
@@ -349,8 +442,11 @@ static int engine_run_download_impl(struct Download *d) {
   if (resuming && if_range[0])
     req_ctx.if_range = if_range;
 
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
   d->total_size = info.total_size;
   db_update_total_size(d->id, info.total_size);
+  dm_mutex_unlock(mutex);
 
   /* --- Build the list of ranges to fetch --- */
   Range ranges[MAX_WORKERS];
@@ -387,7 +483,7 @@ static int engine_run_download_impl(struct Download *d) {
 
     if (n_ranges == 0) {
       atomic_store(&d->finishing, true);
-      if (engine_finalize(d->dest_path, info.total_size,
+      if (finalize_download(d, info.total_size,
                           request ? request->expected_sha256 : NULL) != 0) {
         clear_resume_state(d, true);
         return -2;
@@ -416,10 +512,24 @@ static int engine_run_download_impl(struct Download *d) {
 
     LOG_INFO("Using %d worker(s)", n_ranges);
 
+#ifdef _WIN32
+    int prealloc_rc;
+    if (d->has_file_identity) {
+      prealloc_rc = file_download_resize_owned(d->dest_path, info.total_size,
+                                               &d->file_identity);
+      if (prealloc_rc && GetLastError() == ERROR_FILE_INVALID)
+        return -3;
+    } else {
+      prealloc_rc = file_download_reserve(d->dest_path, info.total_size,
+                                          &d->file_identity);
+      d->has_file_identity = prealloc_rc == 0;
+    }
+#else
     int prealloc_rc = d->reserved_file && access(d->dest_path, F_OK) == 0
                           ? file_preallocate_reserved(d->dest_path,
                                                      info.total_size)
                           : file_preallocate(d->dest_path, info.total_size);
+#endif
     if (prealloc_rc == -2) {
       LOG_ERROR("Destination already exists, not retrying: %s", d->dest_path);
       return -3; // non-retryable, distinct from -2 (checksum/verification)
@@ -430,6 +540,7 @@ static int engine_run_download_impl(struct Download *d) {
     }
 
     /* Persist the fresh plan so a later resume can pick it up. */
+    dm_mutex_lock(mutex);
     db_delete_chunks(d->id);
     d->chunk_count = 0;
     for (int i = 0; i < n_ranges && i < QM_MAX_CHUNKS; i++) {
@@ -441,6 +552,7 @@ static int engine_run_download_impl(struct Download *d) {
     }
 
     atomic_store(&d->bytes_downloaded, 0);
+    dm_mutex_unlock(mutex);
   }
 
   /* --- Run the worker pool (optionally with rebalancing) --- */
@@ -460,16 +572,22 @@ static int engine_run_download_impl(struct Download *d) {
   }
 
   WorkerPoolResult result = worker_pool_run(
-      d->url, ranges, n_ranges, d->dest_path, &d->bytes_downloaded,
+      d->url, ranges, n_ranges, d->dest_path,
+#ifdef _WIN32
+      &d->file_identity,
+#endif
+      &d->bytes_downloaded,
       &d->cancel_requested, &d->pause_requested, chunk_progress_slots,
       speed_limit, &req_ctx, pool, d->id);
 
   /* Flush per‑chunk progress to DB regardless of outcome. */
+  dm_mutex_lock(mutex);
   for (int i = 0; i < d->chunk_count; i++) {
     uint64_t bytes = atomic_load(&d->chunk_live_bytes[i]);
     d->chunks[i].bytes_done = bytes;
     db_update_chunk_progress(d->id, d->chunks[i].range_start, bytes);
   }
+  dm_mutex_unlock(mutex);
 
   rebalance_pool_destroy(pool);
   pool = NULL;
@@ -479,10 +597,7 @@ static int engine_run_download_impl(struct Download *d) {
 
   if (result.range_invalidated && !user_stopped) {
     LOG_INFO("Download %u: origin rejected resume validator; restarting", d->id);
-    dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
-    dm_mutex_lock(mutex);
     clear_resume_state(d, true);
-    dm_mutex_unlock(mutex);
     return engine_run_download_impl(d);
   }
 
@@ -492,6 +607,7 @@ static int engine_run_download_impl(struct Download *d) {
     LOG_ERROR(
         "Parallel download failed, retrying with a single connection...");
     tried_single_fallback = true;
+    dm_mutex_lock(mutex);
     db_delete_chunks(d->id);
     memset(d->chunks, 0, sizeof(d->chunks));
     d->chunk_count = 0;
@@ -499,6 +615,7 @@ static int engine_run_download_impl(struct Download *d) {
     atomic_store(&d->bytes_downloaded, 0);
     for (int i = 0; i < QM_MAX_CHUNKS; i++)
       atomic_store(&d->chunk_live_bytes[i], 0);
+    dm_mutex_unlock(mutex);
     Range single_range = {
         .start = 0,
         .end = info.total_size ? info.total_size - 1 : 0,
@@ -507,6 +624,9 @@ static int engine_run_download_impl(struct Download *d) {
         .unknown_size = info.total_size == 0};
     result =
         worker_pool_run(d->url, &single_range, 1, d->dest_path,
+#ifdef _WIN32
+                        &d->file_identity,
+#endif
                         &d->bytes_downloaded, &d->cancel_requested,
                         &d->pause_requested, NULL, speed_limit, &req_ctx, NULL,
                         d->id);
@@ -514,7 +634,7 @@ static int engine_run_download_impl(struct Download *d) {
 
   if (!result.all_succeeded) {
     if (tried_single_fallback && d->dest_path[0] != '\0')
-      unlink(d->dest_path);
+      remove_partial_file(d);
     if (user_stopped) {
       LOG_WARN("Download %u %s by user", d->id,
                atomic_load(&d->cancel_requested) ? "canceled" : "paused");
@@ -533,7 +653,7 @@ static int engine_run_download_impl(struct Download *d) {
            (unsigned long long)result.total_bytes_downloaded);
 
   atomic_store(&d->finishing, true);
-  if (engine_finalize(d->dest_path, info.total_size,
+  if (finalize_download(d, info.total_size,
                       request ? request->expected_sha256 : NULL) != 0) {
     clear_resume_state(d, true);
     return -2;

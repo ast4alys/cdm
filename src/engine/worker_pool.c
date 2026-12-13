@@ -14,7 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
 
 #include "../utils/log.h"
 #include "../utils/redact.h"
@@ -521,7 +525,11 @@ static int worker_thread_function(void *arg) {
 
 WorkerPoolResult
 worker_pool_run(const char *url, const Range *ranges, int n_workers,
-                const char *dest_path, _Atomic uint64_t *total_bytes_downloaded,
+                const char *dest_path,
+#ifdef _WIN32
+                const FileIdentity *identity,
+#endif
+                _Atomic uint64_t *total_bytes_downloaded,
                 _Atomic bool *cancel_flag, _Atomic bool *pause_flag,
                 _Atomic uint64_t **chunk_progress_slots,
                 uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
@@ -530,7 +538,11 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
   WorkerPoolResult result = {.all_succeeded = true,
                              .total_bytes_downloaded = 0};
 
+#ifdef _WIN32
+  FileHandle fd = file_download_open_owned(dest_path, identity);
+#else
   FileHandle fd = file_open_rw(dest_path);
+#endif
   if (fd == INVALID_FILE_HANDLE) {
     result.all_succeeded = false;
     return result;

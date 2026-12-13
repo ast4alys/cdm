@@ -19,9 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifndef CDM_WINDOWS_LIFECYCLE
+#ifndef _WIN32
 #include <unistd.h>
-
+#endif
 #define SCHEDULER_MAX_WORKERS 64
 
 typedef struct {
@@ -81,10 +81,13 @@ static int download_thread_fn(void *arg) {
   bool paused = atomic_load(&dl->pause_requested);
 
   if (rc == 0) {
+    dm_mutex_t *mutex = queue_manager_get_mutex();
+    dm_mutex_lock(mutex);
     dl->chunk_count = 0;
     dl->retry_count = 0;
     dl->next_retry_at = 0;
     db_delete_chunks(dl->id);
+    dm_mutex_unlock(mutex);
     queue_manager_update_status(dl->id, DOWNLOAD_DONE);
     db_update_status(dl->id, "DONE");
     ipc_broadcast_status(dl->id, "Done", 1.0f);
@@ -99,8 +102,13 @@ static int download_thread_fn(void *arg) {
     queue_manager_clear_resume_state(dl->id);
     db_delete_chunks(dl->id);
     db_update_total_size(dl->id, 0);
+#ifdef _WIN32
+    if (queue_manager_remove_owned_output(dl) != 0)
+      LOG_WARN("Could not remove owned output for download %u", dl->id);
+#else
     if (dl->dest_path[0] != '\0')
       unlink(dl->dest_path);
+#endif
     db_update_status(dl->id, "CANCELED");
     queue_manager_update_status(dl->id, DOWNLOAD_CANCELED);
     ipc_broadcast_status(dl->id, "Canceled", 0.0f);
@@ -211,7 +219,6 @@ static void reap_finished_workers(void) {
   }
 }
 
-#endif
 /* Public API */
 
 static int parse_schedule_time(const char value[6]) {
@@ -244,7 +251,6 @@ SchedulerQueueState scheduler_queue_state(const Queue *queue, time_t now) {
   return active ? SCHEDULED_ACTIVE : SCHEDULED_IDLE;
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 void scheduler_schedule_tick_at(time_t now) {
   Queue *queues = NULL;
   size_t count = 0;
@@ -265,6 +271,9 @@ void scheduler_schedule_tick_at(time_t now) {
 }
 
 void scheduler_post_actions_tick_at(time_t now) {
+#ifdef CDM_WINDOWS_LIFECYCLE
+  (void)now;
+#else
   if (now == (time_t)-1)
     return;
   Queue *queues = NULL;
@@ -289,6 +298,7 @@ void scheduler_post_actions_tick_at(time_t now) {
       LOG_WARN("Could not start post-action for queue %u", queue->id);
   }
   free(queues);
+#endif
 }
 
 void scheduler_tick(void) {
@@ -422,12 +432,7 @@ DownloadTransferMetrics scheduler_advance_transfer_metrics(
 }
 
 void scheduler_report_progress(void) {
-  struct timespec now;
-  bool have_time = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
-  uint64_t now_ms = have_time
-                        ? (uint64_t)now.tv_sec * 1000 +
-                              (uint64_t)now.tv_nsec / 1000000
-                        : 0;
+  int64_t now_ms = dm_monotonic_ms();
   DownloadProgressSnapshot snaps[64];
   int n = queue_manager_snapshot_active_progress(snaps, 64);
   uint64_t tray_received = 0, tray_total = 0;
@@ -442,12 +447,13 @@ void scheduler_report_progress(void) {
       tray_total = UINT64_MAX - tray_total < snaps[i].total_size
                        ? UINT64_MAX
                        : tray_total + snaps[i].total_size;
-    if (have_time) {
+    if (now_ms >= 0) {
       uint64_t eta_total = snaps[i].total_size;
       if (!eta_total && snaps[i].estimated_total_size > snaps[i].bytes_downloaded)
         eta_total = snaps[i].estimated_total_size;
       DownloadTransferMetrics metrics = scheduler_advance_transfer_metrics(
-          snaps[i].transfer_metrics, snaps[i].bytes_downloaded, eta_total, now_ms);
+          snaps[i].transfer_metrics, snaps[i].bytes_downloaded, eta_total,
+          (uint64_t)now_ms);
       queue_manager_set_transfer_metrics(snaps[i].id, metrics);
     }
     float progress = 0.0f;
@@ -468,4 +474,3 @@ void scheduler_report_progress(void) {
   }
   tray_set_progress(tray_received, unknown_total ? 0 : tray_total);
 }
-#endif

@@ -7,11 +7,22 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
+#include "../platform/file_io.h"
 #define strncasecmp _strnicmp
 #else
 #include <strings.h>
 #endif
 #include <sys/stat.h>
+
+const char *path_last_component(const char *path) {
+  const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+  const char *backslash = strrchr(path, '\\');
+  if (backslash && (!slash || backslash > slash))
+    slash = backslash;
+#endif
+  return slash ? slash + 1 : path;
+}
 
 bool path_extension_in_list(const char *filename, const char *extensions) {
   if (!filename || !extensions || !filename[0])
@@ -249,6 +260,9 @@ bool path_join(const char *dir, const char *filename, char *out,
   size_t dir_len = strlen(dir);
   size_t filename_len = strlen(filename);
   bool has_separator = dir_len > 0 && dir[dir_len - 1] == sep;
+#ifdef _WIN32
+  has_separator = has_separator || (dir_len > 0 && dir[dir_len - 1] == '/');
+#endif
   size_t required = dir_len + filename_len + (has_separator ? 1 : 2);
 
   if (required > out_size)
@@ -262,10 +276,10 @@ bool path_join(const char *dir, const char *filename, char *out,
 }
 
 static bool path_exists(const char *path) {
-  struct stat info;
 #ifdef _WIN32
-  return stat(path, &info) == 0 || errno != ENOENT;
+  return file_path_exists(path);
 #else
+  struct stat info;
   return lstat(path, &info) == 0 || errno != ENOENT;
 #endif
 }
@@ -286,14 +300,8 @@ bool path_make_unique_except(const char *path, const char *reserved,
     return true;
   }
 
-  const char *slash = strrchr(path, '/');
-#ifdef _WIN32
-  const char *backslash = strrchr(path, '\\');
-  if (backslash && (!slash || backslash > slash))
-    slash = backslash;
-#endif
-  const char *filename = slash ? slash + 1 : path;
-  size_t prefix_len = slash ? (size_t)(filename - path) : 0;
+  const char *filename = path_last_component(path);
+  size_t prefix_len = (size_t)(filename - path);
   const char *extension = strrchr(filename, '.');
   if (!extension || extension == filename)
     extension = filename + strlen(filename);

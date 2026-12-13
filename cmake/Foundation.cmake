@@ -30,8 +30,13 @@ if(WIN32)
     add_library(cdm_windows_runtime STATIC
         src/core/queue_manager.c
         src/core/scheduler.c
+        src/engine/engine_runner.c
+        src/engine/finalize.c
+        src/engine/worker_pool.c
         src/persistence/db.c
+        src/platform/bandwidth.c
         src/platform/curl_client.c
+        src/platform/diskspace.c
         src/platform/download_file_windows.c
         src/platform/file_io.c
         src/platform/install_source.c
@@ -41,21 +46,24 @@ if(WIN32)
         src/platform/log_sink.c
         src/platform/paths.c
         src/platform/secrets.c
+        src/platform/sha256.c
         src/platform/spawn.c
         src/platform/thread.c
+        src/platform/tray.c
         src/update/version.c
         src/utils/config.c
         src/utils/config_toml.c
         src/utils/format.c
         src/utils/i18n.c
         src/utils/log.c
+        src/utils/notify.c
         src/utils/path.c
         src/utils/redact.c
         src/utils/url.c
         "${_foundation_version_header}")
     target_include_directories(cdm_windows_runtime PUBLIC src/platform
         PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    target_link_libraries(cdm_windows_runtime PRIVATE cdm_vendor CURL::libcurl
+    target_link_libraries(cdm_windows_runtime PRIVATE cdm_vendor cdm_segmenter CURL::libcurl
         ${sqlite_target} LibXml2::LibXml2 OpenSSL::Crypto advapi32 bcrypt ntdll shell32)
     downloadmgr_enable_warnings(cdm_windows_runtime)
     downloadmgr_enable_sanitizer(cdm_windows_runtime)
@@ -111,6 +119,11 @@ if(BUILD_TESTING)
         add_test(NAME test_ipc_windows COMMAND test_ipc_windows)
         set_tests_properties(test_ipc_windows PROPERTIES TIMEOUT 20)
         if(TARGET cdm)
+            add_test(NAME test_windows_http COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_windows_http.py"
+                "$<TARGET_FILE:cdm>")
+            set_tests_properties(test_windows_http PROPERTIES TIMEOUT 90
+                RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_state COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_state.py"
                 "$<TARGET_FILE:cdm>"

@@ -12,8 +12,10 @@
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #define HASH_READ_BUF_SIZE 65536
 
@@ -46,13 +48,12 @@ static bool hex_equals_ci(const char *a, const char *b) {
  *
  * Reads the file in fixed‑size chunks to avoid excessive memory usage.
  *
- * @param path     File to hash.
+ * @param fp       Open file to hash.
  * @param out_hex  Output buffer (at least 65 bytes).  Filled with the
  *                 null‑terminated hex digest.
  * @return 0 on success, -1 on read error.
  */
-static int compute_sha256_hex(const char *path, char out_hex[65]) {
-  FILE *fp = fopen(path, "rb");
+static int compute_sha256_hex(FILE *fp, char out_hex[65]) {
   if (!fp)
     return -1;
 
@@ -64,9 +65,7 @@ static int compute_sha256_hex(const char *path, char out_hex[65]) {
   while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
     sha256_update(&ctx, buf, n);
 
-  bool read_error = ferror(fp) != 0;
-  fclose(fp);
-  if (read_error)
+  if (ferror(fp))
     return -1;
 
   uint8_t digest[SHA256_BLOCK_SIZE];
@@ -75,23 +74,18 @@ static int compute_sha256_hex(const char *path, char out_hex[65]) {
   return 0;
 }
 
-/* Public API */
-
-int engine_finalize(const char *dest_path, uint64_t expected_size,
-                    const char *expected_sha256_hex) {
-  if (expected_size != 0) {
-    uint64_t actual_size = file_get_size(dest_path);
-    if (actual_size != expected_size) {
-      LOG_ERROR("Size mismatch! Expected %llu bytes, got %llu bytes.",
-                (unsigned long long)expected_size,
-                (unsigned long long)actual_size);
-      return -1;
-    }
+static int verify_output(const char *dest_path, uint64_t actual_size,
+                         uint64_t expected_size, const char *expected_sha256_hex,
+                         FILE *file) {
+  if (expected_size && actual_size != expected_size) {
+    LOG_ERROR("Size mismatch! Expected %llu bytes, got %llu bytes.",
+              (unsigned long long)expected_size, (unsigned long long)actual_size);
+    return -1;
   }
 
   if (expected_sha256_hex && expected_sha256_hex[0] != '\0') {
     char actual_hex[65];
-    if (compute_sha256_hex(dest_path, actual_hex) != 0) {
+    if (compute_sha256_hex(file, actual_hex) != 0) {
       LOG_ERROR("Could not read %s to verify checksum", dest_path);
       return -1;
     }
@@ -108,6 +102,33 @@ int engine_finalize(const char *dest_path, uint64_t expected_size,
   return 0;
 }
 
+int engine_finalize(const char *dest_path, uint64_t expected_size,
+                    const char *expected_sha256_hex) {
+  uint64_t actual_size = expected_size ? file_get_size(dest_path) : 0;
+  FILE *file = actual_size == expected_size &&
+                       expected_sha256_hex && *expected_sha256_hex
+                   ? file_fopen(dest_path, "rb") : NULL;
+  int result = verify_output(dest_path, actual_size, expected_size,
+                             expected_sha256_hex, file);
+  if (file)
+    fclose(file);
+  return result;
+}
+
+#ifdef _WIN32
+int engine_finalize_owned(const char *dest_path, uint64_t expected_size,
+                          const char *expected_sha256_hex,
+                          const FileIdentity *identity) {
+  uint64_t actual_size;
+  FILE *file = file_download_read_owned(dest_path, identity, &actual_size);
+  if (!file)
+    return -1;
+  int result = verify_output(dest_path, actual_size, expected_size,
+                             expected_sha256_hex, file);
+  fclose(file);
+  return result;
+}
+#else
 int engine_quarantine_output(const char *path, char *out, size_t out_size) {
   if (!path || !out || !out_size)
     return -1;
@@ -149,3 +170,4 @@ int engine_quarantine_output(const char *path, char *out, size_t out_size) {
   }
   return -1;
 }
+#endif

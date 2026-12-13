@@ -8,6 +8,7 @@
 #include "../persistence/db.h"
 #include "../platform/thread.h"
 #include "../platform/curl_client.h"
+#include "../platform/paths.h"
 #include "../utils/log.h"
 #include "../utils/path.h"
 
@@ -57,7 +58,6 @@ bool category_for_filename(const char *name, Category *out) {
   return found_default;
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 static bool request_options_present(const RequestOptions *opts) {
   return opts &&
          (opts->cookie[0] != '\0' || opts->referrer[0] != '\0' ||
@@ -66,7 +66,6 @@ static bool request_options_present(const RequestOptions *opts) {
           opts->auth_password[0] != '\0');
 }
 
-#endif
 static void clear_browser_request(Download *download) {
   if (!download->request || !download->request->browser_context)
     return;
@@ -87,7 +86,11 @@ static void free_download(Download *download) {
   free(download);
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
+#ifdef _WIN32
+static bool is_safe_dest_path(const char *path) {
+  return cdm_path_download_destination_allowed(path);
+}
+#else
 /* Static helpers */
 
 /**
@@ -185,7 +188,6 @@ static void ensure_mutex(void) { call_once(&g_mutex_once, initialize_mutex); }
 
 /* Lifecycle */
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 static uint32_t add_download(const char *url, const char *dest_path,
                              const RequestOptions *opts, bool auto_filename) {
   ensure_mutex();
@@ -246,7 +248,6 @@ uint32_t queue_manager_add_auto(const char *url, const char *dest_path,
   return add_download(url, dest_path, opts, true);
 }
 
-#endif
 void queue_manager_add_existing(Download *d) {
   ensure_mutex();
 
@@ -267,7 +268,20 @@ void queue_manager_seed_next_id(uint32_t min_next_id) {
   dm_mutex_unlock(&g_mutex);
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
+#ifdef _WIN32
+int queue_manager_remove_owned_output(Download *download) {
+  if (!download->has_file_identity)
+    return 0;
+  if (file_download_remove_owned(download->dest_path,
+                                 &download->file_identity) != 0 &&
+      GetLastError() != ERROR_FILE_NOT_FOUND)
+    return -1;
+  download->has_file_identity = false;
+  download->reserved_file = false;
+  return 0;
+}
+#endif
+
 void queue_manager_remove(uint32_t id) {
   ensure_mutex();
 
@@ -283,8 +297,12 @@ void queue_manager_remove(uint32_t id) {
         return;
       }
       *prev_ptr = cur->next;
+#ifdef _WIN32
+      (void)queue_manager_remove_owned_output(cur);
+#else
       if (cur->dest_path[0] != '\0')
         unlink(cur->dest_path);
+#endif
       free_download(cur);
       break;
     }
@@ -293,7 +311,6 @@ void queue_manager_remove(uint32_t id) {
   dm_mutex_unlock(&g_mutex);
 }
 
-#endif
 bool queue_manager_forget_locked(uint32_t id) {
   Download **prev_ptr = &g_head;
   while (*prev_ptr != NULL) {
@@ -346,7 +363,7 @@ Download *queue_manager_find_next_queued(void) {
   int best_queue_priority = 0;
 
   for (Download *cur = g_head; cur != NULL; cur = cur->next) {
-    if (cur->status != DOWNLOAD_QUEUED)
+    if (cur->status != DOWNLOAD_QUEUED || cur->worker_owned)
       continue;
     if (cur->next_retry_at != 0 && cur->next_retry_at > now)
       continue; // backoff period still active
@@ -674,6 +691,8 @@ bool queue_manager_cancel(uint32_t id) {
   dm_mutex_lock(&g_mutex);
   for (Download *cur = g_head; cur != NULL; cur = cur->next) {
     if (cur->id == id) {
+      if (cur->status == DOWNLOAD_DONE)
+        break;
       if (cur->status == DOWNLOAD_ACTIVE) {
         atomic_store(&cur->cancel_requested, true);
         was_active = true;

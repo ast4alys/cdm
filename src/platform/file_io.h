@@ -27,6 +27,8 @@ typedef struct {
 /* Capture the identity at exclusive creation. Use it for later job mutations. */
 int file_download_reserve(const char *path, uint64_t size, FileIdentity *identity);
 FileHandle file_download_open_owned(const char *path, const FileIdentity *identity);
+FILE *file_download_read_owned(const char *path, const FileIdentity *identity,
+                              uint64_t *size);
 int file_download_resize_owned(const char *path, uint64_t size,
                                const FileIdentity *identity);
 int file_download_remove_owned(const char *path, const FileIdentity *identity);
