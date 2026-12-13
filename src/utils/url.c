@@ -6,7 +6,11 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
 
 bool url_normalize(const char *url, char *out, size_t out_size) {
   if (!url || !out || out_size == 0)

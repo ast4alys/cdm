@@ -4,6 +4,7 @@
 #include "cli.h"
 
 #include "../persistence/export.h"
+#include "../platform/file_io.h"
 #include "../platform/install_source.h"
 #include "../platform/ipc_socket.h"
 #include "../platform/log_sink.h"
@@ -37,7 +38,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef _WIN32
+#include <io.h>
+#define fileno _fileno
+#define strtok_r strtok_s
+#else
 #include <unistd.h>
+#endif
 
 /* Helpers */
 
@@ -143,7 +150,7 @@ static void print_list_row(const IpcDownloadRecord *row) {
   putchar('\n');
 }
 
-static int run_list(int sock, uint16_t daemon_version, int argc, char **argv) {
+static int run_list(IpcConnection sock, uint16_t daemon_version, int argc, char **argv) {
   uint32_t offset = 0, limit = 100;
   char status[16] = {0};
   if ((argc - 2) % 2 != 0) {
@@ -228,7 +235,8 @@ static int run_list(int sock, uint16_t daemon_version, int argc, char **argv) {
   return result;
 }
 
-static int run_export(int sock, uint16_t daemon_version, int argc,
+#ifndef CDM_WINDOWS_LIFECYCLE
+static int run_export(IpcConnection sock, uint16_t daemon_version, int argc,
                       char **argv) {
   const char *destination = NULL;
   bool history = false, secrets = false;
@@ -260,7 +268,7 @@ static int run_export(int sock, uint16_t daemon_version, int argc,
   return 0;
 }
 
-static int run_import(int sock, uint16_t daemon_version, int argc,
+static int run_import(IpcConnection sock, uint16_t daemon_version, int argc,
                       char **argv) {
   const char *source = NULL;
   bool replace = false, mode_set = false, yes = false;
@@ -288,7 +296,7 @@ static int run_import(int sock, uint16_t daemon_version, int argc,
     return 1;
   }
   if (replace && !yes) {
-    if (!isatty(STDIN_FILENO)) {
+    if (!file_stdin_is_terminal()) {
       fprintf(stderr, "%s\n", tr("cli.error.import_yes"));
       return 1;
     }
@@ -299,8 +307,8 @@ static int run_import(int sock, uint16_t daemon_version, int argc,
       return 1;
   }
   /* TODO(platform): choose the native path canonicalization/console prompt. */
-  char resolved[PATH_MAX];
-  if (!realpath(source, resolved)) {
+  char resolved[4096];
+  if (!file_resolve_existing(source, resolved, sizeof(resolved))) {
     fprintf(stderr, "%s %s\n", tr("cli.error.import_file"), strerror(errno));
     return 1;
   }
@@ -316,7 +324,8 @@ static int run_import(int sock, uint16_t daemon_version, int argc,
   return 0;
 }
 
-static int submit_add(int sock, uint16_t daemon_version, const char *url,
+#endif
+static int submit_add(IpcConnection sock, uint16_t daemon_version, const char *url,
                       const char *dest_dir, const IpcDownloadOptions *opts) {
   IpcDownloadOptions selected_opts = opts ? *opts : (IpcDownloadOptions){0};
   selected_opts.auto_directory = !dest_dir || !dest_dir[0];
@@ -374,7 +383,7 @@ static bool batch_url_valid(const char *url) {
   return true;
 }
 
-static int run_batch_add(int sock, uint16_t daemon_version, const char *file,
+static int run_batch_add(IpcConnection sock, uint16_t daemon_version, const char *file,
                          const char *dest_dir) {
   FILE *fp = fopen(file, "r");
   if (!fp) {
@@ -424,7 +433,7 @@ static int run_batch_add(int sock, uint16_t daemon_version, const char *file,
 #define CONFIG_JSON_MAX 65536
 
 /** Send a config request and read the daemon's length-prefixed JSON reply. */
-static char *config_exchange(int sock, MsgType type, const char *payload) {
+static char *config_exchange(IpcConnection sock, MsgType type, const char *payload) {
   uint32_t length = payload ? (uint32_t)strlen(payload) : 0;
   MsgHeader header = {.length = length, .type = type};
   if (ipc_write_exact(sock, &header, sizeof(header)) != 0)
@@ -448,7 +457,7 @@ static char *config_exchange(int sock, MsgType type, const char *payload) {
 }
 
 /** Fetch the full config response object, or NULL on transport/parse error. */
-static cJSON *config_fetch(int sock) {
+static cJSON *config_fetch(IpcConnection sock) {
   char *reply = config_exchange(sock, MSG_CONFIG_GET_V1, NULL);
   if (!reply)
     return NULL;
@@ -574,35 +583,20 @@ static bool config_assign(cJSON *config, const char *path, const char *text,
 }
 
 static bool config_write_json_file(const char *destination, cJSON *root) {
-  size_t length = strlen(destination);
-  if (length == 0 || length > 4000)
+  if (!*destination || strlen(destination) > 4000)
     return false;
-  char temporary[4096];
-  int written = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX",
-                         destination);
-  if (written < 0 || (size_t)written >= sizeof(temporary))
-    return false;
-  int fd = mkstemp(temporary);
-  if (fd < 0)
-    return false;
-  bool ok = fchmod(fd, 0600) == 0;
-  FILE *file = ok ? fdopen(fd, "wb") : NULL;
-  if (!file) {
-    close(fd);
-    unlink(temporary);
-    return false;
-  }
   char *text = cJSON_Print(root);
-  ok = text != NULL && fputs(text, file) != EOF && fputc('\n', file) != EOF &&
-       fflush(file) == 0 && fsync(fileno(file)) == 0;
-  if (text)
-    cJSON_free(text);
-  if (fclose(file) != 0)
-    ok = false;
-  if (ok)
-    ok = rename(temporary, destination) == 0;
-  if (!ok)
-    unlink(temporary);
+  if (!text)
+    return false;
+  size_t length = strlen(text);
+  char *line = malloc(length + 1);
+  if (line) {
+    memcpy(line, text, length);
+    line[length] = '\n';
+  }
+  cJSON_free(text);
+  bool ok = line && file_write_replace(destination, line, length + 1);
+  free(line);
   return ok;
 }
 
@@ -612,37 +606,11 @@ static void config_usage(void);
 
 static char *config_read_json_file(const char *source, char *error,
                                    size_t error_size) {
-  int fd = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  struct stat info;
-  if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
-      info.st_size <= 0 || info.st_size > CONFIG_IMPORT_MAX) {
-    if (fd >= 0)
-      close(fd);
-    snprintf(error, error_size, "Could not read settings file");
-    return NULL;
-  }
-  size_t length = (size_t)info.st_size;
-  char *buffer = malloc(length + 1);
-  if (!buffer) {
-    close(fd);
-    snprintf(error, error_size, "Out of memory");
-    return NULL;
-  }
-  size_t used = 0;
-  while (used < length) {
-    ssize_t got = read(fd, buffer + used, length - used);
-    if (got < 0 && errno == EINTR)
-      continue;
-    if (got <= 0) {
-      free(buffer);
-      close(fd);
-      snprintf(error, error_size, "Could not read settings file");
-      return NULL;
-    }
-    used += (size_t)got;
-  }
-  close(fd);
-  buffer[length] = '\0';
+  errno = 0;
+  char *buffer = file_read_bounded(source, CONFIG_IMPORT_MAX);
+  if (!buffer)
+    snprintf(error, error_size, "%s", errno == ENOMEM ? "Out of memory"
+                                                      : "Could not read settings file");
   return buffer;
 }
 
@@ -690,7 +658,7 @@ static bool config_keys_known(const cJSON *reference, const cJSON *candidate,
   return true;
 }
 
-static int config_export(int sock, int argc, char **argv) {
+static int config_export(IpcConnection sock, int argc, char **argv) {
   const char *destination = NULL;
   for (int i = 3; i < argc; i++) {
     if (strcmp(argv[i], "--out") == 0 && i + 1 < argc && !destination)
@@ -741,7 +709,7 @@ static int config_export(int sock, int argc, char **argv) {
   return 0;
 }
 
-static int config_import(int sock, int argc, char **argv) {
+static int config_import(IpcConnection sock, int argc, char **argv) {
   const char *source = NULL;
   for (int i = 3; i < argc; i++) {
     if (strcmp(argv[i], "--in") == 0 && i + 1 < argc && !source)
@@ -878,7 +846,7 @@ static void config_usage(void) {
   puts("  import FILE                    Validate and apply a settings JSON file");
 }
 
-static int run_config(int sock, int argc, char **argv) {
+static int run_config(IpcConnection sock, int argc, char **argv) {
   const char *sub = argc >= 3 ? argv[2] : "";
   if (strcmp(sub, "path") == 0) {
     char path[1024];
@@ -1032,12 +1000,12 @@ static int print_log_paths(void) {
       printf("%s\t(stderr)\t-\n", roles[i]);
     else
       printf("%s\t%s\t%s\n", roles[i], path,
-             access(path, F_OK) == 0 ? "present" : "missing");
+             file_path_exists(path) ? "present" : "missing");
   }
   const char *override = getenv("CDM_LOG_FILE");
   if (override && override[0])
     printf("override\t%s\t%s\n", override,
-           access(override, F_OK) == 0 ? "present" : "missing");
+           file_path_exists(override) ? "present" : "missing");
   return 0;
 }
 
@@ -1098,7 +1066,7 @@ static bool copy_from(FILE *file, long start) {
 }
 
 static int tail_file(const char *path, int count, bool follow) {
-  FILE *file = fopen(path, "rb");
+  FILE *file = file_fopen(path, "rb");
   if (!file) {
     fprintf(stderr, "cdm log: no log file at %s\n", path);
     return 1;
@@ -1135,7 +1103,7 @@ static int tail_file(const char *path, int count, bool follow) {
 
   for (;;) {
     if (!file) {
-      file = fopen(path, "rb");
+      file = file_fopen(path, "rb");
       if (!file) {
         dm_thread_sleep_ms(250);
         continue;
@@ -1204,6 +1172,7 @@ static const char *arch_name(void) {
 
 /* Update commands -------------------------------------------------------- */
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 static void format_epoch(int64_t epoch, char *out, size_t out_size) {
   if (!out || out_size == 0)
     return;
@@ -1213,7 +1182,7 @@ static void format_epoch(int64_t epoch, char *out, size_t out_size) {
   }
   time_t stamp = (time_t)epoch;
   struct tm broken;
-  if (localtime_r(&stamp, &broken)) {
+  if (dm_local_time(stamp, &broken)) {
     strftime(out, out_size, "%Y-%m-%d %H:%M:%S", &broken);
     return;
   }
@@ -1240,16 +1209,16 @@ static long long update_json_int(const cJSON *root, const char *key) {
 }
 
 /** Connect to a v19 daemon, or return -1 so the local path can run. */
-static int connect_update_daemon(uint16_t *version) {
+static IpcConnection connect_update_daemon(uint16_t *version) {
   if (!version)
-    return -1;
+    return IPC_INVALID_CONNECTION;
   *version = 1;
-  int sock = ipc_client_connect_compatible(15000, version);
-  if (sock < 0)
-    return -1;
+  IpcConnection sock = ipc_client_connect_compatible(15000, version);
+  if (!ipc_connection_valid(sock))
+    return IPC_INVALID_CONNECTION;
   if (*version < 19) {
     ipc_client_disconnect(sock);
-    return -1;
+    return IPC_INVALID_CONNECTION;
   }
   return sock;
 }
@@ -1281,7 +1250,7 @@ static void print_daemon_update_status(const cJSON *root) {
   char state_path[1024];
   update_state_path(state_path, sizeof(state_path));
   printf("state: %s (%s)\n", state_path,
-         access(state_path, F_OK) == 0 ? "present" : "missing");
+         file_path_exists(state_path) ? "present" : "missing");
   if (strcmp(update_json_string(root, "mode"), "off") == 0)
     puts("automatic checks are disabled");
 }
@@ -1338,8 +1307,8 @@ static int print_daemon_update_check(const cJSON *root) {
 /** Run status/check through a live v19 daemon. Returns -1 to fall back. */
 static int run_update_via_daemon(MsgType type, const char *payload) {
   uint16_t version = 1;
-  int sock = connect_update_daemon(&version);
-  if (sock < 0)
+  IpcConnection sock = connect_update_daemon(&version);
+  if (!ipc_connection_valid(sock))
     return -1;
   char *reply = config_exchange(sock, type, payload);
   ipc_client_disconnect(sock);
@@ -1675,7 +1644,7 @@ static int update_fetch_asset(const DownloadManagerConfig *config,
   }
 
   char error[256] = {0};
-  if (access(destination, F_OK) == 0 &&
+  if (file_path_exists(destination) &&
       cdm_update_verify_file(destination, state->latest_asset_size,
                              state->latest_asset_sha256,
                              state->latest_asset_signature, error,
@@ -1710,7 +1679,7 @@ static int update_fetch_asset(const DownloadManagerConfig *config,
                               sizeof(error))) {
     fprintf(stderr, "Update verification failed: %s\n",
             error[0] ? error : "unknown error");
-    (void)unlink(destination);
+    (void)file_remove(destination);
     return 1;
   }
 
@@ -1894,7 +1863,7 @@ static int run_update_apply(int argc, char **argv) {
     char marker[1200];
     if (snprintf(marker, sizeof(marker), "%s/.previous", root) <
             (int)sizeof(marker) &&
-        access(marker, F_OK) == 0) {
+        file_path_exists(marker)) {
       FILE *file = fopen(marker, "rb");
       if (file) {
         size_t got = fread(recorded, 1, sizeof(recorded) - 1, file);
@@ -1918,12 +1887,17 @@ static int run_update_apply(int argc, char **argv) {
     printf("The previous version (%s) is retained for rollback.\n",
            state.previous_version);
   if (restart && restart_exe[0]) {
-    pid_t daemon_pid = 0;
+    IpcProcessId daemon_pid = 0;
     bool have_daemon = ipc_server_get_pid(&daemon_pid) > 0 && daemon_pid > 0;
     if (cdm_update_spawn_restart(restart_exe,
                                  have_daemon ? daemon_pid : 0) == 0) {
-      if (have_daemon)
+      if (have_daemon) {
+#ifdef _WIN32
+        (void)ipc_server_request_shutdown();
+#else
         (void)kill(daemon_pid, SIGTERM);
+#endif
+      }
       puts("Restarting the daemon...");
     } else {
       fputs("Could not start the restart helper; restart cdm manually.\n",
@@ -2028,9 +2002,10 @@ static int run_update(int argc, char **argv) {
   return 1;
 }
 
+#endif
 static void doctor_path(const char *label, const char *path) {
   printf("  %-12s %s (%s)\n", label, path,
-         access(path, F_OK) == 0 ? "present" : "missing");
+         file_path_exists(path) ? "present" : "missing");
 }
 
 static int run_doctor(void) {
@@ -2047,6 +2022,9 @@ static int run_doctor(void) {
   printf("install source: %s%s\n", cdm_install_source_name(install_source),
          cdm_install_source_is_managed(install_source) ? " (package-managed)"
                                                        : "");
+#ifdef CDM_WINDOWS_LIFECYCLE
+  puts("update: unsupported in this build");
+#else
   DownloadManagerConfig update_config;
   config_get(&update_config);
   CdmUpdateState update_state;
@@ -2058,6 +2036,7 @@ static int run_doctor(void) {
   printf("update: channel=%s mode=%s last_check=%s\n",
          update_config.update_channel, update_config.update_mode, last_check);
 
+#endif
   char config_path[1024];
   char data_dir[1024];
   char state_dir[1024];
@@ -2066,23 +2045,31 @@ static int run_doctor(void) {
   cdm_path_dir(CDM_PATH_DATA, data_dir, sizeof(data_dir));
   cdm_path_dir(CDM_PATH_STATE, state_dir, sizeof(state_dir));
   ipc_socket_path(socket_path, sizeof(socket_path));
+  IpcProcessId pid = 0;
+  int daemon = ipc_server_get_pid(&pid);
 
   puts("paths:");
   doctor_path("config", config_path);
   doctor_path("data", data_dir);
   doctor_path("state", state_dir);
+#ifdef _WIN32
+  char cache_dir[1024];
+  cdm_path_dir(CDM_PATH_CACHE, cache_dir, sizeof(cache_dir));
+  doctor_path("cache", cache_dir);
+  printf("  %-12s %s (%s)\n", "socket", socket_path,
+         daemon > 0 ? "listening" : daemon == 0 ? "missing" : "probe failed");
+#else
   doctor_path("socket", socket_path);
+#endif
 
-  pid_t pid = 0;
-  int daemon = ipc_server_get_pid(&pid);
   if (daemon == 1)
-    printf("daemon: running (pid %ld)\n", (long)pid);
+    printf("daemon: running (pid %lu)\n", (unsigned long)pid);
   else if (daemon == 0)
     puts("daemon: not running");
   else
     printf("daemon: probe failed (%s)\n", strerror(errno));
 
-  if (access(config_path, F_OK) != 0) {
+  if (!file_path_exists(config_path)) {
     puts("config: missing (defaults apply)");
   } else {
     char error[256] = {0};
@@ -2105,7 +2092,7 @@ static int run_doctor(void) {
   char daemon_log[1024];
   log_default_path("daemon", daemon_log, sizeof(daemon_log));
   puts("recent daemon log (last 100 lines):");
-  if (daemon_log[0] && access(daemon_log, F_OK) == 0)
+  if (daemon_log[0] && file_path_exists(daemon_log))
     (void)tail_file(daemon_log, 100, false);
   else
     puts("(missing)");
@@ -2208,14 +2195,16 @@ int run_cli(int argc, char **argv) {
     fclose(probe);
   }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
   /* Update checks are local: they read config and state, not the daemon. */
   if (argc >= 2 && strcmp(argv[1], "update") == 0)
     return run_update(argc, argv);
+#endif
 
   /* ---------- connect to daemon ---------- */
   uint16_t daemon_version = 1;
-  int sock = ipc_client_connect_compatible(-1, &daemon_version);
-  if (sock < 0) {
+  IpcConnection sock = ipc_client_connect_compatible(-1, &daemon_version);
+  if (!ipc_connection_valid(sock)) {
     LOG_ERROR("Cannot connect to daemon");
     fprintf(stderr, "%s\n", tr("cli.error.daemon"));
     return 1;
@@ -2231,11 +2220,13 @@ int run_cli(int argc, char **argv) {
   } else if (strcmp(cmd, "config") == 0) {
     ret = run_config(sock, argc, argv);
 
+#ifndef CDM_WINDOWS_LIFECYCLE
   } else if (strcmp(cmd, "export") == 0) {
     ret = run_export(sock, daemon_version, argc, argv);
 
   } else if (strcmp(cmd, "import") == 0) {
     ret = run_import(sock, daemon_version, argc, argv);
+#endif
 
   } else if (strcmp(cmd, "add") == 0 && argc >= 3 &&
              strcmp(argv[2], "--file") == 0) {

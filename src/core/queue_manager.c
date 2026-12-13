@@ -12,13 +12,17 @@
 #include "../utils/path.h"
 
 #include <errno.h>
+#ifndef CDM_WINDOWS_LIFECYCLE
 #include <libgen.h>
+#endif
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
+#ifndef CDM_WINDOWS_LIFECYCLE
 #include <unistd.h>
+#endif
 
 /* Internal state */
 static Download *g_head = NULL;
@@ -53,6 +57,7 @@ bool category_for_filename(const char *name, Category *out) {
   return found_default;
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 static bool request_options_present(const RequestOptions *opts) {
   return opts &&
          (opts->cookie[0] != '\0' || opts->referrer[0] != '\0' ||
@@ -61,6 +66,7 @@ static bool request_options_present(const RequestOptions *opts) {
           opts->auth_password[0] != '\0');
 }
 
+#endif
 static void clear_browser_request(Download *download) {
   if (!download->request || !download->request->browser_context)
     return;
@@ -71,14 +77,17 @@ static void clear_browser_request(Download *download) {
 }
 
 static void free_download(Download *download) {
+#ifndef CDM_WINDOWS_LIFECYCLE
   if (download->media_kind == DOWNLOAD_MEDIA_HLS)
     hls_discard_state(download->dest_path);
   if (download->media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(download->dest_path);
+#endif
   clear_browser_request(download);
   free(download->request);
   free(download);
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 /* Static helpers */
 
 /**
@@ -166,6 +175,7 @@ static bool is_safe_dest_path(const char *path) {
   return true;
 }
 
+#endif
 /**
  * One‑time initialisation of the global mutex.
  */
@@ -175,6 +185,7 @@ static void ensure_mutex(void) { call_once(&g_mutex_once, initialize_mutex); }
 
 /* Lifecycle */
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 static uint32_t add_download(const char *url, const char *dest_path,
                              const RequestOptions *opts, bool auto_filename) {
   ensure_mutex();
@@ -235,6 +246,7 @@ uint32_t queue_manager_add_auto(const char *url, const char *dest_path,
   return add_download(url, dest_path, opts, true);
 }
 
+#endif
 void queue_manager_add_existing(Download *d) {
   ensure_mutex();
 
@@ -255,6 +267,7 @@ void queue_manager_seed_next_id(uint32_t min_next_id) {
   dm_mutex_unlock(&g_mutex);
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 void queue_manager_remove(uint32_t id) {
   ensure_mutex();
 
@@ -280,6 +293,7 @@ void queue_manager_remove(uint32_t id) {
   dm_mutex_unlock(&g_mutex);
 }
 
+#endif
 bool queue_manager_forget_locked(uint32_t id) {
   Download **prev_ptr = &g_head;
   while (*prev_ptr != NULL) {
@@ -680,8 +694,10 @@ void queue_manager_clear_resume_state(uint32_t id) {
   for (Download *cur = g_head; cur != NULL; cur = cur->next) {
     if (cur->id != id)
       continue;
+#ifndef CDM_WINDOWS_LIFECYCLE
     if (cur->media_kind == DOWNLOAD_MEDIA_HLS) hls_discard_state(cur->dest_path);
     if (cur->media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(cur->dest_path);
+#endif
     memset(cur->chunks, 0, sizeof(cur->chunks));
     cur->chunk_count = 0;
     cur->total_size = 0;

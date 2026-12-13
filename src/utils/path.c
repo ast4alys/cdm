@@ -6,7 +6,11 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
 #include <sys/stat.h>
 
 bool path_extension_in_list(const char *filename, const char *extensions) {

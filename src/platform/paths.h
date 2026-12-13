@@ -5,6 +5,7 @@
 #define PLATFORM_PATHS_H
 
 #include <stddef.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,6 +54,11 @@ int cdm_path_create(const char *directory);
 
 /** Legacy pre-Phase-0 config location, used only for migration. */
 void cdm_path_legacy_config_file(char *out, size_t out_size);
+
+#ifdef _WIN32
+void cdm_path_windows_download_dir(char *out, size_t out_size);
+bool cdm_path_windows_download_dir_allowed(const char *path);
+#endif
 
 #ifdef __cplusplus
 }

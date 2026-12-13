@@ -19,7 +19,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifndef CDM_WINDOWS_LIFECYCLE
 #include <unistd.h>
+#endif
 
 /* Global state */
 
@@ -521,6 +523,7 @@ void db_close(void) {
   }
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 static int delete_rows_for_id(const char *sql, uint32_t id) {
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
@@ -600,6 +603,8 @@ rollback:
   free(path);
   return result;
 }
+
+#endif
 
 static void read_queue_row(sqlite3_stmt *stmt, Queue *out) {
   memset(out, 0, sizeof(*out));
@@ -1499,6 +1504,7 @@ int db_restore_queue(void) {
   return 0;
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 static int create_import_backup(void) {
   const char *source = sqlite3_db_filename(g_db, "main");
   if (!source || !source[0])
@@ -1632,3 +1638,4 @@ finish:
   }
   return result;
 }
+#endif

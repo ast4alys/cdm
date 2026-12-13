@@ -14,7 +14,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#define execv _execv
+#else
 #include <unistd.h>
+#endif
 
 /* Forward declarations for the daemon and CLI entry points. */
 int run_daemon(void);
@@ -37,8 +42,13 @@ static void print_version(void) {
  *
  * Returns only when no usable cdm-gui could be executed.
  */
+#ifndef CDM_WINDOWS_LIFECYCLE
 static void exec_rust_gui(void) {
+#ifdef _WIN32
+  const char *const gui_argv[] = {"cdm-gui", NULL};
+#else
   char *const gui_argv[] = {(char *)"cdm-gui", NULL};
+#endif
   char candidate[1024] = {0};
 
   const char *override = getenv("CDM_GUI_BINARY");
@@ -86,6 +96,38 @@ static int gui_unavailable(void) {
           IPC_PROTOCOL_VERSION);
   return 1;
 }
+#else
+static int lifecycle_unsupported(const char *command) {
+  fprintf(stderr, "cdm: %s is unsupported in the Windows lifecycle build.\n",
+          command);
+  return 1;
+}
+
+/* Reject deferred CLI commands before config initialization or auto-start. */
+static const char *deferred_command(int argc, char **argv) {
+  if (argc < 2 || strcmp(argv[1], "gui") == 0 || strcmp(argv[1], "ui") == 0)
+    return "GUI";
+  const char *command = argv[1];
+  int subcommand = 2;
+  if (strcmp(command, "cli") == 0 && argc >= 3) {
+    command = argv[2];
+    subcommand = 3;
+  }
+  if (strcmp(command, "browser") == 0 || strcmp(command, "update") == 0 ||
+      strcmp(command, "update-helper") == 0 || strcmp(command, "add") == 0 ||
+      strcmp(command, "pause") == 0 || strcmp(command, "resume") == 0 ||
+      strcmp(command, "cancel") == 0 || strcmp(command, "import") == 0 ||
+      strcmp(command, "export") == 0)
+    return command;
+  if (argc > subcommand) {
+    const char *action = argv[subcommand];
+    if ((strcmp(command, "daemon") == 0 || strcmp(command, "--daemon") == 0) &&
+        (strcmp(action, "enable") == 0 || strcmp(action, "disable") == 0))
+      return "login autostart";
+  }
+  return NULL;
+}
+#endif
 
 /**
  * Make sure the daemon is running.
@@ -123,12 +165,40 @@ static int ensure_daemon_running(void) {
   return -1;
 }
 
+static int stop_daemon(void) {
+  bool requested = false;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    if (!requested)
+      requested = ipc_server_request_shutdown() == 0;
+    IpcDaemonLock lock = IPC_INVALID_DAEMON_LOCK;
+    int result = ipc_daemon_lock_acquire(&lock);
+    if (result == 0) {
+      ipc_daemon_lock_release(lock);
+      if (!ipc_server_is_running())
+        return 0;
+    }
+    if (result < 0)
+      break;
+    dm_thread_sleep_ms(100);
+  }
+  fputs("cdm daemon: could not confirm shutdown\n", stderr);
+  return 1;
+}
+
 int main(int argc, char **argv) {
+#ifndef CDM_WINDOWS_LIFECYCLE
   /* Internal restart helper: wait for the old daemon, then exec the new one. */
   if (argc >= 2 && strcmp(argv[1], "update-helper") == 0)
     return cdm_update_helper_main(argc - 1, argv + 1);
+#endif
 
   /* Version reporting is local and never needs config or a running daemon. */
+  if ((argc == 2 && strcmp(argv[1], "--ipc-version") == 0) ||
+      (argc == 3 && strcmp(argv[1], "cli") == 0 &&
+       strcmp(argv[2], "--ipc-version") == 0)) {
+    printf("%u\n", (unsigned)IPC_PROTOCOL_VERSION);
+    return 0;
+  }
   if (argc == 2 && (strcmp(argv[1], "--version") == 0 ||
                     strcmp(argv[1], "-V") == 0 ||
                     strcmp(argv[1], "version") == 0)) {
@@ -141,6 +211,12 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+#ifdef CDM_WINDOWS_LIFECYCLE
+  const char *unsupported = deferred_command(argc, argv);
+  if (unsupported)
+    return lifecycle_unsupported(unsupported);
+#endif
+
   /* CLI diagnostics go to stderr; the daemon replaces this with a file. */
   LogConfig log_config = {.file = "", .stderr_copy = true};
   LogInitOptions log_options = {.role = "cli", .config = &log_config};
@@ -151,11 +227,15 @@ int main(int argc, char **argv) {
       (strcmp(argv[1], "daemon") == 0 || strcmp(argv[1], "--daemon") == 0)) {
     if (argc == 2)
       return run_daemon();
+    if (argc == 3 && strcmp(argv[2], "stop") == 0)
+      return stop_daemon();
+    if (argc == 3 && strcmp(argv[2], "restart") == 0)
+      return stop_daemon() != 0 || ensure_daemon_running() != 0;
     if (argc == 3 && (strcmp(argv[2], "enable") == 0 ||
                       strcmp(argv[2], "disable") == 0 ||
                       strcmp(argv[2], "status") == 0))
       return daemon_autostart_command(argv[2]);
-    fprintf(stderr, "Usage: cdm daemon [enable|disable|status]\n");
+    fprintf(stderr, "Usage: cdm daemon [enable|disable|status|stop|restart]\n");
     return 2;
   }
 
@@ -167,6 +247,7 @@ int main(int argc, char **argv) {
 
   config_init(NULL);
 
+#ifndef CDM_WINDOWS_LIFECYCLE
   /* No arguments → ensure daemon is running, then launch GUI. */
   if (argc < 2) {
     if (ensure_daemon_running() != 0)
@@ -174,9 +255,10 @@ int main(int argc, char **argv) {
     exec_rust_gui();
     return gui_unavailable();
   }
+#endif
 
   const char *mode = argv[1];
-
+#ifndef CDM_WINDOWS_LIFECYCLE
   if (strcmp(mode, "update") == 0)
     return run_cli(argc, argv);
 
@@ -186,6 +268,7 @@ int main(int argc, char **argv) {
     exec_rust_gui();
     return gui_unavailable();
   }
+#endif
 
   if (strcmp(mode, "cli") == 0) {
     if (argc >= 3 && (strcmp(argv[2], "log") == 0 ||
@@ -205,11 +288,13 @@ int main(int argc, char **argv) {
     return run_cli(argc, argv);
   }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
   if (strcmp(mode, "browser") == 0)
     return browser_install_main(argc - 1, argv + 1);
+#endif
 
   /* User-friendly usage (not a log message). */
-  fprintf(stderr, "Usage: %s [daemon [enable|disable|status]|gui|cli|config|log|doctor|update|version]\n", argv[0]);
+  fprintf(stderr, "Usage: %s [daemon [enable|disable|status|stop|restart]|gui|cli|config|log|doctor|update|version]\n", argv[0]);
   fprintf(stderr, "  daemon  — Run in background or manage login autostart\n");
   fprintf(stderr, "  gui     — Open the Rust graphical client (default)\n");
   fprintf(stderr, "  cli     — Command-line interface\n");

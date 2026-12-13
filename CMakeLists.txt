@@ -100,8 +100,8 @@ target_include_directories(cdm_vendor PUBLIC src/vendor)
 
 include(cmake/ClientAssets.cmake)
 
-# Build the verified components first while the Windows runtime is being ported.
-if(DOWNLOADMGR_FOUNDATION_ONLY)
+# Windows shares the foundation dependencies and fixtures with its lifecycle build.
+if(WIN32 OR DOWNLOADMGR_FOUNDATION_ONLY)
     include(cmake/Foundation.cmake)
     return()
 endif()
@@ -182,6 +182,7 @@ set(PLATFORM_SOURCES
     src/platform/diskspace.c
     src/platform/file_io.c
     src/platform/install_source.c
+    src/platform/ipc_framing.c
     src/platform/ipc_socket.c
     src/platform/log_sink.c
     src/platform/open_path.c
@@ -197,9 +198,11 @@ set(PLATFORM_SOURCES
 # versioned-directory + symlink adapter; macOS adds app-bundle swapping and
 # Windows uses Win32 rename/symlink primitives.
 if(WIN32)
-    list(APPEND PLATFORM_SOURCES src/platform/update_windows.c)
+    list(APPEND PLATFORM_SOURCES src/platform/ipc_transport_windows.c
+         src/platform/update_windows.c)
 else()
-    list(APPEND PLATFORM_SOURCES src/platform/update_posix.c)
+    list(APPEND PLATFORM_SOURCES src/platform/ipc_transport_unix.c
+         src/platform/update_posix.c)
     if(APPLE)
         list(APPEND PLATFORM_SOURCES src/platform/update_macos.c)
     endif()
@@ -310,7 +313,7 @@ endif()
 
 if(WIN32)
     target_link_libraries(downloadmgr_core PUBLIC
-        ws2_32 comdlg32 ole32 shell32 advapi32)
+        ws2_32 comdlg32 ole32 shell32 advapi32 bcrypt)
 elseif(UNIX)
     target_link_libraries(downloadmgr_core PUBLIC pthread)
 endif()

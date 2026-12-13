@@ -6,6 +6,25 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  const void *data;
+  size_t length;
+} FileBytes;
+
+static bool write_bytes(FILE *file, void *context) {
+  const FileBytes *bytes = context;
+  return bytes->length == 0 ||
+         fwrite(bytes->data, 1, bytes->length, file) == bytes->length;
+}
+
+bool file_write_replace(const char *path, const void *data, size_t length) {
+  FileBytes bytes = {data, length};
+  return file_write_replace_stream(path, write_bytes, &bytes);
+}
 
 /* POSIX implementation */
 #ifndef _WIN32
@@ -131,12 +150,315 @@ uint64_t file_get_size(const char *path) {
 }
 
 void file_close(FileHandle fd) { close(fd); }
+int file_remove(const char *path) { return unlink(path); }
+FILE *file_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+int file_rename(const char *from, const char *to) { return rename(from, to); }
+bool file_stdin_is_terminal(void) { return isatty(STDIN_FILENO) != 0; }
+bool file_path_exists(const char *path) { return access(path, F_OK) == 0; }
+
+bool file_resolve_existing(const char *path, char *out, size_t out_size) {
+  char *full = realpath(path, NULL);
+  bool fits = full && strlen(full) < out_size;
+  if (fits)
+    memcpy(out, full, strlen(full) + 1);
+  free(full);
+  return fits;
+}
+
+char *file_read_bounded(const char *path, size_t limit) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return NULL;
+  struct stat info;
+  char *data = NULL;
+  if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 &&
+      (uintmax_t)info.st_size <= limit && (uintmax_t)info.st_size < SIZE_MAX) {
+    size_t size = (size_t)info.st_size;
+    data = malloc(size + 1);
+    if (data) {
+      size_t offset = 0;
+      while (offset < size) {
+        ssize_t count = read(fd, data + offset, size - offset);
+        if (count < 0 && errno == EINTR)
+          continue;
+        if (count <= 0)
+          break;
+        offset += (size_t)count;
+      }
+      if (offset == size)
+        data[size] = '\0';
+      else {
+        free(data);
+        data = NULL;
+      }
+    }
+  }
+  int saved_errno = errno;
+  close(fd);
+  errno = saved_errno;
+  return data;
+}
+
+bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
+                               void *context) {
+  char temporary[4096];
+  int count = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
+  if (count < 0 || (size_t)count >= sizeof(temporary))
+    return false;
+  int fd = mkstemp(temporary);
+  if (fd < 0)
+    return false;
+  FILE *file = fchmod(fd, 0600) == 0 ? fdopen(fd, "wb") : NULL;
+  bool ok = file && writer(file, context) && fflush(file) == 0 && fsync(fd) == 0;
+  if (file) {
+    if (fclose(file) != 0)
+      ok = false;
+  } else {
+    close(fd);
+  }
+  if (ok)
+    ok = rename(temporary, path) == 0;
+  if (!ok)
+    unlink(temporary);
+  else {
+    int parent = open(dirname(temporary), O_RDONLY | O_CLOEXEC);
+    if (parent >= 0) {
+      (void)fsync(parent);
+      close(parent);
+    }
+  }
+  return ok;
+}
 
 /* Windows implementation */
 #else
 
 #define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
+#include <io.h>
+#include <limits.h>
+#include <share.h>
 #include <windows.h>
+#include <bcrypt.h>
+#include <wchar.h>
+
+static wchar_t *file_wide_path(const char *path) {
+  if (!path || !*path)
+    return NULL;
+  int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                   NULL, 0);
+  if (!length)
+    return NULL;
+  wchar_t *wide = malloc((size_t)length * sizeof(*wide));
+  if (!wide)
+    return NULL;
+  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
+                           length)) {
+    free(wide);
+    return NULL;
+  }
+  return wide;
+}
+
+int file_remove(const char *path) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide)
+    return -1;
+  bool ok = DeleteFileW(wide) != 0;
+  free(wide);
+  return ok ? 0 : -1;
+}
+
+FILE *file_fopen(const char *path, const char *mode) {
+  wchar_t *wide_path = file_wide_path(path);
+  wchar_t *wide_mode = file_wide_path(mode);
+  FILE *file = NULL;
+  int error = EINVAL;
+  if (wide_path && wide_mode) {
+    /* Diagnostics can read a log while the daemon holds it open for append. */
+    file = _wfsopen(wide_path, wide_mode, _SH_DENYNO);
+    error = errno;
+  }
+  free(wide_mode);
+  free(wide_path);
+  if (!file)
+    errno = error;
+  return file;
+}
+
+int file_rename(const char *from, const char *to) {
+  wchar_t *wide_from = file_wide_path(from);
+  wchar_t *wide_to = file_wide_path(to);
+  int result = -1;
+  if (wide_from && wide_to)
+    result = _wrename(wide_from, wide_to);
+  else
+    errno = EINVAL;
+  free(wide_to);
+  free(wide_from);
+  return result;
+}
+
+bool file_stdin_is_terminal(void) { return _isatty(_fileno(stdin)) != 0; }
+
+bool file_path_exists(const char *path) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide)
+    return false;
+  bool exists = GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES;
+  free(wide);
+  return exists;
+}
+
+bool file_resolve_existing(const char *path, char *out, size_t out_size) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide || !out_size) {
+    free(wide);
+    return false;
+  }
+  HANDLE file = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  free(wide);
+  if (file == INVALID_HANDLE_VALUE)
+    return false;
+  DWORD capacity = GetFinalPathNameByHandleW(file, NULL, 0, VOLUME_NAME_DOS);
+  wchar_t *full = capacity && capacity <= 32768
+                       ? malloc((size_t)capacity * sizeof(*full))
+                       : NULL;
+  DWORD length = full ? GetFinalPathNameByHandleW(file, full, capacity,
+                                                 VOLUME_NAME_DOS) : 0;
+  CloseHandle(file);
+  /* Strip the extended prefix only for a local drive path. */
+  bool ok = length >= 7 && length < capacity &&
+            wcsncmp(full, L"\\\\?\\", 4) == 0 && full[5] == L':' &&
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full + 4, -1,
+                                out, out_size > INT_MAX ? INT_MAX : (int)out_size,
+                                NULL, NULL) != 0;
+  free(full);
+  return ok;
+}
+
+char *file_read_bounded(const char *path, size_t limit) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide)
+    return NULL;
+  HANDLE file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+                            NULL);
+  free(wide);
+  if (file == INVALID_HANDLE_VALUE)
+    return NULL;
+  char *data = NULL;
+  BY_HANDLE_FILE_INFORMATION info;
+  if (GetFileType(file) == FILE_TYPE_DISK &&
+      GetFileInformationByHandle(file, &info) &&
+      !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+    uint64_t size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    if (size && size <= limit && size < SIZE_MAX) {
+      data = malloc((size_t)size + 1);
+      if (data) {
+        size_t offset = 0;
+        while (offset < size) {
+          DWORD count;
+          DWORD requested = size - offset > MAXDWORD ? MAXDWORD : (DWORD)(size - offset);
+          if (!ReadFile(file, data + offset, requested, &count, NULL) || !count)
+            break;
+          offset += count;
+        }
+        if (offset == size)
+          data[offset] = '\0';
+        else {
+          free(data);
+          data = NULL;
+        }
+      }
+    }
+  }
+  CloseHandle(file);
+  return data;
+}
+
+bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
+                               void *context) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide)
+    return false;
+  size_t capacity = wcslen(wide) + _countof(L".tmp.0123456789abcdef");
+  wchar_t *temporary = malloc(capacity * sizeof(*temporary));
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  for (int attempt = 0; temporary && attempt < 8; ++attempt) {
+    uint64_t random;
+    if (BCryptGenRandom(NULL, (unsigned char *)&random, sizeof(random),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 ||
+        swprintf(temporary, capacity, L"%ls.tmp.%016llx", wide,
+                 (unsigned long long)random) < 0)
+      break;
+    handle = CreateFileW(temporary, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
+      break;
+  }
+  bool ok = false;
+  if (handle != INVALID_HANDLE_VALUE) {
+    int fd = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY);
+    FILE *file = fd >= 0 ? _fdopen(fd, "wb") : NULL;
+    if (file) {
+      ok = writer(file, context) && fflush(file) == 0 && FlushFileBuffers(handle);
+      if (fclose(file) != 0)
+        ok = false;
+    } else if (fd >= 0) {
+      _close(fd);
+    } else {
+      CloseHandle(handle);
+    }
+    if (ok)
+      ok = MoveFileExW(temporary, wide, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok)
+      DeleteFileW(temporary);
+  }
+  free(temporary);
+  free(wide);
+  return ok;
+}
+
+static bool create_directory(wchar_t *path) {
+  if (CreateDirectoryW(path, NULL))
+    return true;
+  if (GetLastError() != ERROR_ALREADY_EXISTS)
+    return false;
+  DWORD attrs = GetFileAttributesW(path);
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int file_ensure_directory(const char *path) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide)
+    return -1;
+  DWORD capacity = GetFullPathNameW(wide, 0, NULL, NULL);
+  wchar_t *full = capacity && capacity <= 32767
+                       ? malloc((size_t)capacity * sizeof(*full))
+                       : NULL;
+  DWORD length = full ? GetFullPathNameW(wide, capacity, full, NULL) : 0;
+  free(wide);
+  /* The Windows port currently qualifies local drive paths. */
+  if (length < 3 || length >= capacity || full[1] != L':' || full[2] != L'\\') {
+    free(full);
+    return -1;
+  }
+  bool ok = true;
+  for (wchar_t *part = full + 3; ok && *part; ++part) {
+    if (*part == L'\\') {
+      *part = L'\0';
+      ok = create_directory(full);
+      *part = L'\\';
+    }
+  }
+  if (ok)
+    ok = create_directory(full);
+  free(full);
+  return ok ? 0 : -1;
+}
 
 FileHandle file_open_rw(const char *path) {
   HANDLE h =

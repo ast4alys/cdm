@@ -103,7 +103,7 @@ static bool write_json(FILE *file, cJSON *object) {
   cJSON_free(rendered);
   return ok;
 }
-static bool write_row(FILE *file, const IpcDownloadRecord *row, int sock,
+static bool write_row(FILE *file, const IpcDownloadRecord *row, IpcConnection sock,
                       bool secrets) {
   cJSON *item = cJSON_CreateObject();
   if (!item)
@@ -131,7 +131,7 @@ static bool write_row(FILE *file, const IpcDownloadRecord *row, int sock,
   cJSON_Delete(item);
   return ok;
 }
-static bool write_history(FILE *file, int sock, bool secrets) {
+static bool write_history(FILE *file, IpcConnection sock, bool secrets) {
   IpcDownloadRecord *rows = calloc(IPC_LIST_PAGE_MAX, sizeof(*rows));
   if (!rows)
     return false;
@@ -164,9 +164,9 @@ static bool write_history(FILE *file, int sock, bool secrets) {
   free(rows);
   return ok && fputc(']', file) != EOF;
 }
-int export_json_file(int sock, uint16_t daemon_version,
+int export_json_file(IpcConnection sock, uint16_t daemon_version,
                      const char *destination, bool history, bool secrets) {
-  if (sock < 0 || !destination || !destination[0] ||
+  if (!ipc_connection_valid(sock) || !destination || !destination[0] ||
       daemon_version < 2 || (history && daemon_version < 13) ||
       (history && secrets && daemon_version < 3))
     return -1;

@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,30 @@ uint64_t file_get_size(const char *path);
 
 /** Close a file handle. */
 void file_close(FileHandle fd);
+
+/** Remove a file at a UTF-8 path. Returns 0 on success, -1 on failure. */
+int file_remove(const char *path);
+
+/** Open a UTF-8 path using stdio. */
+FILE *file_fopen(const char *path, const char *mode);
+/** Rename a UTF-8 path. On Windows the destination must not exist. */
+int file_rename(const char *from, const char *to);
+
+bool file_stdin_is_terminal(void);
+bool file_path_exists(const char *path);
+
+/** Resolve an existing file to an absolute UTF-8 path. */
+bool file_resolve_existing(const char *path, char *out, size_t out_size);
+
+/** Read a nonempty regular file without following the final link. */
+char *file_read_bounded(const char *path, size_t limit);
+
+/** Publish bytes through an exclusively created sibling temporary file. */
+bool file_write_replace(const char *path, const void *data, size_t length);
+
+/** Serialize to the same temporary file used by file_write_replace. */
+bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
+                               void *context);
 
 /** Create a directory and any missing parent directories. */
 int file_ensure_directory(const char *path);

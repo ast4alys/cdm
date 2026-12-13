@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef CDM_WINDOWS_LIFECYCLE
 #include <unistd.h>
 
 #define SCHEDULER_MAX_WORKERS 64
@@ -210,6 +211,7 @@ static void reap_finished_workers(void) {
   }
 }
 
+#endif
 /* Public API */
 
 static int parse_schedule_time(const char value[6]) {
@@ -234,8 +236,7 @@ SchedulerQueueState scheduler_queue_state(const Queue *queue, time_t now) {
   if (start < 0 || stop < 0 || start == stop)
     return SCHEDULED_IDLE;
   struct tm local;
-  /* TODO(platform): use localtime_s when building this scheduler on Windows. */
-  if (!localtime_r(&now, &local))
+  if (!dm_local_time(now, &local))
     return SCHEDULED_IDLE;
   int minute = local.tm_hour * 60 + local.tm_min;
   bool active = start < stop ? minute >= start && minute < stop
@@ -243,6 +244,7 @@ SchedulerQueueState scheduler_queue_state(const Queue *queue, time_t now) {
   return active ? SCHEDULED_ACTIVE : SCHEDULED_IDLE;
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 void scheduler_schedule_tick_at(time_t now) {
   Queue *queues = NULL;
   size_t count = 0;
@@ -466,3 +468,4 @@ void scheduler_report_progress(void) {
   }
   tray_set_progress(tray_received, unknown_total ? 0 : tray_total);
 }
+#endif

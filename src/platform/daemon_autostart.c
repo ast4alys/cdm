@@ -68,10 +68,10 @@ static int windows_show_status(void) {
   printf("Autostart: %s\n", enabled ? "enabled" : "disabled");
   printf("Entry: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\"
          "cdm-daemon\n");
-  pid_t pid = 0;
+  IpcProcessId pid = 0;
   int daemon_state = ipc_server_get_pid(&pid);
   if (daemon_state == 1)
-    printf("Daemon: running (pid %ld)\n", (long)pid);
+    printf("Daemon: running (pid %lu)\n", (unsigned long)pid);
   else
     printf("Daemon: not running\n");
   return daemon_state < 0 ? -1 : 0;

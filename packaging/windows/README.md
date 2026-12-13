@@ -107,13 +107,25 @@ cmake --build --preset windows-x64-core-check
 ctest --preset windows-x64
 ```
 
-Expect four passing tests with Node installed. The C foundation executable
+Expect five passing tests with Node installed. The C foundation executable
 checks range planning, atomics, parsers and dependency DLLs. The native
-disk-space test uses a Unicode directory and file, and two tests cover the
-browser extensions.
+disk-space test uses a Unicode directory and file. The IPC test covers
+named pipes and detached launch with a subprocess fixture, and two tests
+cover the browser extensions.
+
+Use the lifecycle preset to build the production daemon and CLI and run the
+Windows state and lifecycle checks alongside the foundation tests.
+
+```powershell
+cmake --preset windows-x64-lifecycle
+cmake --build --preset windows-x64-lifecycle
+ctest --test-dir build-windows-x64 --output-on-failure
+```
+
 For the full Phase 1 desktop check, reuse that build directory:
 
 ```powershell
+cmake --preset windows-x64
 cmake --build --preset windows-x64
 .\build-windows-x64\cdm-gui.exe --ipc-version
 .\build-windows-x64\cdm-gui.exe
@@ -121,7 +133,7 @@ cmake --build --preset windows-x64
 
 Compare the printed number with `IPC_PROTOCOL_VERSION` in
 `src/platform/ipc_protocol.h` (currently 21). Confirm the CDM window opens
-and close it. The daemon, CLI and browser host are later milestones.
+and close it. Production GUI integration and the browser host are later milestones.
 
 For another revision, run `git pull --ff-only` on Windows and repeat the
 configure/build/test commands in the same checkout. To report a failure,

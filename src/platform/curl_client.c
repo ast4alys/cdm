@@ -11,7 +11,12 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#define strtok_r strtok_s
+#else
 #include <strings.h>
+#endif
 
 /* Internal helpers */
 

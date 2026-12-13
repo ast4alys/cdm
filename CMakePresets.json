@@ -61,6 +61,15 @@
         "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
       },
       "description": "Native Phase 1 tests and desktop client on a Windows x64 developer machine."
+    },
+    {
+      "name": "windows-x64-lifecycle",
+      "displayName": "Windows x64 daemon and CLI lifecycle",
+      "inherits": "windows-x64",
+      "cacheVariables": {
+        "DOWNLOADMGR_FOUNDATION_ONLY": "OFF",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -81,12 +90,18 @@
       "configurePreset": "windows-x64"
     },
     {
+      "name": "windows-x64-lifecycle",
+      "configurePreset": "windows-x64-lifecycle"
+    },
+    {
       "name": "windows-x64-core-check",
       "displayName": "Build Phase 1 C tests and browser bundles",
       "configurePreset": "windows-x64",
       "targets": [
+        "cdm_windows_lifecycle_compile",
         "test_foundation",
         "test_diskspace",
+        "test_ipc_windows",
         "browser_extension_bundle"
       ]
     }

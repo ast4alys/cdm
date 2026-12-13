@@ -10,12 +10,26 @@
 
 #ifdef _WIN32
 
+#include <limits.h>
+#include <stdlib.h>
+#include <wchar.h>
 #include <windows.h>
 
 void get_self_exe_path(char *buf, size_t buf_size) {
-  DWORD len = GetModuleFileNameA(NULL, buf, (DWORD)buf_size);
-  if (len == 0 || len == buf_size)
+  if (!buf || !buf_size)
+    return;
+  buf[0] = '\0';
+  DWORD capacity = buf_size > 32768 ? 32768 : (DWORD)buf_size;
+  wchar_t *path = malloc((size_t)capacity * sizeof(*path));
+  if (!path)
+    return;
+  DWORD length = GetModuleFileNameW(NULL, path, capacity);
+  int utf8_capacity = buf_size > INT_MAX ? INT_MAX : (int)buf_size;
+  if (length && length < capacity &&
+      !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, buf,
+                           utf8_capacity, NULL, NULL))
     buf[0] = '\0';
+  free(path);
 }
 
 bool spawn_find_in_path(const char *name, char *buf, size_t buf_size) {
@@ -32,20 +46,36 @@ int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
 }
 
 int spawn_daemon_detached(const char *exe_path) {
-  STARTUPINFOA si;
+  if (!exe_path || !*exe_path)
+    return -1;
+  int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, exe_path, -1,
+                                   NULL, 0);
+  if (!length)
+    return -1;
+  size_t command_size = (size_t)length + _countof(L"\"\" daemon") - 1;
+  if (command_size > 32767)
+    return -1;
+  wchar_t *exe = malloc((size_t)length * sizeof(*exe));
+  wchar_t *command = malloc(command_size * sizeof(*command));
+  if (!exe || !command ||
+      !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, exe_path, -1,
+                          exe, length) ||
+      swprintf(command, command_size, L"\"%ls\" daemon", exe) < 0) {
+    free(command);
+    free(exe);
+    return -1;
+  }
+
+  STARTUPINFOW startup = {.cb = sizeof(startup)};
   PROCESS_INFORMATION pi;
-  memset(&si, 0, sizeof(si));
-  si.cb = sizeof(si);
-  memset(&pi, 0, sizeof(pi));
-
-  char cmdline[1024];
-  snprintf(cmdline, sizeof(cmdline), "\"%s\" daemon", exe_path);
-
-  BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
+  BOOL ok = CreateProcessW(exe, command, NULL, NULL, FALSE,
                            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL,
-                           NULL, &si, &pi);
+                           NULL, &startup, &pi);
+  DWORD error = GetLastError();
+  free(command);
+  free(exe);
   if (!ok) {
-    fprintf(stderr, "CreateProcess failed: %lu\n", GetLastError());
+    fprintf(stderr, "CreateProcessW failed: %lu\n", error);
     return -1;
   }
   CloseHandle(pi.hProcess);

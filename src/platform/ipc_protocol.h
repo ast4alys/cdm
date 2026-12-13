@@ -4,6 +4,7 @@
 #ifndef PLATFORM_IPC_PROTOCOL_H
 #define PLATFORM_IPC_PROTOCOL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -116,6 +117,9 @@ typedef struct {
   uint32_t length;
   MsgType type;
 } MsgHeader;
+
+/* Validate a complete client request header before reading its payload. */
+bool ipc_request_header_valid(const MsgHeader *header);
 
 /* Payload of MSG_STATUS_EVENT_V2. Numeric fields are native-endian, as in v1.
  * This is a separate message so the existing v1 frame stays byte-compatible. */
