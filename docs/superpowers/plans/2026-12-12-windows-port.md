@@ -59,9 +59,15 @@ Two temporary standard-user accounts ran independent daemons with separate state
 
 ## Phase 4 — HTTP and persistence milestone
 
-- [ ] Connect `src/core/{scheduler,queue_manager}.c`, `src/engine/{segmenter,worker_pool,engine_runner,finalize}.c`, curl, DB and CLI to the verified file/process interfaces. Include per-queue scheduling, bandwidth limits, retries, duplicate detection and cancellation. Check all file-offset conversions for Windows type widths.
-- [ ] Run a loopback HTTP fixture through the real CLI. Add, pause, shut down, restart, resume and compare the completed hash. Cover servers with and without ranges, incorrect ranges, zero-byte responses, filename collisions, interrupted transfers and disk-full errors. Exercise batch, history, import/export and older DB fixtures.
-- [ ] Port configured scanner execution and collision-safe quarantine for primary and companion outputs. An error, timeout or locked output must surface a truthful terminal state. Verify headers and credentials stay out of logs and exports.
+- [x] Connect `src/core/{scheduler,queue_manager}.c`, `src/engine/{segmenter,worker_pool,engine_runner,finalize}.c`, curl, DB and CLI to the verified file/process interfaces. Include per-queue scheduling, bandwidth limits, retries, duplicate detection and cancellation. Check all file-offset conversions for Windows type widths.
+- [x] Run a loopback HTTP fixture through the real CLI. Add, pause, shut down, restart, resume and compare the completed hash. Cover servers with and without ranges, incorrect ranges, zero-byte responses, filename collisions, interrupted transfers and disk-full errors. Exercise batch, history, import/export and older DB fixtures.
+- [x] Port configured scanner execution and collision-safe quarantine for primary and companion outputs. An error, timeout or locked output must surface a truthful terminal state. Verify headers and credentials stay out of logs and default exports.
+
+**Windows verification at `c88e03e`.** On Windows 11 Pro 26H2 x64 (26300.10251), the non-elevated test session used local NTFS. The `windows-x64-core-check` build passed all six foundation checks. The `windows-x64-lifecycle` build passed all twelve CTest checks, including named-pipe lifecycle and protocol tests.
+
+The production CLI paused a 16 MiB segmented transfer, stopped and restarted the daemon, and resumed the same job at byte offsets 131,072, 4,325,376, 8,519,680 and 12,713,984. The output matched SHA-256 `341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1` and produced one `DONE` history row. The sparse fixture resumed at byte 4,295,950,336, transferred 65,536 bytes and retained its logical length of 4,296,015,872 bytes. A rejected scan emitted `Blocked by scanner`, persisted `ERROR` and emitted zero `Done` events.
+
+**Linux regression gate.** The Linux build and full CTest run remain open.
 
 **Exit — CLI alpha.** A standard user completes a segmented HTTP download across a restart with matching bytes and one history entry. Repeat with offsets beyond 4 GiB using a bounded fixture. An unsuccessful scan cannot produce a successful completion event.
 
