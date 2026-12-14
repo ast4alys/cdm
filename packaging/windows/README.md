@@ -37,12 +37,8 @@ $env:VSCMD_ARG_TGT_ARCH
 ```
 
 Expect `x64` and an SDK path ending in `x64\rc.exe`. Use the same shell for
-CMake, Cargo, staging, and WiX. For direct Cargo commands, select the same x64
-shader compiler used by the CMake build.
-
-```powershell
-$env:GPUI_FXC_PATH = (Join-Path $env:WindowsSdkVerBinPath 'x64\fxc.exe')
-```
+CMake, Cargo, staging, and WiX. The initializer sets `GPUI_FXC_PATH` to the
+selected SDK's x64 shader compiler for CMake and direct Cargo builds.
 
 Bootstrap the manifest's pinned vcpkg revision once. Run the bootstrap after
 selecting the x64 toolchain since the Visual Studio initializer can supply a
@@ -195,6 +191,8 @@ reviewers for `windows-signing` and `windows-qualification`. The existing
    Approve the qualification environment after reviewing the record and logs.
    Publication verifies the candidate SHA-256 again, adds it to the Linux
    release assets and checksums, and checks the signed feed against that file.
+   If the update signing key changes between steps 1 and 4, build and qualify
+   a new candidate so the installer trusts the key used for publication.
 
 References for [WiX Bundle signing](https://docs.firegiant.com/wix/tools/signing/)
 and [SignTool verification](https://learn.microsoft.com/windows/win32/seccrypto/using-signtool-to-verify-a-file-signature).

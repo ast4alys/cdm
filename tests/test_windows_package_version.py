@@ -101,7 +101,9 @@ class WindowsPackageVersionTest(unittest.TestCase):
         gate = runpy.run_path(str(VERSION_SCRIPT.parent / "verify-windows-release.py"))
         version = "0.4.2-rc1"
         commit = "a" * 40
-        build = {"version": version, "commit": commit, "msi_version": "0.4.513"}
+        update_public_key = "c" * 64
+        build = {"version": version, "commit": commit, "msi_version": "0.4.513",
+                 "update_public_key": update_public_key}
         payload = b"synthetic signed setup stand-in"
         sha256 = hashlib.sha256(payload).hexdigest()
         name = f"cdm-{version}-windows-x86_64-setup.exe"
@@ -124,14 +126,20 @@ class WindowsPackageVersionTest(unittest.TestCase):
                 "checks": {check: {"result": "pass", "evidence": "fixture"} for check in gate["CHECKS"]},
             }
             verify = gate["verify_candidate"]
-            self.assertEqual(verify(candidate, commit, version, record), setup)
+            self.assertEqual(verify(candidate, commit, version, record, update_public_key), setup)
+            with self.assertRaisesRegex(ValueError, "update verification key"):
+                verify(candidate, commit, version, record, "d" * 64)
+            missing_path_check = record["checks"].pop("path_opt_in_and_cleanup")
+            with self.assertRaisesRegex(KeyError, "path_opt_in_and_cleanup"):
+                verify(candidate, commit, version, record, update_public_key)
+            record["checks"]["path_opt_in_and_cleanup"] = missing_path_check
             record["checks"]["rollback"]["result"] = "pending"
             with self.assertRaisesRegex(ValueError, "rollback"):
-                verify(candidate, commit, version, record)
+                verify(candidate, commit, version, record, update_public_key)
             record["checks"]["rollback"]["result"] = "pass"
             setup.write_bytes(payload + b"!")
             with self.assertRaisesRegex(ValueError, "exact setup"):
-                verify(candidate, commit, version, record)
+                verify(candidate, commit, version, record, update_public_key)
             setup.write_bytes(payload)
 
             (public / name).write_bytes(payload)

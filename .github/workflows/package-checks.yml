@@ -13,6 +13,10 @@ on:
           - fedora
           - arch
           - windows
+      upload:
+        description: Upload the unsigned installer or Linux packages
+        type: boolean
+        default: true
   workflow_call:
     inputs:
       target:
@@ -24,6 +28,9 @@ on:
       update-public-key:
         type: string
         default: ''
+      signing-input:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -191,6 +198,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/windows-tools
+      - name: Verify version references
+        run: python -B scripts/version.py check
       - uses: actions/setup-node@v7
         with:
           node-version: '24.11.1'
@@ -256,6 +265,7 @@ jobs:
               commit = (git rev-parse HEAD)
               version = (python -B scripts/version.py get product)
               msi_version = (python -B scripts/version.py windows-msi)
+              update_public_key = "$env:CDM_UPDATE_PUBLIC_KEY_HEX"
               wix = (wix --version)
               cmake = (cmake --version | Select-Object -First 1)
               ninja = (ninja --version)
@@ -264,7 +274,21 @@ jobs:
               clang = (clang-cl --version | Select-Object -First 1)
               rust = (rustc --version)
           } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM build-windows-package/build.json
+
+      - name: Upload diagnostic logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-diagnostics
+          path: |
+            build-windows-x64/Testing/Temporary/*.log
+            build-windows-x64/cargo-gui.log
+            build-windows-x64/cargo-gui.err
+            build-windows-x64/vcpkg-manifest-install.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Upload unsigned setup and build record
+        if: inputs.upload
         uses: actions/upload-artifact@v7
         with:
           name: windows-unsigned-setup
@@ -275,7 +299,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Upload unsigned stage for signing
-        if: inputs.upload
+        if: inputs.signing-input
         uses: actions/upload-artifact@v7
         with:
           name: windows-signing-input

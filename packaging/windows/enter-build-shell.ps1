@@ -14,3 +14,7 @@ if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or $env:VCToolsVersion -notlike '14.44.*'
     $env:WindowsSDKVersion.TrimEnd('\') -ne '10.0.26100.0') {
     throw 'MSVC 14.44 and Windows SDK 10.0.26100.0 for x64 are required.'
 }
+$env:GPUI_FXC_PATH = Join-Path $env:WindowsSdkVerBinPath 'x64\fxc.exe'
+if (!(Test-Path -LiteralPath $env:GPUI_FXC_PATH -PathType Leaf)) {
+    throw 'The x64 Windows SDK shader compiler fxc.exe is required.'
+}

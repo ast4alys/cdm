@@ -5,13 +5,15 @@ After `scripts/cdm-release bump` changes the version, all checkboxes reset. Date
 
 ## GitHub Actions
 
-Pull requests to `main` and `dev` run the Linux `Verify` check. Run **Distribution packages** to build Fedora, Arch, and the unsigned Windows setup. The Windows job runs the native desktop, Rust and protocol checks and inspects the offline bundle. Publication uses the Linux distro build jobs and runs the optimized C and browser tests before producing the Ubuntu packages.
+Pull requests to `main` and `dev` run the Linux **Verify** job and **Windows CI**. Windows CI runs the native desktop, Rust, and protocol checks and inspects the offline setup. To download an unsigned installer, run **Distribution packages** with target `windows` and uploads enabled. Publication uses the Linux distro build jobs and runs the optimized C and browser tests before producing the Ubuntu packages.
 
-When rolling out this workflow, let `Verify` pass on the migration PR. In the `main` ruleset, replace the five legacy required status checks with `Verify` from GitHub Actions before merging that PR.
+When enabling required checks on `main`, use the Linux and Windows check names shown on a passing pull request. The Windows check runs on GitHub-hosted infrastructure and requires no signing secrets.
 
 Preview the GitHub release notes with `python3 -B scripts/release-commits.py <tag>` from a full checkout. Confirm the commit range starts after the previous release tag, including RC tags, and ends at the new tag.
 
-Push the matching annotated tag or dispatch **Release** from that tag or its exact commit on `main` to build the signed Windows candidate. Stable tags require a verified signature. After qualification, dispatch from the same revision with the candidate run ID and qualification JSON. Manual version and channel inputs assert the values from `.release.toml`. Set rollout or withdrawal when dispatching the active tag for a channel. See [release signing and publication](../packaging/windows/README.md#release-signing-and-publication).
+Push a new matching annotated tag from the intended release commit on `main` to start the Windows candidate build and Linux regression checks. If the current version is already tagged at an older commit, bump the version before tagging the new commit. Use `./scripts/cdm-release bump rc` for the next release candidate. Keep the previous tag in place. Stable tags require a verified signature.
+
+After qualifying the signed Windows candidate, dispatch **Release** from that tag or its exact commit with the candidate run ID and qualification JSON. This run builds the Linux release packages and publishes them with the qualified Windows installer. Manual version and channel inputs assert the values from `.release.toml`. Set rollout or withdrawal when dispatching the active tag for a channel. See [release signing and publication](../packaging/windows/README.md#release-signing-and-publication).
 
 ## Scope
 

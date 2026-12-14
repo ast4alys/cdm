@@ -15,6 +15,7 @@ CHECKS = (
     "rc_to_stable_and_downgrade",
     "rollback",
     "uninstall_and_second_account",
+    "path_opt_in_and_cleanup",
     "missing_and_modified_payload",
     "windows_ctest_rust_protocol",
     "staged_desktop",
@@ -30,7 +31,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def verify_candidate(directory, commit, version, record):
+def verify_candidate(directory, commit, version, record, update_public_key):
     name = f"cdm-{version}-windows-x86_64-setup.exe"
     setup = directory / name
     expected = {name, "candidate.json", "build.json"}
@@ -47,6 +48,9 @@ def verify_candidate(directory, commit, version, record):
             "qualification must identify the exact setup SHA-256")
     require(candidate["msi_version"] == build["msi_version"] == record["msi_version"],
             "MSI versions differ across the build, signed candidate and test record")
+    require(re.fullmatch(r"[0-9a-f]{64}", update_public_key)
+            and candidate["update_public_key"] == build["update_public_key"] == update_public_key,
+            "the candidate must use the current release update verification key")
     require(re.fullmatch(r"[A-Fa-f0-9]{40}", candidate["thumbprint"])
             and candidate["publisher"].strip(), "missing verified publisher")
     for field in ("tester", "windows_build", "linux_environment"):
@@ -87,6 +91,7 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--record", type=Path, required=True)
+    parser.add_argument("--update-public-key", required=True)
     parser.add_argument("--copy-to", type=Path)
     parser.add_argument("--feed", type=Path)
     parser.add_argument("--public-dir", type=Path)
@@ -95,7 +100,8 @@ def main():
     args = parser.parse_args()
     try:
         record = json.loads(args.record.read_text(encoding="utf-8"))
-        setup = verify_candidate(args.candidate, args.commit, args.version, record)
+        setup = verify_candidate(args.candidate, args.commit, args.version, record,
+                                 args.update_public_key)
         if args.copy_to:
             shutil.copy2(setup, args.copy_to / setup.name)
         if args.feed:

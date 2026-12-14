@@ -7,6 +7,11 @@ on:
       - dev
   workflow_dispatch:
   workflow_call:
+    inputs:
+      linux-only:
+        description: Run only the Linux regression job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +21,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows:
+    name: Windows CI
+    if: inputs.linux-only != true
+    uses: ./.github/workflows/package-checks.yml
+    with:
+      target: windows
+
   verify:
     name: Verify
     runs-on: ubuntu-24.04

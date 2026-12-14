@@ -97,6 +97,7 @@ names for upgrades, downgrade attempts, repair and failure cases.
 | RC ordering and downgrade | For a version with RCs and stable available, run RC1, RC2, then stable, and record all three MSI versions. Use isolated fixtures for missing steps in the version sequence and identify their hashes. Attempt to install the older RC over stable and verify it remains stable. Test uninstall followed by installation of the older release. Include the actual candidate in the applicable part of the matrix. |
 | Rollback | With an older install, use the candidate wizard to trigger Retry/Cancel via a busy GUI. For a failure later in the exact candidate, use the disposable account to deny writes to the older install's `browser` directory as described below. Verify installed files, Start, queue, config and registrations after restoring its ACL. Use the post-file-write fixture as a separate deterministic check and archive both MSI logs. |
 | Uninstall and second account | With both accounts installed, check that uninstall cancellation leaves integrations in place. Replace one Run value and one native messaging entry with an unrelated test path. Finish uninstall through Installed Apps in the first user. Confirm removal of owned entries and preservation of the foreign values, downloads, database, and config. Sign in to the second user and open its independent install and registrations. |
+| PATH opt-in and cleanup | In a clean account, compare user PATH before and after installing with **Add cdm to my PATH** unchecked. Repeat with it checked and run `cdm --version` from a new terminal. Verify the next setup shows the saved choice. Clear the checkbox during upgrade and verify that only the cdm entry is removed. Repeat with uninstall after a PATH-enabled install. |
 | Missing and modified payload | With no existing cdm in the first account, run separate truncated and modified copies of the candidate. Expect signature verification to fail and setup to fail without installing anything, even while offline. Keep these copies in separate directories and hash those copies separately. Recheck the original hash before restarting the clean install from the original EXE. |
 | Staged and installed desktop | Repeat the smoke and login checks for both layouts. With the installed daemon stopped, run a staged copy from a different directory. Start the candidate repair or an upgrade and verify setup leaves that daemon's PID running and reports the conflicting install identity as appropriate. |
 
@@ -166,7 +167,7 @@ restart, and the queue and integrations still match the pre-upgrade records.
 ```powershell
 $version = python -B scripts/version.py get product
 $msiVersion = python -B scripts/version.py windows-msi
-python -B tests/build_windows_rollback_fixture.py "$work\Stage With Spaces" "$work\rollback" --product-version $version --numeric-version $msiVersion
+python -B tests/build_windows_rollback_fixture.py "$packageBuild\stage" "$packageBuild\rollback" --product-version $version --numeric-version $msiVersion
 ```
 
 To prepare damaged copies, run the following with `$setup` pointing to the
@@ -251,6 +252,7 @@ $checks = [ordered]@{}
 @(
     'offline_install', 'running_upgrade_resume', 'rc_to_stable_and_downgrade',
     'rollback', 'uninstall_and_second_account', 'missing_and_modified_payload',
+    'path_opt_in_and_cleanup',
     'windows_ctest_rust_protocol', 'staged_desktop', 'installed_desktop_login_tray',
     'browser_staged_and_installed', 'linux_full_ctest_and_rust', 'windows_sleep_and_shutdown'
 ) | ForEach-Object { $checks[$_] = @{ result = 'pending'; evidence = '' } }

@@ -221,6 +221,7 @@ jobs:
     with:
       target: windows
       upload: true
+      signing-input: true
       update-public-key: ${{ needs.validate.outputs.update_public_key }}
 
   check-linux-candidate:
@@ -228,10 +229,12 @@ jobs:
     needs: validate
     if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run == ''
     uses: ./.github/workflows/ci.yml
+    with:
+      linux-only: true
 
   sign-windows:
     name: Sign Windows release candidate
-    needs: [validate, build-windows]
+    needs: [validate, build-windows, check-linux-candidate]
     runs-on: [self-hosted, windows, x64, cdm-windows-signing]
     environment: windows-signing
     timeout-minutes: 30
@@ -250,12 +253,17 @@ jobs:
           CDM_SIGNING_THUMBPRINT: ${{ secrets.CDM_WINDOWS_SIGNING_THUMBPRINT }}
           CDM_TIMESTAMP_URL: ${{ vars.CDM_WINDOWS_TIMESTAMP_URL }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           . ./packaging/windows/enter-build-shell.ps1
           $metadata = Get-Content -Raw build-windows-signing/input/build.json | ConvertFrom-Json
           if ($metadata.commit -ne (git rev-parse HEAD) -or $metadata.version -ne $env:RELEASE_VERSION) {
               throw 'Signing input does not match the validated release.'
+          }
+          if ($metadata.msi_version -cne (python -B scripts/version.py windows-msi) -or
+              $metadata.update_public_key -cne $env:CDM_UPDATE_PUBLIC_KEY_HEX) {
+              throw 'Signing input has an unexpected MSI version or update verification key.'
           }
           & ./packaging/windows/sign-setup.ps1 -SourceDir build-windows-signing/input/stage -Out build-windows-signing/output
           $candidate = New-Item -ItemType Directory build-windows-signing/candidate
@@ -265,6 +273,7 @@ jobs:
           @{
               version = $metadata.version
               msi_version = $metadata.msi_version
+              update_public_key = $metadata.update_public_key
               commit = $metadata.commit
               file = $setup.Name
               sha256 = $digest
@@ -312,11 +321,13 @@ jobs:
         env:
           QUALIFICATION: ${{ inputs.qualification }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
         run: |
           set -euo pipefail
           printf '%s\n' "$QUALIFICATION" > qualification.json
           python3 -B scripts/verify-windows-release.py --candidate windows-candidate \
-            --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" --record qualification.json
+            --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" --record qualification.json \
+            --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX"
       - uses: actions/upload-artifact@v7
         with:
           name: windows-qualified-candidate
@@ -495,10 +506,12 @@ jobs:
       - name: Add the qualified Windows setup
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
         run: |
           python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
             --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
-            --record windows-release/qualification.json --copy-to dist
+            --record windows-release/qualification.json --copy-to dist \
+            --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX"
 
       - name: Copy installer
         run: cp install.sh dist/install.sh
@@ -581,12 +594,14 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
         run: |
           set -euo pipefail
           test -s "dist/update-$RELEASE_CHANNEL.json.sig"
           python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
             --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
             --record windows-release/qualification.json --public-dir dist \
+            --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX" \
             --feed "dist/update-$RELEASE_CHANNEL.json" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
 
       - name: Preserve update feeds on the latest release
