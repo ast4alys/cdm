@@ -478,6 +478,21 @@ FileHandle file_download_guard_output(const char *path, const FileIdentity *expe
   return INVALID_FILE_HANDLE;
 }
 
+typedef union {
+  TOKEN_USER user;
+  unsigned char bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+} DownloadUser;
+
+static bool read_download_user(DownloadUser *identity) {
+  HANDLE token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    return false;
+  DWORD size;
+  bool ok = GetTokenInformation(token, TokenUser, identity, sizeof(*identity), &size);
+  close_file(token);
+  return ok;
+}
+
 static bool owned_private_directory(HANDLE directory) {
   PSECURITY_DESCRIPTOR descriptor = NULL;
   PSID owner;
@@ -486,16 +501,10 @@ static bool owned_private_directory(HANDLE directory) {
                       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                       &owner, NULL, &acl, NULL, &descriptor) != ERROR_SUCCESS)
     return false;
-  HANDLE token = NULL;
-  union {
-    TOKEN_USER user;
-    unsigned char bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-  } identity;
-  DWORD size = sizeof(identity), revision;
+  DownloadUser identity;
+  DWORD revision;
   SECURITY_DESCRIPTOR_CONTROL control;
-  bool ok = acl && owner &&
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
-            GetTokenInformation(token, TokenUser, &identity, size, &size) &&
+  bool ok = acl && owner && read_download_user(&identity) &&
             EqualSid(owner, identity.user.User.Sid) &&
             GetSecurityDescriptorControl(descriptor, &control, &revision) &&
             (control & SE_DACL_PROTECTED);
@@ -507,10 +516,28 @@ static bool owned_private_directory(HANDLE directory) {
           IsWellKnownSid(&ace->SidStart, WinCreatorOwnerRightsSid) ||
           IsWellKnownSid(&ace->SidStart, WinLocalSystemSid));
   }
-  if (token)
-    CloseHandle(token);
   LocalFree(descriptor);
   return ok;
+}
+
+static bool private_directory_security(PSECURITY_DESCRIPTOR *security) {
+  DownloadUser identity;
+  wchar_t *sid;
+  if (!read_download_user(&identity) ||
+      !ConvertSidToStringSidW(identity.user.User.Sid, &sid))
+    return false;
+  /* An elevated token can default to group ownership. Name the user as
+   * owner and grant that same SID access to the directory and its children. */
+  wchar_t descriptor[512];
+  int length = swprintf(descriptor, _countof(descriptor),
+                        L"O:%lsD:P(A;OICI;FA;;;%ls)(A;OICI;FA;;;SY)", sid, sid);
+  LocalFree(sid);
+  if (length < 0 || (size_t)length >= _countof(descriptor)) {
+    SetLastError(ERROR_BUFFER_OVERFLOW);
+    return false;
+  }
+  return ConvertStringSecurityDescriptorToSecurityDescriptorW(
+             descriptor, SDDL_REVISION_1, security, NULL) != 0;
 }
 
 static HANDLE open_private_directory(HANDLE parent, wchar_t *name, size_t length,
@@ -521,8 +548,7 @@ static HANDLE open_private_directory(HANDLE parent, wchar_t *name, size_t length
                                 FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT);
   if (directory == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
     PSECURITY_DESCRIPTOR security;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", SDDL_REVISION_1, &security, NULL))
+    if (!private_directory_security(&security))
       return INVALID_HANDLE_VALUE;
     directory = open_child_secure(parent, name, length, access, share,
         FILE_CREATE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, security);
