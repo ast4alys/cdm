@@ -63,9 +63,10 @@ jobs:
       SIGN_UPDATE_MANIFESTS: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
     steps:
       - name: Checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Ensure release commit is on main
         shell: bash
@@ -239,11 +240,11 @@ jobs:
     environment: windows-signing
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/windows-tools
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-signing-input
           path: build-windows-signing/input
@@ -282,7 +283,7 @@ jobs:
           } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $candidate.FullName 'candidate.json')
           Copy-Item -LiteralPath $setup.FullName, 'build-windows-signing/input/build.json' -Destination $candidate.FullName
           "Candidate SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-signed-candidate
           path: build-windows-signing/candidate/
@@ -297,7 +298,7 @@ jobs:
     environment: windows-qualification
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Verify origin of the signed candidate
@@ -311,7 +312,7 @@ jobs:
               .path == ".github/workflows/release.yml" and .conclusion == "success" and
               .head_sha == $commit and .head_repository.full_name == $repo
             ' >/dev/null
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-signed-candidate
           run-id: ${{ needs.validate.outputs.candidate_run }}
@@ -328,7 +329,7 @@ jobs:
           python3 -B scripts/verify-windows-release.py --candidate windows-candidate \
             --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" --record qualification.json \
             --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-qualified-candidate
           path: |
@@ -347,13 +348,20 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       BUILD_DIR: build
       OUT_DIR: dist
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_READONLY: 'true'
+      CMAKE_C_COMPILER_LAUNCHER: ccache
     steps:
       - name: Checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Pin reproducible build timestamp
         shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: |
+          epoch="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
 
       - name: Disable broken Microsoft APT repository
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
@@ -361,15 +369,33 @@ jobs:
       - name: Install build dependencies
         run: |
           ./packaging/deps/deb.sh
-          sudo apt-get install -y --no-install-recommends squashfs-tools zsync
+          sudo apt-get install -y --no-install-recommends ccache squashfs-tools zsync
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: '1.100.1'
+
+      - name: Restore Ubuntu compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ubuntu-24.04-${{ runner.arch }}-ccache-release-${{ hashFiles('packaging/deps/deb.sh', 'CMakeLists.txt', 'cmake/**') }}
+          restore-keys: ubuntu-24.04-${{ runner.arch }}-ccache-release-
+
+      - name: Restore Ubuntu Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cdm-gui
+          shared-key: ubuntu-24.04-gui
+          env-vars: CARGO RUST CFLAGS CXXFLAGS
+          cache-bin: false
+          save-if: false
 
       - name: Set up Node.js for browser tests
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '24.11.1'
           package-manager-cache: false
 
       - name: Configure test build
@@ -379,6 +405,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_INSTALL_PREFIX=/usr
           -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DDOWNLOADMGR_BUILD_RUST_GUI=OFF
 
       - name: Build and test
@@ -424,9 +451,19 @@ jobs:
 
       - name: Build and verify AppImage
         env:
-          CDM_APPIMAGE_DOWNLOAD_TOOLS: '1'
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
+          export LINUXDEPLOY="$RUNNER_TEMP/linuxdeploy-x86_64.AppImage"
+          export LDAI_RUNTIME_FILE="$RUNNER_TEMP/appimage-runtime-x86_64"
+          curl --fail --silent --show-error --location --retry 3 --output "$LINUXDEPLOY" \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          curl --fail --silent --show-error --location --retry 3 --output "$LDAI_RUNTIME_FILE" \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          printf '%s  %s\n' \
+            c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d "$LINUXDEPLOY" \
+            2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d "$LDAI_RUNTIME_FILE" \
+            | sha256sum --check
+          chmod +x "$LINUXDEPLOY"
           ./packaging/appimage/build.sh
           image="$(find dist -maxdepth 1 -name 'cdm-*-linux-*.AppImage' -print -quit)"
           test -n "$image"
@@ -434,7 +471,7 @@ jobs:
           "$image" --appimage-extract-and-run --version >/dev/null
 
       - name: Upload Ubuntu packages
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ubuntu-package
           path: |
@@ -477,29 +514,31 @@ jobs:
     env:
       RELEASE_ROLLOUT: ${{ inputs.rollout }}
       RELEASE_KILL_SWITCH: ${{ inputs.kill_switch }}
-      SIGN_CHECKSUMS: ${{ secrets.COSIGN_PRIVATE_KEY != '' && secrets.COSIGN_PASSWORD != '' }}
+      SIGN_CHECKSUMS: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
       SIGN_UPDATE_MANIFESTS: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
       PUBLISH_APT: ${{ secrets.APT_GPG_PRIVATE_KEY != '' }}
       PUBLISH_AUR: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
     steps:
       - name: Checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Pin reproducible build timestamp
         shell: bash
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: |
+          epoch="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
 
       - name: Download package artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: '*-package'
+          pattern: '{ubuntu,rpm,arch}-package'
           path: dist
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-qualified-candidate
           path: windows-release
@@ -523,7 +562,7 @@ jobs:
           cd dist
           shopt -s nullglob
           assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage cdm-*-windows-x86_64-setup.exe install.sh)
-          if [[ "${#assets[@]}" -lt 7 ]]; then
+          if [[ "${#assets[@]}" -ne 7 ]]; then
             echo "::error::Expected Linux packages, Windows setup, and install.sh, found ${#assets[@]}."
             printf '  %s\n' "${assets[@]}"
             exit 1
@@ -580,14 +619,14 @@ jobs:
             echo "::error::The package builds did not receive an update verification key."
             exit 1
           fi
-          printf '%s\n' "$UPDATE_SIGNING_KEY" > update-signing-key.pem
-          chmod 600 update-signing-key.pem
+          key_file="$(mktemp "$RUNNER_TEMP/cdm-update-key.XXXXXXXX")"
+          trap 'rm -f -- "$key_file"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key_file"
           python3 -B scripts/sign-update-manifest.py \
-            --key update-signing-key.pem dist/update-*.json
+            --key "$key_file" dist/update-*.json
           for manifest in dist/update-*.json; do
             python3 -B scripts/gen-update-manifest.py --check "$manifest"
           done
-          rm -f update-signing-key.pem
 
       - name: Verify the signed feed uses the qualified setup
         env:
@@ -650,7 +689,10 @@ jobs:
 
       - name: Install cosign
         if: env.SIGN_CHECKSUMS == 'true'
-        uses: sigstore/cosign-installer@v3.10.1
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          # Preserve the detached checksum signature consumed by existing users.
+          cosign-release: v2.6.1
 
       - name: Sign checksums
         if: env.SIGN_CHECKSUMS == 'true'
@@ -661,14 +703,15 @@ jobs:
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
           set -euo pipefail
-          printf '%s' "$COSIGN_PRIVATE_KEY" > cosign.key
-          chmod 600 cosign.key
-          cosign sign-blob --yes --key cosign.key \
+          key_file="$(mktemp "$RUNNER_TEMP/cdm-cosign-key.XXXXXXXX")"
+          trap 'rm -f -- "$key_file"' EXIT
+          printf '%s' "$COSIGN_PRIVATE_KEY" > "$key_file"
+          cosign sign-blob --yes --key "$key_file" \
             --output-signature SHA256SUMS.txt.sig SHA256SUMS.txt
-          rm -f cosign.key
+          test -s SHA256SUMS.txt.sig
 
       - name: Attest release provenance
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
             dist/cdm-*.deb
@@ -703,10 +746,20 @@ jobs:
           printf 'Release tag: %s\n' "$RELEASE_TAG"
           printf 'Assets:\n'
           printf '  %s\n' "${assets[@]}"
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            existing="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          # List releases through the API so transport failures stop the job.
+          existing_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")"
+          if [[ -n "$existing_id" ]]; then
+            existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$existing_id/assets?per_page=100" --jq '.[].name')"
+            upload_setup=true
             while IFS= read -r asset; do
               case "${asset,,}" in
+                sha256sums.txt.sig)
+                  if [[ ! -s SHA256SUMS.txt.sig ]]; then
+                    echo "::error::Replacing signed checksums requires the Cosign key."
+                    exit 1
+                  fi
+                  ;;
                 *.exe|*.msi|*-windows-*.zip)
                   if [[ "$asset" != "$setup" ]]; then
                     echo "::error::The release already contains a second Windows installer: $asset"
@@ -714,11 +767,18 @@ jobs:
                   fi
                   gh release download "$RELEASE_TAG" --pattern "$setup" -O "$RUNNER_TEMP/public-setup.exe"
                   cmp "$setup" "$RUNNER_TEMP/public-setup.exe"
+                  upload_setup=false
                   ;;
               esac
             done <<< "$existing"
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" --latest="$MAKE_LATEST"
+            upload=()
+            for asset in "${assets[@]}"; do
+              if [[ "$asset" != "$setup" || "$upload_setup" == true ]]; then
+                upload+=("$asset")
+              fi
+            done
+            gh release upload "$RELEASE_TAG" "${upload[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --draft=false --notes-file "$NOTES_FILE" --latest="$MAKE_LATEST"
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" \
               --verify-tag --latest="$MAKE_LATEST" --title "$RELEASE_TAG" --notes-file "$NOTES_FILE"
@@ -735,6 +795,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends apt-utils gnupg
           export GNUPGHOME="$(mktemp -d)"
@@ -745,12 +806,15 @@ jobs:
           test -n "$fingerprint"
 
           repo_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null 2>&1; then
+          if git ls-remote --exit-code "$repo_url" refs/heads/gh-pages >/dev/null; then
             git clone --depth 1 --branch gh-pages "$repo_url" public
-          else
+          elif [[ "$?" -eq 2 ]]; then
             git clone --depth 1 "$repo_url" public
             git -C public checkout --orphan gh-pages
-            git -C public rm -rf . >/dev/null 2>&1 || true
+            git -C public rm -rf .
+          else
+            echo "::error::Could not check the gh-pages branch."
+            exit 1
           fi
           touch public/.nojekyll
 
@@ -759,7 +823,7 @@ jobs:
             --suite "$RELEASE_CHANNEL" \
             --key "$fingerprint" \
             dist/*.deb
-          gpg --armor --export "$fingerprint" \
+          gpg --export "$fingerprint" \
             > public/apt/cdm-archive-keyring.gpg
 
           git -C public config user.name "cdm release bot"
@@ -773,23 +837,36 @@ jobs:
           git -C public push origin HEAD:gh-pages
 
       - name: Publish AUR cdm-bin
-        if: ${{ !cancelled() && steps.github-release.outcome == 'success' && env.PUBLISH_AUR == 'true' }}
+        if: ${{ !cancelled() && steps.github-release.outcome == 'success' && steps.feeds.outputs.latest == 'true' && env.PUBLISH_AUR == 'true' }}
         shell: bash
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_SSH_KNOWN_HOSTS: ${{ vars.AUR_SSH_KNOWN_HOSTS }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          install -d -m0700 ~/.ssh
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
-          chmod 0600 ~/.ssh/aur
-          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes"
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/cdm-aur-ssh.XXXXXXXX")"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$AUR_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh-keygen -F aur.archlinux.org -f "$ssh_dir/known_hosts" >/dev/null
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes"
 
           rm -rf aur
           git clone ssh://aur@aur.archlinux.org/cdm-bin.git aur
           cp packaging/aur/cdm-bin/PKGBUILD packaging/aur/cdm-bin/cdm-bin.install \
             packaging/aur/cdm-bin/.SRCINFO aur/
+          # Publication currently supplies only an x86_64 Arch package.
+          archive="dist/cdm-$RELEASE_VERSION-linux-x86_64.pkg.tar.zst"
+          checksum="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          sed -i -e "s/^arch=.*/arch=('x86_64')/" \
+            -e '/^source_aarch64=/d' -e '/^sha256sums_aarch64=/d' -e '/^    aarch64)/d' \
+            -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('$checksum')/" aur/PKGBUILD
+          sed -i -e '/arch = aarch64$/d' -e '/source_aarch64 = /d' -e '/sha256sums_aarch64 = /d' \
+            -e "s/sha256sums_x86_64 = .*/sha256sums_x86_64 = $checksum/" aur/.SRCINFO
+          grep -Fxq "sha256sums_x86_64=('$checksum')" aur/PKGBUILD
+          grep -Fq "sha256sums_x86_64 = $checksum" aur/.SRCINFO
           git -C aur config user.name "cdm release bot"
           git -C aur config user.email "releases@users.noreply.github.com"
           git -C aur add -A
@@ -807,7 +884,7 @@ jobs:
       - publish
     if: ${{ !cancelled() && needs.publish.outputs.github_release == 'success' && vars.CDM_COPR_PROJECT != '' }}
     runs-on: ubuntu-24.04
-    container: fedora:45
+    container: fedora:45@sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88
     timeout-minutes: 45
     env:
       COPR_API_TOKEN: ${{ secrets.COPR_API_TOKEN }}
@@ -819,7 +896,9 @@ jobs:
         run: dnf install -y git tar gzip curl which findutils python3 copr-cli rpm-build
 
       - name: Checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -828,21 +907,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          epoch="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
 
       - name: Submit build
-        if: env.COPR_API_TOKEN != '' && env.COPR_LOGIN != ''
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p ~/.config
-          cat > ~/.config/copr <<EOF
+          : "${COPR_API_TOKEN:?Configure COPR_API_TOKEN to publish to COPR}"
+          : "${COPR_LOGIN:?Configure COPR_LOGIN to publish to COPR}"
+          export XDG_CONFIG_HOME="$(mktemp -d "$RUNNER_TEMP/cdm-copr.XXXXXXXX")"
+          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
+          umask 077
+          cat > "$XDG_CONFIG_HOME/copr" <<EOF
           [copr-cli]
           login = ${COPR_LOGIN}
           username = ${COPR_LOGIN}
           token = ${COPR_API_TOKEN}
           copr_url = https://copr.fedorainfracloud.org
           EOF
-          chmod 600 ~/.config/copr
-          srpm="$(./packaging/fedora/build-srpm.sh)"
-          copr-cli build "$COPR_PROJECT" "$srpm"
+          srpm="$(CDM_SRPM_COMMIT="$GITHUB_SHA" ./packaging/fedora/build-srpm.sh)"
+          copr-cli --config "$XDG_CONFIG_HOME/copr" build "$COPR_PROJECT" "$srpm"

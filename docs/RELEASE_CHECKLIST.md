@@ -5,7 +5,7 @@ After `scripts/cdm-release bump` changes the version, all checkboxes reset. Date
 
 ## GitHub Actions
 
-Pull requests to `main` and `dev` run the Linux **Verify** job and **Windows CI**. Windows CI runs the native desktop, Rust, and protocol checks and inspects the offline setup. To download an unsigned installer, run **Distribution packages** with target `windows` and uploads enabled. Publication uses the Linux distro build jobs and runs the optimized C and browser tests before producing the Ubuntu packages.
+Pull requests to `main` and `dev` run the Linux **Verify** job and **Windows CI**. The shared **Check for build inputs** job skips heavy checks for documentation-only changes, with browser integration and daemon autostart documentation treated as test inputs. **Windows CI** runs the desktop, Rust, and protocol checks from one test build. **Distribution packages** builds and inspects the offline setup. To download an unsigned installer, run **Distribution packages** with target `windows` and uploads enabled. Publication uses the Linux distro build jobs and runs the optimized C and browser tests before producing the Ubuntu packages.
 
 When enabling required checks on `main`, use the Linux and Windows check names shown on a passing pull request. The Windows check runs on GitHub-hosted infrastructure and requires no signing secrets.
 
@@ -50,6 +50,7 @@ After qualifying the signed Windows candidate, dispatch **Release** from that ta
 - [ ] Build the portable tarball with `packaging/tarball/build-bundle.sh` and install it with `install.sh` into a clean prefix; verify the SHA-256 check rejects a modified archive and that `cdm update apply`/`rollback` work on the versioned layout.
 - [ ] Build the AppImage with `packaging/appimage/build.sh` on a clean host; run it, then verify `cdm update apply` replaces it and keeps a `.previous` copy.
 - [ ] Publish the Arch package and `cdm-bin` to AUR; install it on a clean Arch machine and confirm `pacman -Syu` upgrades it.
+- [ ] If AUR publication is enabled, set `AUR_SSH_KNOWN_HOSTS` to the independently verified SSH host key entry for `aur.archlinux.org`. The publication job pins the checksum of the x86_64 binary archive it uploads to GitHub and advertises that architecture in the AUR recipe.
 - [ ] Publish the signed APT repository to `gh-pages`; on a clean Debian/Ubuntu machine add the key and source, then install and upgrade with `apt`.
 - [ ] Build the Fedora COPR spec (`packaging/fedora/cdm.spec`) and install/upgrade from COPR on a clean Fedora machine.
 - [ ] Build the Flatpak from `packaging/flatpak/` and run it; for Flathub, replace the network build with vendored cargo sources first.

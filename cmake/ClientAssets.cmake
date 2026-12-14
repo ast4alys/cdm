@@ -6,11 +6,23 @@ option(DOWNLOADMGR_BUILD_RUST_GUI
 if(DOWNLOADMGR_BUILD_RUST_GUI)
     find_program(CARGO_EXECUTABLE cargo REQUIRED)
     set(CDM_GUI_BINARY "${CMAKE_CURRENT_BINARY_DIR}/cdm-gui${CMAKE_EXECUTABLE_SUFFIX}")
+    set(DOWNLOADMGR_RUST_GUI_PROFILE "release" CACHE STRING "Cargo profile for cdm-gui (release or dev)")
+    set_property(CACHE DOWNLOADMGR_RUST_GUI_PROFILE PROPERTY STRINGS release dev)
+    set(_cargo_target_dir "${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/target")
+    if(DOWNLOADMGR_RUST_GUI_PROFILE STREQUAL "dev")
+        set(_cargo_output_profile debug)
+    elseif(DOWNLOADMGR_RUST_GUI_PROFILE STREQUAL "release")
+        set(_cargo_output_profile release)
+    else()
+        message(FATAL_ERROR "DOWNLOADMGR_RUST_GUI_PROFILE must be release or dev")
+    endif()
     add_custom_target(cdm_gui ALL
         COMMAND "${CMAKE_COMMAND}"
                 "-DCARGO_EXECUTABLE=${CARGO_EXECUTABLE}"
                 "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/Cargo.toml"
-                "-DSOURCE_BINARY=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/target/release/cdm-gui${CMAKE_EXECUTABLE_SUFFIX}"
+                "-DCARGO_TARGET_DIR=${_cargo_target_dir}"
+                "-DCARGO_PROFILE=${DOWNLOADMGR_RUST_GUI_PROFILE}"
+                "-DSOURCE_BINARY=${_cargo_target_dir}/${_cargo_output_profile}/cdm-gui${CMAKE_EXECUTABLE_SUFFIX}"
                 "-DDESTINATION=${CDM_GUI_BINARY}"
                 "-DLOG_DIR=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildRustGui.cmake"

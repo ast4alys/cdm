@@ -56,6 +56,41 @@ ctest --test-dir build --output-on-failure
 - Windows publication uses one signed per-user Burn setup EXE and requires a qualification record for its SHA-256. See [Windows packaging](packaging/windows/README.md).
 - The CI metadata job fails on a dirty working tree or stray `*.deb`, `*.rpm`, `SHA256SUMS*`, `*.orig`, `*.rej`, `*.tmp`, `*.swp`, or `cosign.key`. Clean these before finishing.
 
+## CI/CD & Release Pipeline Protection
+
+These rules apply to every automated coding agent, including Codex, OpenCode,
+and Claude Code.
+
+- Do **not** modify, simplify, bypass, or refactor `.github/workflows/*` or
+  `.github/actions/*` unless the user explicitly asks for a CI/CD change in the
+  current prompt.
+- Keep `ci.yml` independent of `package-checks.yml`. PR CI uses a shared
+  build-input check, Linux **Verify**, and standalone **Windows CI**. Keep the
+  documentation exceptions for browser integration and daemon autostart and the
+  full Linux regression on manual and reusable runs. Keep RPM, Arch, and WiX
+  installer builds out of PR CI.
+- Keep Windows PR CI to one test-enabled native desktop build. Share the Cargo
+  target directory and debug profile across CMake and the Rust checks. Preserve
+  the managed-update, full CTest, protocol, staging, and Rust checks.
+- Preserve tag and main-ancestry verification, candidate provenance, Windows
+  qualification bound to the exact signed installer digest, the signed update
+  feed, and release attestations. Keep `scripts/verify-release-tag.py` and
+  `scripts/verify-windows-release.py` as required release gates.
+- Keep `signing-input: true` Windows builds clean and uncached, with pinned
+  tool versions and a vcpkg bootstrap from the manifest baseline. Preserve
+  locked Cargo builds, commit-derived `SOURCE_DATE_EPOCH`, and
+  `DOWNLOADMGR_REPRODUCIBLE_BUILD=ON` for publication binaries.
+- Preserve the cache key structure, restore prefixes, read-only publication
+  caches, and input-derived invalidation when changing dependency manifests
+  (including `vcpkg.json`, `Cargo.lock`, or `packaging/deps/*`), CMake presets,
+  or release scripts. Keep weekly runner image revisions out of cache keys.
+  Run `python3 -B scripts/version.py check` and
+  `python3 -B tests/test_release_bump.py` for those changes.
+- Keep action revisions and distribution container images pinned, and preserve
+  least-privilege permissions, timeouts, and serialized publication. Validate
+  workflow and composite YAML and every reusable workflow contract before
+  completing an explicitly authorized pipeline change.
+
 ## Docs
 
 - Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `docs/security-response.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.

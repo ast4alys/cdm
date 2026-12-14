@@ -11,11 +11,13 @@
 # Arguments:
 #   CARGO_EXECUTABLE  cargo binary
 #   MANIFEST          path to cdm-gui/Cargo.toml
+#   CARGO_TARGET_DIR shared Cargo output directory
+#   CARGO_PROFILE     Cargo profile selected by CMake
 #   SOURCE_BINARY     cargo output binary
 #   DESTINATION       path to copy the binary to
 #   LOG_DIR           directory for cargo logs
 
-foreach(required CARGO_EXECUTABLE MANIFEST SOURCE_BINARY DESTINATION LOG_DIR)
+foreach(required CARGO_EXECUTABLE MANIFEST CARGO_TARGET_DIR CARGO_PROFILE SOURCE_BINARY DESTINATION LOG_DIR)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "BuildRustGui.cmake: ${required} is required")
     endif()
@@ -41,8 +43,8 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED ENV{GPUI_FXC_PATH})
 endif()
 
 execute_process(
-    COMMAND "${CARGO_EXECUTABLE}" build --release --locked
-            --manifest-path "${MANIFEST}"
+    COMMAND "${CARGO_EXECUTABLE}" build --locked --profile "${CARGO_PROFILE}"
+            --manifest-path "${MANIFEST}" --target-dir "${CARGO_TARGET_DIR}"
     COMMAND_ECHO STDOUT
     RESULT_VARIABLE build_result
     OUTPUT_VARIABLE cargo_stdout

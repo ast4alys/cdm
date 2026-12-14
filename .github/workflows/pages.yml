@@ -13,14 +13,40 @@ on:
     workflows: [Release]
     types: [completed]
 
-concurrency:
-  group: github-pages
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
+  release-published:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      published: ${{ steps.release.outputs.published }}
+    steps:
+      - name: Check whether this release attempt published GitHub assets
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "Publish release") | .steps[] |
+              select(.name == "Publish release assets" and .conclusion == "success") | true')"
+          echo "published=${published:-false}" >> "$GITHUB_OUTPUT"
+
   deploy:
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    needs: release-published
+    if: |
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || needs.release-published.outputs.published == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       pages: write
@@ -29,19 +55,31 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: latest
-          check-latest: true
+          node-version: '24.11.1'
           package-manager-cache: false
       - name: Check landing page JavaScript
         run: node --check site/downloads.js
-      - uses: actions/configure-pages@v6
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
       - name: Stage static site and shared CDM assets
         run: sh site/stage.sh "$RUNNER_TEMP/cdm-pages"
+      - name: Stage the signed APT repository when available
+        run: |
+          set -euo pipefail
+          repo_url="https://github.com/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code "$repo_url" refs/heads/gh-pages >/dev/null; then
+            git clone --depth 1 --single-branch --branch gh-pages "$repo_url" "$RUNNER_TEMP/cdm-apt-pages"
+            if [[ -d "$RUNNER_TEMP/cdm-apt-pages/apt" ]]; then
+              cp -R "$RUNNER_TEMP/cdm-apt-pages/apt" "$RUNNER_TEMP/cdm-pages/"
+            fi
+          elif [[ "$?" -ne 2 ]]; then
+            echo "::error::Could not check the signed APT repository."
+            exit 1
+          fi
       - name: Save release metadata for API outages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,8 +91,8 @@ jobs:
           else
             echo '::warning::Could not save the GitHub release snapshot.'
           fi
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: ${{ runner.temp }}/cdm-pages
-      - uses: actions/deploy-pages@v5
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         id: deployment

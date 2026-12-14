@@ -21,32 +21,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  windows:
-    name: Windows CI
-    if: inputs.linux-only != true
-    uses: ./.github/workflows/package-checks.yml
-    with:
-      target: windows
-
-  verify:
-    name: Verify
+  changes:
+    name: Check for build inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request' && inputs.linux-only != true
+        with:
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Check for build inputs
         id: changes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && inputs.linux-only != true && github.event.pull_request.base.sha || '' }}
         run: |
           # Run all builds for manual checks and when a base is unavailable.
           build=true
           if [[ -n "$BASE_SHA" ]] &&
-             git fetch --no-tags --depth=1 origin "$BASE_SHA" &&
+             git cat-file -e "$BASE_SHA^{commit}" &&
              git diff --no-renames --quiet "$BASE_SHA" HEAD -- . \
                ':(top,glob,exclude)*.md' ':(top,glob,exclude)docs/**/*.md' &&
              git diff --no-renames --quiet "$BASE_SHA" HEAD -- \
@@ -55,6 +51,118 @@ jobs:
             echo "The metadata and documentation checks cover this change."
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows CI
+    needs: changes
+    if: inputs.linux-only != true && needs.changes.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - name: Exclude build paths from Microsoft Defender scanning
+        shell: pwsh
+        env:
+          CDM_WORKSPACE: ${{ github.workspace }}
+          CDM_RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          Add-MpPreference -ExclusionPath $env:CDM_WORKSPACE
+          Add-MpPreference -ExclusionPath $env:CDM_RUNNER_TEMP
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13.5'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.11.1'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - uses: ./.github/actions/windows-vcpkg
+        id: vcpkg
+        with:
+          cache-mode: readwrite
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cdm-gui
+          key: windows-2022-desktop
+          shared-key: windows-2022-desktop
+          cache-bin: false
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+
+      - name: Configure and build the Windows desktop tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./packaging/windows/enter-build-shell.ps1
+          $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
+          $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
+          $testKey = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+          cmake --preset windows-x64-desktop -DBUILD_TESTING=ON -DDOWNLOADMGR_RUST_GUI_PROFILE=dev `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
+          cmake --build --preset windows-x64-desktop
+
+      - name: Save Windows vcpkg packages
+        if: steps.vcpkg.outputs.archives-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/cdm-vcpkg-archives
+          key: ${{ steps.vcpkg.outputs.archives-key }}
+
+      - name: Run Windows desktop, protocol, and Rust checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./packaging/windows/enter-build-shell.ps1
+          $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
+          python -B tests/test_ipc_protocol_sync.py ./build-windows-x64/cdm-gui.exe
+          $suite = ctest --preset windows-x64-desktop --show-only=json-v1 | ConvertFrom-Json
+          if ('test_windows_managed_updates' -notin $suite.tests.name) { throw 'Windows managed update test is missing.' }
+          ctest --preset windows-x64-desktop --output-on-failure
+          python -B tests/test_windows_stage_desktop.py
+          python -B tests/test_windows_package_version.py
+          $env:CDM_TEST_WINDOWS_BINARY = (Resolve-Path build-windows-x64/cdm.exe).Path
+          Push-Location cdm-gui
+          try {
+            cargo fmt --check
+            cargo clippy --all-targets --locked -- -D warnings
+            cargo test --locked
+            cargo test --locked daemon::windows_tests:: -- --ignored --test-threads=1
+          } finally { Pop-Location }
+      - name: Upload Windows diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-ci-diagnostics
+          path: |
+            build-windows-x64/Testing/Temporary/*.log
+            build-windows-x64/cargo-gui.log
+            build-windows-x64/cargo-gui.err
+            build-windows-x64/vcpkg-manifest-install.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify:
+    name: Verify
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Verify version references
         run: python3 -B scripts/version.py check
@@ -89,11 +197,11 @@ jobs:
           echo "No stray temporary files found."
 
       - name: Disable broken Microsoft APT repository
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
 
       - name: Install build dependencies
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         run: |
           ./packaging/deps/deb.sh
           sudo apt-get install -y --no-install-recommends \
@@ -101,22 +209,22 @@ jobs:
             libgl1-mesa-dri mesa-vulkan-drivers
 
       - name: Restore ccache
-        if: steps.changes.outputs.build == 'true'
-        uses: actions/cache@v6
+        if: needs.changes.outputs.build == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ubuntu-24.04-${{ runner.arch }}-ccache-Debug-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tests/**') }}
           restore-keys: ubuntu-24.04-${{ runner.arch }}-ccache-Debug-
 
       - name: Set up Node.js for browser tests
-        if: steps.changes.outputs.build == 'true'
-        uses: actions/setup-node@v7
+        if: needs.changes.outputs.build == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           package-manager-cache: false
 
       - name: Configure
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Debug
@@ -125,35 +233,38 @@ jobs:
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
 
       - name: Build
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         run: cmake --build build --parallel "$(nproc)"
 
       - name: Test
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         run: >-
           ctest --test-dir build --output-on-failure --parallel "$(nproc)"
           --exclude-regex '^(test_release_bump|test_config_schema|test_hardening)$'
 
       - name: Install Rust toolchain
-        if: steps.changes.outputs.build == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.build == 'true'
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
+          toolchain: '1.100.1'
           components: rustfmt, clippy
 
       - name: Restore Rust dependency build cache
-        if: steps.changes.outputs.build == 'true'
-        uses: Swatinem/rust-cache@v2.9.3
+        if: needs.changes.outputs.build == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: cdm-gui
+          shared-key: ubuntu-24.04-gui
+          env-vars: CARGO RUST CFLAGS CXXFLAGS
           cache-bin: false
 
       - name: Check formatting
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo fmt --check
 
       - name: Check UI platform isolation
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: |
           if grep -RInE 'cfg\((target_os|unix|windows)' src/ui src/model.rs; then
@@ -162,22 +273,22 @@ jobs:
           fi
 
       - name: Lint
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo clippy --all-targets --locked
 
       - name: Test Rust GUI
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo test --locked
 
       - name: Build GUI binary
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: cargo build --locked
 
       - name: GUI smoke (X11)
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: |
           # GPUI renders through wgpu. There is no GPU under Xvfb and the
@@ -193,7 +304,7 @@ jobs:
           test "$status" -eq 124
 
       - name: GUI smoke (Wayland)
-        if: steps.changes.outputs.build == 'true'
+        if: needs.changes.outputs.build == 'true'
         working-directory: cdm-gui
         run: |
           # GPUI requires a wl_seat. Weston's headless backend has no input

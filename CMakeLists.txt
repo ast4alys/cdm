@@ -19,7 +19,13 @@ set_property(CACHE DOWNLOADMGR_SANITIZER PROPERTY STRINGS "" address undefined t
 # with SOURCE_DATE_EPOCH this makes the compiled binaries byte-reproducible;
 # package archives still depend on their packager's deterministic mode.
 if(DOWNLOADMGR_REPRODUCIBLE_BUILD)
-    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        add_compile_options(
+            "/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
+            "/clang:-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=."
+            "/clang:-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=.")
+        add_link_options("/Brepro")
+    elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
         add_compile_options(
             "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
             "-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=."

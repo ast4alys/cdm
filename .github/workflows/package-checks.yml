@@ -35,19 +35,28 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: packages-${{ github.workflow }}-${{ github.ref }}-${{ inputs.target }}-${{ inputs.signing-input }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.workflow == 'Distribution packages' }}
+
+env:
+  CDM_RUST_VERSION: '1.100.1'
+
 jobs:
   build-rpm:
     name: Build RPM
     if: inputs.target == 'all' || inputs.target == 'both' || inputs.target == 'fedora'
     runs-on: ubuntu-24.04
-    container: fedora:45
+    container: fedora:45@sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88
     timeout-minutes: 60
     steps:
       - name: Bootstrap container tools
         run: dnf install -y git tar curl which findutils
 
       - name: Checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -55,11 +64,42 @@ jobs:
       - name: Pin reproducible build timestamp
         shell: bash
         run: |
+          set -euo pipefail
           commit_timestamp="$(git log -1 --format=%ct)"
           printf 'SOURCE_DATE_EPOCH=%s\n' "$commit_timestamp" >> "$GITHUB_ENV"
 
       - name: Install build dependencies
         run: bash ./packaging/deps/rpm.sh
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: ${{ env.CDM_RUST_VERSION }}
+
+      - name: Enable read-only compiler cache
+        if: inputs.signing-input != true
+        shell: bash
+        run: |
+          dnf install -y ccache
+          printf '%s\n' "CCACHE_DIR=$RUNNER_TEMP/cdm-ccache" CCACHE_READONLY=true \
+            CMAKE_C_COMPILER_LAUNCHER=ccache >> "$GITHUB_ENV"
+
+      - name: Restore Fedora compiler cache
+        if: inputs.signing-input != true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: fedora-45-${{ runner.arch }}-ccache-release-${{ hashFiles('packaging/deps/rpm.sh', 'CMakeLists.txt', 'cmake/**') }}
+          restore-keys: fedora-45-${{ runner.arch }}-ccache-release-
+
+      - name: Restore Fedora Rust sources
+        if: inputs.signing-input != true
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cdm-gui
+          key: fedora-45
+          cache-targets: false
+          cache-bin: false
+          save-if: false
 
       - name: Configure build
         env:
@@ -111,7 +151,7 @@ jobs:
 
       - name: Upload RPM artifact
         if: inputs.upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rpm-package
           path: ${{ steps.package.outputs.path }}
@@ -122,17 +162,19 @@ jobs:
     name: Build Arch package
     if: inputs.target == 'all' || inputs.target == 'both' || inputs.target == 'arch'
     runs-on: ubuntu-24.04
-    container: archlinux:base-devel
+    container: archlinux/archlinux:base-devel-20261214.0.639367@sha256:138d170a965bb5e7d7dc4e284aa9fd0df69ab60243074915512edf14ac47ac30
     timeout-minutes: 120
     steps:
       - name: Bootstrap container tools
         run: |
           pacman -Syu --noconfirm
           pacman -S --needed --noconfirm git tar gzip ca-certificates \
-            which findutils sudo shadow python
+            which findutils sudo shadow python curl
 
       - name: Checkout source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -140,6 +182,7 @@ jobs:
       - name: Pin reproducible build timestamp
         shell: bash
         run: |
+          set -euo pipefail
           commit_timestamp="$(git log -1 --format=%ct)"
           printf 'SOURCE_DATE_EPOCH=%s\n' "$commit_timestamp" >> "$GITHUB_ENV"
 
@@ -156,13 +199,56 @@ jobs:
       - name: Install build dependencies
         run: sudo -u builder -H env PACMAN_NOCONFIRM=1 bash ./packaging/deps/arch.sh
 
+      - name: Set isolated Rust toolchain paths
+        shell: bash
+        run: |
+          echo "CARGO_HOME=$RUNNER_TEMP/cdm-cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$RUNNER_TEMP/cdm-rustup" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: ${{ env.CDM_RUST_VERSION }}
+
+      - name: Restore Arch Cargo sources
+        if: inputs.signing-input != true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
+          key: arch-${{ runner.arch }}-cargo-${{ hashFiles('cdm-gui/Cargo.lock') }}
+
+      - name: Enable read-only compiler cache
+        if: inputs.signing-input != true
+        shell: bash
+        run: |
+          pacman -S --needed --noconfirm ccache
+          printf '%s\n' "CCACHE_DIR=$RUNNER_TEMP/cdm-ccache" CCACHE_READONLY=true \
+            CMAKE_C_COMPILER_LAUNCHER=ccache >> "$GITHUB_ENV"
+
+      - name: Restore Arch compiler cache
+        if: inputs.signing-input != true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: arch-${{ runner.arch }}-ccache-release-${{ hashFiles('packaging/deps/arch.sh', 'packaging/arch/PKGBUILD', 'CMakeLists.txt', 'cmake/**') }}
+          restore-keys: arch-${{ runner.arch }}-ccache-release-
+
       - name: Build Arch package
         shell: bash
         env:
           CDM_UPDATE_PUBLIC_KEY_HEX: ${{ inputs.update-public-key }}
         run: |
           set -euo pipefail
-          sudo -u builder -H env CDM_UPDATE_PUBLIC_KEY_HEX="$CDM_UPDATE_PUBLIC_KEY_HEX" \
+          chown -R builder:builder "$CARGO_HOME" "$RUSTUP_HOME"
+          if [[ -d "${CCACHE_DIR:-}" ]]; then
+            chmod -R a+rX "$CCACHE_DIR"
+          fi
+          sudo -u builder -H env PATH="$CARGO_HOME/bin:/usr/bin" \
+            CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" RUSTUP_TOOLCHAIN="$CDM_RUST_VERSION" \
+            SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" CDM_UPDATE_PUBLIC_KEY_HEX="$CDM_UPDATE_PUBLIC_KEY_HEX" \
+            CCACHE_DIR="${CCACHE_DIR:-}" CCACHE_READONLY="${CCACHE_READONLY:-}" \
+            CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-}" \
             ./scripts/cdm-release arch
           version="$(python3 scripts/version.py get product)"
           arch="$(uname -m)"
@@ -181,7 +267,7 @@ jobs:
 
       - name: Upload Arch artifact
         if: inputs.upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: arch-package
           path: cdm-*-linux-*.pkg.tar.zst
@@ -194,59 +280,47 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/windows-tools
       - name: Verify version references
         run: python -B scripts/version.py check
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.11.1'
           package-manager-cache: false
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: '1.100.1'
-          components: rustfmt, clippy
-      - name: Set up CMake, Ninja and vcpkg
-        id: windows-tools
+      - name: Set clean signing input environment
+        if: inputs.signing-input
         shell: pwsh
-        env:
-          CACHE_DEPENDENCIES: ${{ inputs.signing-input != true }}
         run: |
-          python -m pip install cmake==3.31.6 ninja==1.11.1.4
-          if ($LASTEXITCODE -ne 0) { throw 'CMake and Ninja installation failed.' }
-          $vcpkg = Join-Path $env:RUNNER_TEMP 'cdm-vcpkg'
-          $baseline = (Get-Content -Raw packaging/windows/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
-          git init $vcpkg
-          git -C $vcpkg fetch --depth=1 https://github.com/microsoft/vcpkg.git $baseline
-          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the vcpkg baseline.' }
-          git -C $vcpkg checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Could not check out the vcpkg baseline.' }
-          & "$vcpkg/bootstrap-vcpkg.bat" -disableMetrics
-          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed.' }
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CDM_VCPKG_ROOT=$vcpkg"
-          if ($env:CACHE_DEPENDENCIES -eq 'true') {
-            $archives = Join-Path $env:RUNNER_TEMP 'cdm-vcpkg-archives'
-            New-Item -ItemType Directory -Force -Path $archives | Out-Null
-            Add-Content -LiteralPath $env:GITHUB_ENV -Value "VCPKG_BINARY_SOURCES=clear;files,$archives,readwrite"
-            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "image-version=$env:ImageVersion"
-          }
-      - name: Restore Windows vcpkg packages
-        if: inputs.signing-input != true
-        uses: actions/cache/restore@v6
-        id: vcpkg-cache
+          "CARGO_HOME=$env:RUNNER_TEMP/cdm-clean-cargo" >> $env:GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
-          path: ${{ runner.temp }}/cdm-vcpkg-archives
-          key: windows-2022-${{ runner.arch }}-vcpkg-${{ steps.windows-tools.outputs.image-version }}-${{ hashFiles('packaging/windows/vcpkg.json', 'packaging/windows/enter-build-shell.ps1', 'CMakePresets.json') }}
+          toolchain: ${{ env.CDM_RUST_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Pin reproducible build timestamp
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $epoch = git log -1 --format=%ct
+          "SOURCE_DATE_EPOCH=$epoch" >> $env:GITHUB_ENV
+
+      - uses: ./.github/actions/windows-vcpkg
+        with:
+          cache-mode: ${{ inputs.signing-input && 'off' || 'read' }}
+
       - name: Restore Windows Rust dependencies
         if: inputs.signing-input != true
-        uses: Swatinem/rust-cache@v2.9.3
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: cdm-gui
-          key: windows-2022-${{ steps.windows-tools.outputs.image-version }}
+          key: windows-2022-desktop
+          shared-key: windows-2022-desktop
           cache-bin: false
-          cache-on-failure: true
+          save-if: false
       - name: Configure Windows desktop tests
         shell: pwsh
         run: |
@@ -255,13 +329,7 @@ jobs:
           $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
           $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
           $testKey = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
-          cmake --preset windows-x64-desktop "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
-      - name: Save Windows vcpkg packages
-        if: inputs.signing-input != true && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}/cdm-vcpkg-archives
-          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+          cmake --preset windows-x64-desktop -DDOWNLOADMGR_RUST_GUI_PROFILE=dev "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
       - name: Run Windows desktop, protocol, and Rust checks
         shell: pwsh
         run: |
@@ -292,7 +360,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           . ./packaging/windows/enter-build-shell.ps1
           $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
-          cmake --preset windows-x64-desktop -DBUILD_TESTING=OFF "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$env:CDM_UPDATE_PUBLIC_KEY_HEX"
+          cmake --preset windows-x64-desktop -DBUILD_TESTING=OFF -DDOWNLOADMGR_RUST_GUI_PROFILE=release `
+            -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$env:CDM_UPDATE_PUBLIC_KEY_HEX"
           cmake --build --preset windows-x64-desktop
           & ./packaging/windows/stage-desktop.ps1 -BuildDir build-windows-x64 -StageDir build-windows-package/stage
           & ./packaging/windows/build-setup.ps1 -SourceDir build-windows-package/stage -Out build-windows-package/setup
@@ -313,7 +382,7 @@ jobs:
 
       - name: Upload diagnostic logs on failure
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-diagnostics
           path: |
@@ -325,7 +394,7 @@ jobs:
           retention-days: 7
       - name: Upload unsigned setup and build record
         if: inputs.upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-unsigned-setup
           path: |
@@ -334,9 +403,10 @@ jobs:
             build-windows-x64/Testing/Temporary/LastTest.log
           if-no-files-found: error
           retention-days: 14
+          compression-level: 0
       - name: Upload unsigned stage for signing
         if: inputs.signing-input
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-signing-input
           path: |

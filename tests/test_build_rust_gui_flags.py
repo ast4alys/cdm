@@ -22,10 +22,12 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         env_file = tmp / "cargo-env.txt"
+        args_file = tmp / "cargo-args.txt"
         fake_cargo = tmp / "cargo"
         fake_cargo.write_text(
             "#!/bin/sh\n"
             f"printf '%s\\n%s\\n' \"$CFLAGS\" \"$CXXFLAGS\" > '{env_file}'\n"
+            f"printf '%s\\n' \"$@\" > '{args_file}'\n"
             "echo 'cargo stdout'\n"
             "echo 'cargo progress' >&2\n"
             "exit 0\n"
@@ -44,6 +46,8 @@ def main() -> int:
             cmake,
             f"-DCARGO_EXECUTABLE={fake_cargo}",
             f"-DMANIFEST={root / 'cdm-gui' / 'Cargo.toml'}",
+            f"-DCARGO_TARGET_DIR={tmp / 'cargo-target'}",
+            "-DCARGO_PROFILE=dev",
             f"-DSOURCE_BINARY={source}",
             f"-DDESTINATION={destination}",
             f"-DLOG_DIR={tmp}",
@@ -60,6 +64,11 @@ def main() -> int:
         assert "-flto" not in cflags, cflags
         assert "-flto" not in cxxflags, cxxflags
         assert "-fno-plt" in cflags, cflags
+        assert args_file.read_text().splitlines() == [
+            "build", "--locked", "--profile", "dev",
+            "--manifest-path", str(root / "cdm-gui" / "Cargo.toml"),
+            "--target-dir", str(tmp / "cargo-target"),
+        ]
         assert destination.read_bytes() == b"fake binary"
         assert "cargo stdout" in result.stdout, result.stdout
         assert "cargo progress" in result.stderr, result.stderr

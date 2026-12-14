@@ -51,10 +51,30 @@ if [[ -n "$latest" ]]; then
     gh release download "$latest" --pattern "update-$other_channel*.json" --dir "$prior" >&2
     for manifest in "$prior"/update-"$other_channel"*.json; do
       feed_version "$manifest" "$other_channel" >/dev/null
-      cp "$manifest" "$assets_dir/"
       signature="$(basename "$manifest").sig"
       if grep -Fxq "$signature" <<< "$assets"; then
-        gh release download "$latest" --pattern "$signature" --dir "$assets_dir" >&2
+        gh release download "$latest" --pattern "$signature" --dir "$prior" >&2
+      fi
+      python3 -B - "$manifest" "$prior/$signature" <<'PYTHON'
+import base64
+import binascii
+import json
+import sys
+from pathlib import Path
+
+manifest, signature = map(Path, sys.argv[1:])
+if signature.exists():
+    try:
+        if len(base64.b64decode(signature.read_bytes().strip(), validate=True)) != 64:
+            raise ValueError("expected a 64-byte Ed25519 signature")
+    except (ValueError, binascii.Error) as error:
+        sys.exit(f"{signature.name}: {error}")
+elif any("signature" in asset for asset in json.loads(manifest.read_bytes())["assets"]):
+    sys.exit(f"{manifest.name}: signed assets require a detached feed signature")
+PYTHON
+      cp "$manifest" "$assets_dir/"
+      if [[ -f "$prior/$signature" ]]; then
+        cp "$prior/$signature" "$assets_dir/"
       fi
     done
   fi
