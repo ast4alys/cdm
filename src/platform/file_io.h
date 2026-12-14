@@ -104,9 +104,12 @@ bool file_path_exists(const char *path);
 
 /** Resolve an existing file to an absolute UTF-8 path. */
 bool file_resolve_existing(const char *path, char *out, size_t out_size);
+/** Make a path absolute without resolving or following its final component. */
+bool file_absolute_path(const char *path, char *out, size_t out_size);
 
 /** Read a nonempty regular file without following the final link. */
 char *file_read_bounded(const char *path, size_t limit);
+char *file_read_bounded_sized(const char *path, size_t limit, size_t *length);
 
 /** Publish bytes through an exclusively created sibling temporary file. */
 bool file_write_replace(const char *path, const void *data, size_t length);
@@ -114,6 +117,10 @@ bool file_write_replace(const char *path, const void *data, size_t length);
 /** Serialize to the same temporary file used by file_write_replace. */
 bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
                                void *context);
+/** Give the writer a private sibling path and publish it without replacing a
+ * destination. Returns 0 on success, -2 on collision, or -1 on other errors. */
+int file_write_new_path(const char *path, bool (*writer)(const char *, void *),
+                        void *context);
 
 /** Create a directory and any missing parent directories. */
 int file_ensure_directory(const char *path);

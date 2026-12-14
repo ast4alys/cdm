@@ -335,6 +335,13 @@ bool queue_manager_can_forget_locked(uint32_t id) {
   return true;
 }
 
+bool queue_manager_has_workers_locked(void) {
+  for (Download *current = g_head; current; current = current->next)
+    if (current->status == DOWNLOAD_ACTIVE || current->worker_owned)
+      return true;
+  return false;
+}
+
 /* Query */
 
 Download *queue_manager_find_by_id(uint32_t id) {

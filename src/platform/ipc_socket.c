@@ -1426,7 +1426,6 @@ static bool reject_deferred_request(IpcConnection client, const MsgHeader *heade
     reply = REPLY_JSON;
     break;
   case MSG_BROWSER_DISMISS:
-  case MSG_IMPORT_JSON_V1:
   case MSG_REFRESH_URL:
   case MSG_REMOVE_DOWNLOAD:
     reply = REPLY_RESULT;
@@ -1959,6 +1958,7 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
         client_fd,
         "{\"ok\":false,\"code\":\"not_available\",\"error\":\"verified download and apply are not available in this build\"}");
     break;
+#endif
   case MSG_IMPORT_JSON_V1: {
     char payload[IPC_MAX_PATH_LEN];
     if (ipc_read_exact(client_fd, payload, hdr->length) != 0)
@@ -1975,11 +1975,13 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
                : imported == -3 ? IPC_RESULT_ERROR : IPC_RESULT_REJECTED;
     }
     send_command_result(client_fd, result);
-    if (result == IPC_RESULT_OK)
+    if (result == IPC_RESULT_OK) {
       ipc_broadcast_status(0, "HISTORY_CHANGED", 0.0f);
+      if (payload[0] == 2)
+        g_config_broadcast_pending = true;
+    }
     break;
   }
-#endif
   case MSG_PAUSE: {
     uint32_t id;
     if (ipc_read_exact(client_fd, &id, sizeof(id)) != 0)

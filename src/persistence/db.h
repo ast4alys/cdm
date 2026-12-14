@@ -41,6 +41,9 @@ typedef struct {
 /* The daemon owns this operation. 0 success, -2 active jobs, -1 DB/backup
  * failure. Merge keeps existing IDs; replace creates a SQLite backup first. */
 int db_import_history(const DbImportRow *rows, size_t count, bool replace);
+/* Apply settings after the backup and staged history writes, before commit. */
+int db_replace_history(const DbImportRow *rows, size_t count,
+                       bool (*apply_settings)(void *), void *context);
 
 typedef struct Category {
   uint32_t id;

@@ -114,8 +114,7 @@ static const char *deferred_command(int argc, char **argv) {
     subcommand = 3;
   }
   if (strcmp(command, "browser") == 0 || strcmp(command, "update") == 0 ||
-      strcmp(command, "update-helper") == 0 || strcmp(command, "import") == 0 ||
-      strcmp(command, "export") == 0)
+      strcmp(command, "update-helper") == 0)
     return command;
   if (argc > subcommand) {
     const char *action = argv[subcommand];

@@ -234,7 +234,6 @@ static int run_list(IpcConnection sock, uint16_t daemon_version, int argc, char 
   return result;
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 static int run_export(IpcConnection sock, uint16_t daemon_version, int argc,
                       char **argv) {
   const char *destination = NULL;
@@ -305,10 +304,9 @@ static int run_import(IpcConnection sock, uint16_t daemon_version, int argc,
         (strcmp(answer, "y\n") != 0 && strcmp(answer, "yes\n") != 0))
       return 1;
   }
-  /* TODO(platform): choose the native path canonicalization/console prompt. */
-  char resolved[4096];
-  if (!file_resolve_existing(source, resolved, sizeof(resolved))) {
-    fprintf(stderr, "%s %s\n", tr("cli.error.import_file"), strerror(errno));
+  char resolved[IPC_MAX_PATH_LEN];
+  if (!file_absolute_path(source, resolved, sizeof(resolved))) {
+    fprintf(stderr, "%s %s\n", tr("cli.error.import_file"), source);
     return 1;
   }
   IpcResult result = IPC_RESULT_ERROR;
@@ -323,7 +321,6 @@ static int run_import(IpcConnection sock, uint16_t daemon_version, int argc,
   return 0;
 }
 
-#endif
 static int submit_add(IpcConnection sock, uint16_t daemon_version, const char *url,
                       const char *dest_dir, const IpcDownloadOptions *opts) {
   IpcDownloadOptions selected_opts = opts ? *opts : (IpcDownloadOptions){0};
@@ -2219,13 +2216,11 @@ int run_cli(int argc, char **argv) {
   } else if (strcmp(cmd, "config") == 0) {
     ret = run_config(sock, argc, argv);
 
-#ifndef CDM_WINDOWS_LIFECYCLE
   } else if (strcmp(cmd, "export") == 0) {
     ret = run_export(sock, daemon_version, argc, argv);
 
   } else if (strcmp(cmd, "import") == 0) {
     ret = run_import(sock, daemon_version, argc, argv);
-#endif
 
   } else if (strcmp(cmd, "add") == 0 && argc >= 3 &&
              strcmp(argv[2], "--file") == 0) {

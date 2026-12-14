@@ -26,6 +26,11 @@ bool file_write_replace(const char *path, const void *data, size_t length) {
   return file_write_replace_stream(path, write_bytes, &bytes);
 }
 
+char *file_read_bounded(const char *path, size_t limit) {
+  size_t length;
+  return file_read_bounded_sized(path, limit, &length);
+}
+
 /* POSIX implementation */
 #ifndef _WIN32
 
@@ -165,7 +170,21 @@ bool file_resolve_existing(const char *path, char *out, size_t out_size) {
   return fits;
 }
 
-char *file_read_bounded(const char *path, size_t limit) {
+bool file_absolute_path(const char *path, char *out, size_t out_size) {
+  if (!path || !*path || !out_size)
+    return false;
+  size_t offset = 0;
+  if (path[0] != '/') {
+    if (!getcwd(out, out_size))
+      return false;
+    offset = strlen(out);
+  }
+  int written = snprintf(out + offset, out_size - offset, "%s%s",
+                         offset && out[offset - 1] != '/' ? "/" : "", path);
+  return written >= 0 && (size_t)written < out_size - offset;
+}
+
+char *file_read_bounded_sized(const char *path, size_t limit, size_t *length) {
   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0)
     return NULL;
@@ -185,9 +204,10 @@ char *file_read_bounded(const char *path, size_t limit) {
           break;
         offset += (size_t)count;
       }
-      if (offset == size)
+      if (offset == size) {
         data[size] = '\0';
-      else {
+        *length = size;
+      } else {
         free(data);
         data = NULL;
       }
@@ -199,13 +219,25 @@ char *file_read_bounded(const char *path, size_t limit) {
   return data;
 }
 
+static void sync_parent(char *path) {
+  int parent = open(dirname(path), O_RDONLY | O_CLOEXEC);
+  if (parent >= 0) {
+    (void)fsync(parent);
+    close(parent);
+  }
+}
+
+static int open_private_sibling(const char *path, char *temporary, size_t size) {
+  if (!path || !*path)
+    return -1;
+  int count = snprintf(temporary, size, "%s.tmp.XXXXXX", path);
+  return count >= 0 && (size_t)count < size ? mkstemp(temporary) : -1;
+}
+
 bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
                                void *context) {
   char temporary[4096];
-  int count = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
-  if (count < 0 || (size_t)count >= sizeof(temporary))
-    return false;
-  int fd = mkstemp(temporary);
+  int fd = open_private_sibling(path, temporary, sizeof(temporary));
   if (fd < 0)
     return false;
   FILE *file = fchmod(fd, 0600) == 0 ? fdopen(fd, "wb") : NULL;
@@ -220,14 +252,28 @@ bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
     ok = rename(temporary, path) == 0;
   if (!ok)
     unlink(temporary);
-  else {
-    int parent = open(dirname(temporary), O_RDONLY | O_CLOEXEC);
-    if (parent >= 0) {
-      (void)fsync(parent);
-      close(parent);
-    }
-  }
+  else
+    sync_parent(temporary);
   return ok;
+}
+
+int file_write_new_path(const char *path, bool (*writer)(const char *, void *),
+                        void *context) {
+  char temporary[4096];
+  int fd = open_private_sibling(path, temporary, sizeof(temporary));
+  if (fd < 0)
+    return -1;
+  int result = -1;
+  if (close(fd) == 0 && writer(temporary, context)) {
+    if (link(temporary, path) == 0)
+      result = 0;
+    else if (errno == EEXIST)
+      result = -2;
+  }
+  unlink(temporary);
+  if (result == 0)
+    sync_parent(temporary);
+  return result;
 }
 
 /* Windows implementation */
@@ -238,6 +284,7 @@ bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
 #include <io.h>
 #include <limits.h>
 #include <share.h>
+#include <sddl.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <wchar.h>
@@ -300,7 +347,11 @@ int file_rename(const char *from, const char *to) {
   return result;
 }
 
-bool file_stdin_is_terminal(void) { return _isatty(_fileno(stdin)) != 0; }
+bool file_stdin_is_terminal(void) {
+  int fd = _fileno(stdin);
+  DWORD mode;
+  return fd >= 0 && GetConsoleMode((HANDLE)_get_osfhandle(fd), &mode) != 0;
+}
 
 bool file_path_exists(const char *path) {
   wchar_t *wide = file_wide_path(path);
@@ -340,7 +391,27 @@ bool file_resolve_existing(const char *path, char *out, size_t out_size) {
   return ok;
 }
 
-char *file_read_bounded(const char *path, size_t limit) {
+bool file_absolute_path(const char *path, char *out, size_t out_size) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide || !out_size) {
+    free(wide);
+    return false;
+  }
+  DWORD capacity = GetFullPathNameW(wide, 0, NULL, NULL);
+  wchar_t *full = capacity && capacity <= 32767
+                       ? malloc((size_t)capacity * sizeof(*full))
+                       : NULL;
+  DWORD length = full ? GetFullPathNameW(wide, capacity, full, NULL) : 0;
+  bool ok = length && length < capacity &&
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, out,
+                                out_size > INT_MAX ? INT_MAX : (int)out_size,
+                                NULL, NULL) != 0;
+  free(full);
+  free(wide);
+  return ok;
+}
+
+char *file_read_bounded_sized(const char *path, size_t limit, size_t *length) {
   wchar_t *wide = file_wide_path(path);
   if (!wide)
     return NULL;
@@ -367,9 +438,10 @@ char *file_read_bounded(const char *path, size_t limit) {
             break;
           offset += count;
         }
-        if (offset == size)
+        if (offset == size) {
           data[offset] = '\0';
-        else {
+          *length = (size_t)size;
+        } else {
           free(data);
           data = NULL;
         }
@@ -380,26 +452,38 @@ char *file_read_bounded(const char *path, size_t limit) {
   return data;
 }
 
+static HANDLE open_private_sibling(const wchar_t *path, wchar_t **temporary) {
+  PSECURITY_DESCRIPTOR descriptor;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;FA;;;OW)(A;;FA;;;SY)", SDDL_REVISION_1, &descriptor, NULL))
+    return INVALID_HANDLE_VALUE;
+  SECURITY_ATTRIBUTES security = {sizeof(security), descriptor, FALSE};
+  size_t capacity = wcslen(path) + _countof(L".tmp.0123456789abcdef");
+  *temporary = malloc(capacity * sizeof(**temporary));
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  for (int attempt = 0; *temporary && attempt < 8; ++attempt) {
+    uint64_t random;
+    if (BCryptGenRandom(NULL, (unsigned char *)&random, sizeof(random),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 ||
+        swprintf(*temporary, capacity, L"%ls.tmp.%016llx", path,
+                 (unsigned long long)random) < 0)
+      break;
+    handle = CreateFileW(*temporary, GENERIC_WRITE, 0, &security, CREATE_NEW,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
+      break;
+  }
+  LocalFree(descriptor);
+  return handle;
+}
+
 bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
                                void *context) {
   wchar_t *wide = file_wide_path(path);
   if (!wide)
     return false;
-  size_t capacity = wcslen(wide) + _countof(L".tmp.0123456789abcdef");
-  wchar_t *temporary = malloc(capacity * sizeof(*temporary));
-  HANDLE handle = INVALID_HANDLE_VALUE;
-  for (int attempt = 0; temporary && attempt < 8; ++attempt) {
-    uint64_t random;
-    if (BCryptGenRandom(NULL, (unsigned char *)&random, sizeof(random),
-                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 ||
-        swprintf(temporary, capacity, L"%ls.tmp.%016llx", wide,
-                 (unsigned long long)random) < 0)
-      break;
-    handle = CreateFileW(temporary, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                       FILE_ATTRIBUTE_NORMAL, NULL);
-    if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
-      break;
-  }
+  wchar_t *temporary = NULL;
+  HANDLE handle = open_private_sibling(wide, &temporary);
   bool ok = false;
   if (handle != INVALID_HANDLE_VALUE) {
     int fd = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY);
@@ -421,6 +505,35 @@ bool file_write_replace_stream(const char *path, bool (*writer)(FILE *, void *),
   free(temporary);
   free(wide);
   return ok;
+}
+
+int file_write_new_path(const char *path, bool (*writer)(const char *, void *),
+                        void *context) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide)
+    return -1;
+  wchar_t *temporary = NULL;
+  HANDLE handle = open_private_sibling(wide, &temporary);
+  int result = -1;
+  if (handle != INVALID_HANDLE_VALUE) {
+    char name[4096];
+    if (CloseHandle(handle) &&
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, temporary, -1,
+                            name, sizeof(name), NULL, NULL) &&
+        writer(name, context)) {
+      if (MoveFileExW(temporary, wide, MOVEFILE_WRITE_THROUGH))
+        result = 0;
+      else if (GetLastError() == ERROR_FILE_EXISTS ||
+               GetLastError() == ERROR_ALREADY_EXISTS ||
+               GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES)
+        result = -2;
+    }
+    if (result != 0)
+      DeleteFileW(temporary);
+  }
+  free(temporary);
+  free(wide);
+  return result;
 }
 
 static bool create_directory(wchar_t *path) {

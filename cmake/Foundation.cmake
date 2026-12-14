@@ -34,6 +34,7 @@ if(WIN32)
         src/engine/finalize.c
         src/engine/worker_pool.c
         src/persistence/db.c
+        src/persistence/export.c
         src/platform/bandwidth.c
         src/platform/curl_client.c
         src/platform/diskspace.c
@@ -108,7 +109,7 @@ if(BUILD_TESTING)
             src/platform/download_file_windows.c
             src/platform/paths.c src/platform/spawn.c)
         target_include_directories(test_diskspace PRIVATE src/platform)
-        target_link_libraries(test_diskspace PRIVATE bcrypt ntdll)
+        target_link_libraries(test_diskspace PRIVATE advapi32 bcrypt ntdll)
         downloadmgr_enable_warnings(test_diskspace)
         add_test(NAME test_diskspace COMMAND test_diskspace)
         add_executable(test_file_io_windows tests/test_file_io_windows.c)
@@ -131,6 +132,12 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_http_recovery.py"
                 "$<TARGET_FILE:cdm>")
             set_tests_properties(test_windows_http_recovery PROPERTIES TIMEOUT 120
+                RESOURCE_LOCK cdm_windows_daemon)
+            add_test(NAME test_windows_import_export COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_windows_import_export.py"
+                "$<TARGET_FILE:cdm>"
+                "${PROJECT_SOURCE_DIR}/tests/fixtures/old_schema_v4.sql")
+            set_tests_properties(test_windows_import_export PROPERTIES TIMEOUT 90
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_state COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_state.py"

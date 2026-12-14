@@ -176,6 +176,7 @@ bool queue_manager_forget_locked(uint32_t id);
 /* Caller holds queue_manager_get_mutex(); missing entries are safe to delete
  * from persistent history. */
 bool queue_manager_can_forget_locked(uint32_t id);
+bool queue_manager_has_workers_locked(void);
 
 /* Named queues persist in SQLite. queue_list allocates *out; caller frees it. */
 int queue_list(Queue **out, size_t *count);

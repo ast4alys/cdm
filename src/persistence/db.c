@@ -6,6 +6,7 @@
 #include "../engine/dash.h"
 
 #include "../core/queue_manager.h"
+#include "../platform/file_io.h"
 #include "../platform/thread.h"
 #include "../utils/log.h"
 #include "../utils/path.h"
@@ -1548,51 +1549,49 @@ int db_restore_queue(void) {
   return 0;
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
+static bool write_import_backup(const char *path, void *context) {
+  sqlite3 *source = context, *destination = NULL;
+  int rc = sqlite3_open_v2(path, &destination, SQLITE_OPEN_READWRITE, NULL);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_exec(destination, "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;",
+                      NULL, NULL, NULL);
+  sqlite3_backup *backup = rc == SQLITE_OK
+                               ? sqlite3_backup_init(destination, "main", source,
+                                                     "main")
+                               : NULL;
+  int copied = backup ? sqlite3_backup_step(backup, -1) : SQLITE_ERROR;
+  int finished = backup ? sqlite3_backup_finish(backup) : SQLITE_ERROR;
+  int closed = sqlite3_close(destination);
+  return copied == SQLITE_DONE && finished == SQLITE_OK && closed == SQLITE_OK;
+}
+
 static int create_import_backup(void) {
   const char *source = sqlite3_db_filename(g_db, "main");
   if (!source || !source[0])
     return -1;
   char path[1200];
-  int fd = -1;
+  time_t timestamp = time(NULL);
   for (unsigned attempt = 0; attempt < 100; attempt++) {
     int n = snprintf(path, sizeof(path), "%s.backup.%lld.%u", source,
-                     (long long)time(NULL), attempt);
+                     (long long)timestamp, attempt);
     if (n < 0 || (size_t)n >= sizeof(path))
       return -1;
-    fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
-              0600);
-    if (fd >= 0)
-      break;
-    if (errno != EEXIST)
-      return -1;
+    if (file_path_exists(path))
+      continue;
+    int result = file_write_new_path(path, write_import_backup, g_db);
+    if (result != -2)
+      return result;
   }
-  if (fd < 0)
-    return -1;
-  close(fd);
-  sqlite3 *destination = NULL;
-  int rc = sqlite3_open_v2(path, &destination,
-                           SQLITE_OPEN_READWRITE, NULL);
-  sqlite3_backup *backup = rc == SQLITE_OK
-                               ? sqlite3_backup_init(destination, "main", g_db,
-                                                     "main")
-                               : NULL;
-  int copied = backup ? sqlite3_backup_step(backup, -1) : SQLITE_ERROR;
-  int finished = backup ? sqlite3_backup_finish(backup) : SQLITE_ERROR;
-  if (destination)
-    sqlite3_close(destination);
-  if (copied == SQLITE_DONE && finished == SQLITE_OK)
-    return 0;
-  unlink(path);
   return -1;
 }
 
-int db_import_history(const DbImportRow *rows, size_t count, bool replace) {
+static int import_history(const DbImportRow *rows, size_t count, bool replace,
+                          bool (*apply_settings)(void *), void *context) {
   if (!db_ready() || (!rows && count))
     return -1;
   dm_mutex_t *mutex = queue_manager_get_mutex();
   dm_mutex_lock(mutex);
-  if (queue_manager_count_by_status_locked(DOWNLOAD_ACTIVE) > 0) {
+  if (queue_manager_has_workers_locked()) {
     dm_mutex_unlock(mutex);
     return -2;
   }
@@ -1600,7 +1599,7 @@ int db_import_history(const DbImportRow *rows, size_t count, bool replace) {
   uint32_t *old_ids = NULL;
   size_t old_count = 0, old_capacity = 0;
   int result = -1;
-  if (replace && sqlite3_prepare_v2(g_db, "SELECT id FROM downloads WHERE status!='DONE'",
+  if (replace && sqlite3_prepare_v2(g_db, "SELECT id FROM downloads",
                                     -1, &old, NULL) != SQLITE_OK)
     goto finish;
   int step = SQLITE_DONE;
@@ -1663,6 +1662,8 @@ int db_import_history(const DbImportRow *rows, size_t count, bool replace) {
     sqlite3_clear_bindings(insert);
   }
   sqlite3_finalize(insert);
+  if (apply_settings && !apply_settings(context))
+    goto rollback;
   if (sqlite3_exec(g_db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
     goto rollback;
   if (replace)
@@ -1682,4 +1683,12 @@ finish:
   }
   return result;
 }
-#endif
+
+int db_import_history(const DbImportRow *rows, size_t count, bool replace) {
+  return import_history(rows, count, replace, NULL, NULL);
+}
+
+int db_replace_history(const DbImportRow *rows, size_t count,
+                       bool (*apply_settings)(void *), void *context) {
+  return import_history(rows, count, true, apply_settings, context);
+}
