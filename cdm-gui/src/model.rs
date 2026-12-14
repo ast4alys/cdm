@@ -1408,13 +1408,9 @@ impl Model {
         }
     }
 
-    /// `gui_model_add_local_row()`: inserts a just-queued download at the top
-    /// so it is visible before the next refresh. Does nothing when full,
-    /// matching the C fixed-size array.
+    /// Insert a just-queued download at the front of the bounded snapshot.
     pub fn add_local_row(&mut self, id: u32, url: impl Into<String>, dest_path: impl Into<String>) {
-        if self.rows.len() >= MAX_ROWS {
-            return;
-        }
+        self.rows.truncate(MAX_ROWS - 1);
         let row = DownloadRow::new(id, 0, url, dest_path, Status::Queued, 0.0);
         self.rows.insert(0, row);
     }
@@ -2338,13 +2334,14 @@ mod tests {
     }
 
     #[test]
-    fn local_row_is_dropped_when_the_model_is_full() {
+    fn local_row_replaces_the_last_row_when_the_model_is_full() {
         let mut model = Model::new();
         let records = (0..MAX_ROWS).map(|index| row(index as u32, Status::Queued, "a"));
         model.apply_snapshot(records);
         model.add_local_row(999, "https://example.com/new", "/downloads/new");
         assert_eq!(model.rows().len(), MAX_ROWS);
-        assert!(model.row(999).is_none());
+        assert_eq!(model.rows()[0].id, 999);
+        assert!(model.row((MAX_ROWS - 1) as u32).is_none());
     }
 
     #[test]

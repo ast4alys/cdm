@@ -255,6 +255,35 @@ impl RootView {
         cx.notify();
     }
 
+    /// Insert and reveal a download as soon as the daemon accepts it.
+    pub(super) fn show_new_download(
+        &mut self,
+        id: u32,
+        url: String,
+        dest_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let downloads = &mut self.model.downloads;
+        downloads.add_local_row(id, url, dest_path);
+        let filter = &downloads.filter;
+        // A queued-only filter would hide this row as soon as the transfer starts.
+        if filter.status() == StatusFilter::Queued || !filter.matches(&downloads.rows()[0]) {
+            let clear_search = !filter.search().is_empty();
+            downloads.filter = Default::default();
+            self.sidebar_target = SidebarTarget::Status(Tab::All);
+            if clear_search {
+                self.search_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        downloads.sync_selection();
+        if let Some(index) = downloads.visible_rows().iter().position(|row| row.id == id) {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+    }
+
     fn on_diagnostics(
         &mut self,
         _: &actions::Diagnostics,

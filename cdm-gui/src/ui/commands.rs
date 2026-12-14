@@ -220,7 +220,7 @@ impl RootView {
             RowCommand::Cancel => {
                 self.request_control(row_id, crate::model::TransferControl::Cancel, window, cx)
             }
-            RowCommand::Redownload => self.redownload(&row),
+            RowCommand::Redownload => self.redownload(&row, window, cx),
             RowCommand::RefreshUrl => {
                 let applied = command_applies(
                     self.daemon
@@ -253,7 +253,7 @@ impl RootView {
     }
 
     /// Queue the row's URL again with the same destination path.
-    fn redownload(&mut self, row: &DownloadRow) {
+    fn redownload(&mut self, row: &DownloadRow, window: &mut Window, cx: &mut Context<Self>) {
         let url = row.url.clone();
         let dest_path = row.dest_path.clone();
         let outcome = self
@@ -262,13 +262,11 @@ impl RootView {
             .map(|daemon| daemon.add_download(&url, &dest_path, &AddOptions::default(), false));
         match outcome {
             Some(Ok(outcome)) if outcome.result.is_ok() && outcome.id != 0 => {
-                self.model
-                    .downloads
-                    .add_local_row(outcome.id, url, dest_path);
+                self.show_new_download(outcome.id, url, dest_path, window, cx);
             }
             None if !self.live => {
                 let id = self.next_local_id();
-                self.model.downloads.add_local_row(id, url, dest_path);
+                self.show_new_download(id, url, dest_path, window, cx);
             }
             _ => {}
         }

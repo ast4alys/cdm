@@ -197,9 +197,7 @@ impl RootView {
                     }
                     Some(Ok(outcome)) if outcome.result.is_ok() => {
                         if outcome.id != 0 {
-                            self.model
-                                .downloads
-                                .add_local_row(outcome.id, url, dest_path);
+                            self.show_new_download(outcome.id, url, dest_path, window, cx);
                         }
                         self.finish_add_success();
                         window.close_dialog(cx);
@@ -216,7 +214,7 @@ impl RootView {
                     }
                     None => {
                         let id = self.next_local_id();
-                        self.model.downloads.add_local_row(id, url, dest_path);
+                        self.show_new_download(id, url, dest_path, window, cx);
                         self.finish_add_success();
                         window.close_dialog(cx);
                     }
@@ -333,9 +331,7 @@ impl RootView {
             }
             Some(Ok(outcome)) if outcome.result.is_ok() => {
                 if outcome.id != 0 {
-                    self.model
-                        .downloads
-                        .add_local_row(outcome.id, url, dest_path);
+                    self.show_new_download(outcome.id, url, dest_path, window, cx);
                 }
                 self.browser_confirm = None;
                 window.close_dialog(cx);
@@ -358,7 +354,7 @@ impl RootView {
             }
             None => {
                 let id = self.next_local_id();
-                self.model.downloads.add_local_row(id, url, dest_path);
+                self.show_new_download(id, url, dest_path, window, cx);
                 self.browser_confirm = None;
                 window.close_dialog(cx);
             }
@@ -1486,6 +1482,28 @@ mod tests {
                 Path::new(&default_folder).join("report.pdf")
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn add_download_is_visible_before_completion_from_completed_view(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        let completed =
+            cx.update(|window, _| window.within("sidebar").find_by_label("Completed").bounds());
+        cx.simulate_click(completed.center(), Modifiers::none());
+        draw(cx);
+        click(cx, "action-add");
+        cx.simulate_input("https://example.com/new-download.zip");
+        draw(cx);
+        click(cx, "add-download-submit");
+
+        view.read_with(cx, |view, _| {
+            let row = &view.model.downloads.rows()[0];
+            assert_eq!(row.id, 11);
+            assert_eq!(row.filename(), "new-download.zip");
+            assert_eq!(row.status, crate::model::Status::Queued);
+        });
+        assert!(cx.debug_bounds("download-11").is_some());
     }
 
     #[gpui_kit::test]
