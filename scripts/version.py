@@ -370,6 +370,7 @@ def check_tree(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     try:
         release = load_release(root / ".release.toml")
+        _ = release.windows_msi
     except VersionError as error:
         return [str(error)]
 

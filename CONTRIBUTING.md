@@ -79,6 +79,10 @@ stable); package metadata and tags carry the SemVer RC form. A version change
 resets release checklist boxes so each candidate is verified separately. Review
 the resulting diff and commit it before tagging.
 
+The same bump supplies the Windows CLI and GUI version, the setup EXE name,
+and the numeric WiX Bundle and MSI versions. The bump prints the Windows
+encoding and rejects version components above 255 or RC numbers above 254.
+
 `./scripts/cdm-release tag` creates a signed tag when `user.signingkey` or
 `tag.gpgSign` is configured and refuses to create an unsigned stable tag; see
 [key rotation](docs/key-rotation.md). CI verifies the tag with

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
@@ -27,6 +28,8 @@ FILES = (
     "packaging/fedora/cdm.spec",
     "packaging/flatpak/io.github.opu_hossain.cdm.yml",
     "packaging/update-manifest.schema.json",
+    "packaging/windows/prepare-msi.py",
+    "packaging/windows/browser-setup.html",
     "install.sh",
     "browser/chromium/manifest.json",
     "browser/firefox/manifest.json",
@@ -72,6 +75,7 @@ def bump(root, *args, success=True):
         cwd=root, text=True, capture_output=True, check=False,
     )
     assert (result.returncode == 0) == success, result.stdout + result.stderr
+    return result
 
 
 def changelog_section(text, version):
@@ -110,9 +114,47 @@ def check_versions(root, product, package, arch, extension):
     assert changelog_section(changelog, product)
     assert package in read("docs/RELEASE_CHECKLIST.md")
     assert f"v{product}" in read("docs/RELEASE_CHECKLIST.md")
+    assert version(root, "tag") == f"v{product}"
+    base, _, rc = product.partition("-rc")
+    major, minor, patch = map(int, base.split("."))
+    msi_version = subprocess.check_output(
+        [sys.executable, "-B", "scripts/version.py", "windows-msi"],
+        cwd=root, text=True,
+    ).strip()
+    assert msi_version == f"{major}.{minor}.{patch * 256 + (int(rc) if rc else 255)}"
 
     result = check(root)
     assert result.returncode == 0, result.stderr
+    return msi_version
+
+
+def check_windows_package(root, product, msi_version):
+    stage = root / "windows-stage"
+    (stage / "browser").mkdir(parents=True, exist_ok=True)
+    (stage / "licenses").mkdir(exist_ok=True)
+    for file in ("cdm.exe", "cdm-gui.exe", "cdm_native_host.exe", "licenses/cdm.txt"):
+        (stage / file).touch()
+    for browser in ("chromium", "firefox"):
+        with zipfile.ZipFile(stage / f"browser/cdm-{browser}.zip", "w") as archive:
+            archive.write(root / f"browser/{browser}/manifest.json", "manifest.json")
+            archive.write(SOURCE / f"browser/{browser}/background.js", "background.js")
+
+    internal = root / "windows-output"
+    output = subprocess.check_output(
+        [sys.executable, "-B", "packaging/windows/prepare-msi.py", stage, internal],
+        cwd=root, text=True,
+    )
+    metadata = json.loads(output)
+    assert metadata == {
+        "directory": str(internal.resolve() / f"cdm-{product}-windows-x86_64"),
+        "product": product,
+        "msi": msi_version,
+    }
+    browser_payload = pathlib.Path(metadata["directory"]) / "browser-payload/browser"
+    extension_version = version(root, "extension")
+    for browser in ("chromium", "firefox"):
+        manifest = browser_payload / browser / "manifest.json"
+        assert json.loads(manifest.read_bytes())["version"] == extension_version
 
 
 def starting_release(root):
@@ -211,7 +253,8 @@ def check_manifests(root, current):
     pacman = assets / f"cdm-{version}-linux-x86_64.pkg.tar.zst"
     tarball = assets / f"cdm-{version}-linux-x86_64.tar.gz"
     appimage = assets / f"cdm-{version}-linux-x86_64.AppImage"
-    for path in (deb, rpm, pacman, tarball, appimage):
+    setup = assets / f"cdm-{version}-windows-x86_64-setup.exe"
+    for path in (deb, rpm, pacman, tarball, appimage, setup):
         path.write_bytes(b"fake " + path.suffix.encode() + b" payload")
     (assets / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     (assets / "SHA256SUMS.txt").write_text("ignored\n", encoding="utf-8")
@@ -240,10 +283,11 @@ def check_manifests(root, current):
     assert combined["tag"] == tag
     assert combined["min_supported"] == version
     assert combined["rollout"] == 100
-    assert len(combined["assets"]) == 5
+    assert len(combined["assets"]) == 6
     by_format = {asset["format"]: asset for asset in combined["assets"]}
-    assert set(by_format) == {"deb", "rpm", "pacman", "tarball", "appimage"}
-    assert all(asset["os"] == "linux" for asset in combined["assets"])
+    assert set(by_format) == {"deb", "rpm", "pacman", "tarball", "appimage", "setup"}
+    assert by_format["setup"]["os"] == "windows"
+    assert all(asset["os"] == "linux" for kind, asset in by_format.items() if kind != "setup")
     assert all(asset["arch"] == "x86_64" for asset in combined["assets"])
     for asset, name in (
         (by_format["deb"], deb.name),
@@ -251,12 +295,14 @@ def check_manifests(root, current):
         (by_format["pacman"], pacman.name),
         (by_format["tarball"], tarball.name),
         (by_format["appimage"], appimage.name),
+        (by_format["setup"], setup.name),
     ):
         payload = (assets / name).read_bytes()
         assert asset["size"] == len(payload)
         assert asset["sha256"] == hashlib.sha256(payload).hexdigest()
         assert asset["url"].endswith(name)
     assert (out / "update-rc-linux-x86_64.json").is_file()
+    assert (out / "update-rc-windows-x86_64.json").is_file()
 
     result = run_manifest(root, "--check", str(combined_path))
     assert result.returncode == 0, result.stderr
@@ -300,8 +346,11 @@ def main():
         first_rc = next_free_rc(root, base)
         second_rc = first_rc + 1
         bump(root, "rc", str(first_rc))
-        check_versions(root, f"{base}-rc{first_rc}", f"{base}~rc{first_rc}",
-                       f"{base}rc{first_rc}", f"{base}.{first_rc}")
+        first_msi_version = check_versions(
+            root, f"{base}-rc{first_rc}", f"{base}~rc{first_rc}",
+            f"{base}rc{first_rc}", f"{base}.{first_rc}",
+        )
+        check_windows_package(root, f"{base}-rc{first_rc}", first_msi_version)
         after_changelog = changelog_path.read_text(encoding="utf-8")
         assert changelog_section(after_changelog, current["product"]) == before_release
         assert after_changelog.count(f"## [{base}-rc{first_rc}]") == 1
@@ -317,7 +366,8 @@ def main():
         check_versions(root, f"{base}-rc{second_rc}", f"{base}~rc{second_rc}",
                        f"{base}rc{second_rc}", f"{base}.{second_rc}")
         bump(root, "stable")
-        check_versions(root, base, base, base, f"{base}.0")
+        stable_msi_version = check_versions(root, base, base, base, f"{base}.0")
+        check_windows_package(root, base, stable_msi_version)
         bump(root, "rcreset")
         check_versions(root, f"{base}-rc1", f"{base}~rc1", f"{base}rc1",
                        f"{base}.1")
@@ -337,6 +387,9 @@ def main():
                        f"{major_base}rc1", f"{major_base}.1")
         before = (root / ".release.toml").read_bytes()
         bump(root, "rc", "0", success=False)
+        assert (root / ".release.toml").read_bytes() == before
+        result = bump(root, "rc", "255", success=False)
+        assert "Windows MSI release candidates must be 1 through 254" in result.stderr
         assert (root / ".release.toml").read_bytes() == before
         (root / "CHANGELOG.md").unlink()
         bump(root, "patch", success=False)

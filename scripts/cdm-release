@@ -277,6 +277,7 @@ open_release() {
 }
 
 make_tag() {
+    python3 -B "$ROOT/scripts/version.py" check
     compute_versions
     info "Fetching origin main and tags"
     git fetch origin main --tags
@@ -308,7 +309,7 @@ make_tag() {
         die "created tag failed verification"
     fi
     git push origin "$RELEASE_TAG"
-    ok "tag pushed — GitHub Actions will build and publish"
+    ok "tag pushed — GitHub Actions will build the Windows candidate for qualification"
     open_release
 }
 
