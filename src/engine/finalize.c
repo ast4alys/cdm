@@ -128,6 +128,10 @@ int engine_finalize_owned(const char *dest_path, uint64_t expected_size,
   fclose(file);
   return result;
 }
+
+int engine_quarantine_output(const char *path, char *out, size_t out_size) {
+  return file_download_quarantine(path, NULL, out, out_size);
+}
 #else
 int engine_quarantine_output(const char *path, char *out, size_t out_size) {
   if (!path || !out || !out_size)

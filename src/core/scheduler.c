@@ -80,7 +80,7 @@ static int download_thread_fn(void *arg) {
   bool canceled = atomic_load(&dl->cancel_requested);
   bool paused = atomic_load(&dl->pause_requested);
 
-  if (rc == 0) {
+  if (rc == 0 && !canceled && !paused) {
 #ifdef _WIN32
     if (db_update_status(dl->id, "DONE") != 0) {
       queue_manager_update_status(dl->id, DOWNLOAD_ERROR);
@@ -109,7 +109,7 @@ static int download_thread_fn(void *arg) {
     return 0;
   }
 
-  if (canceled) {
+  if (canceled && rc != -6) {
     LOG_INFO("Download %u canceled", dl->id);
     queue_manager_clear_resume_state(dl->id);
     db_delete_chunks(dl->id);
@@ -127,7 +127,7 @@ static int download_thread_fn(void *arg) {
     return rc;
   }
 
-  if (paused) {
+  if (paused && rc != -6) {
     LOG_INFO("Download %u paused", dl->id);
     db_update_status(dl->id, "PAUSED");
     queue_manager_update_status(dl->id, DOWNLOAD_PAUSED);
@@ -153,9 +153,13 @@ static int download_thread_fn(void *arg) {
       rc == -10) {
     dl->retry_count = 0;
     dl->next_retry_at = 0;
-    if (rc == -6 || rc == -8)
-      queue_manager_set_site_error(dl->id, rc == -8
-        ? "External site downloads are no longer supported" : "Blocked by scanner");
+    if (rc == -8)
+      queue_manager_set_site_error(dl->id, "External site downloads are no longer supported");
+    if (rc == -6) {
+      char detail[256];
+      if (!queue_manager_get_error(dl->id, detail, sizeof(detail)) || !detail[0])
+        queue_manager_set_site_error(dl->id, "Blocked by scanner");
+    }
     if (rc == -9 || rc == -10) {
       char reason[256];
       if (!queue_manager_get_error(dl->id, reason, sizeof(reason)) || !reason[0])

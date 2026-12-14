@@ -306,7 +306,29 @@ static int allocate_owned_output(struct Download *d, uint64_t size) {
 }
 #endif
 
-/* Public API */
+typedef struct {
+  struct Download *download;
+  char *primary, *companion;
+  bool moving_primary;
+} QuarantineUpdate;
+
+static bool persist_quarantine_path(const char *path, void *context) {
+  QuarantineUpdate *update = context;
+  struct Download *d = update->download;
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  int saved = db_update_output_paths(d->id,
+      update->moving_primary ? path : update->primary,
+      update->moving_primary ? update->companion : path);
+  if (saved == 0) {
+    char *destination = update->moving_primary ? update->primary : update->companion;
+    snprintf(destination, sizeof(d->dest_path), "%s", path);
+    if (update->moving_primary)
+      snprintf(d->dest_path, sizeof(d->dest_path), "%s", path);
+  }
+  dm_mutex_unlock(mutex);
+  return saved == 0;
+}
 
 static int scan_published_outputs(struct Download *d) {
   atomic_store(&d->finishing, true);
@@ -314,10 +336,6 @@ static int scan_published_outputs(struct Download *d) {
   config_get(&config);
   if (!config.scanner_command[0])
     return 0;
-#ifdef CDM_WINDOWS_LIFECYCLE
-  LOG_ERROR("Download %u: configured scanner is unavailable on Windows", d->id);
-  return -6;
-#else
   char primary[sizeof(d->dest_path)];
   char companion[sizeof(d->dest_path)] = {0};
   dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
@@ -328,42 +346,92 @@ static int scan_published_outputs(struct Download *d) {
                                                 sizeof(companion)) != 0;
   if (metadata_failed)
     LOG_ERROR("Download %u: scanner could not load output metadata", d->id);
-  const char *outputs[] = {primary, companion};
-  for (size_t i = 0; i < 2; i++) {
-    if (!outputs[i][0] && !metadata_failed)
+  char *outputs[] = {primary, companion};
+  const char *failure = metadata_failed ? "Scanner could not load output metadata" : NULL;
+#ifdef _WIN32
+  FileIdentity identities[2];
+  FileHandle held[2] = {INVALID_FILE_HANDLE, INVALID_FILE_HANDLE};
+  for (size_t i = 0; i < 2; ++i) {
+    if (!outputs[i][0])
       continue;
-    int result = metadata_failed ? -1 :
-                 spawn_scanner(config.scanner_command, config.scanner_args,
-                               outputs[i], &d->cancel_requested,
-                               &d->pause_requested, 120);
-    LOG_INFO("Download %u: scanner command %s exited %d", d->id,
-             config.scanner_command, result);
-    if (result == -2)
-      return -1;
-    if (result == 0)
-      continue;
-    char moved_primary[sizeof(primary)];
-    char moved_companion[sizeof(companion)] = {0};
-    memcpy(moved_primary, primary, sizeof(primary));
-    if (engine_quarantine_output(primary, moved_primary,
-                                 sizeof(moved_primary)) != 0) {
-      LOG_ERROR("Download %u: could not quarantine primary output", d->id);
-      memcpy(moved_primary, primary, sizeof(primary));
+    const FileIdentity *expected = i == 0 ? &d->file_identity : NULL;
+    held[i] = file_download_guard_output(outputs[i], expected, &identities[i]);
+    if (held[i] == INVALID_FILE_HANDLE && !failure) {
+      DWORD error = GetLastError();
+      if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        failure = "Scanner output is missing";
+      else if (error == ERROR_SHARING_VIOLATION)
+        failure = "Scanner output is locked";
+      else
+        failure = "Scanner could not open the output";
     }
-    if (companion[0] && engine_quarantine_output(companion, moved_companion,
-                                                 sizeof(moved_companion)) != 0) {
-      LOG_ERROR("Download %u: could not quarantine companion output", d->id);
-      memcpy(moved_companion, companion, sizeof(companion));
-    }
-    dm_mutex_lock(mutex);
-    if (db_update_output_paths(d->id, moved_primary, moved_companion) != 0)
-      LOG_ERROR("Download %u: could not persist quarantine paths", d->id);
-    memcpy(d->dest_path, moved_primary, sizeof(d->dest_path));
-    dm_mutex_unlock(mutex);
-    return -6;
   }
-  return 0;
 #endif
+  int result = 0;
+  for (size_t i = 0; i < 2 && !failure && result == 0; ++i) {
+    if (outputs[i][0])
+      result = spawn_scanner(config.scanner_command, config.scanner_args,
+                             outputs[i], &d->cancel_requested,
+                             &d->pause_requested, 120);
+  }
+#ifdef _WIN32
+  bool verified[] = {held[0] != INVALID_FILE_HANDLE, held[1] != INVALID_FILE_HANDLE};
+  file_close(held[0]);
+  file_close(held[1]);
+#endif
+  if (result == -2 || atomic_load(&d->cancel_requested) ||
+      atomic_load(&d->pause_requested))
+    return -1;
+  if (!failure && result == 0)
+    return 0;
+  if (!failure)
+    failure = result == 124 ? "Scanner timed out" :
+              result < 0 ? "Scanner could not be started" : "Blocked by scanner";
+  LOG_WARN("Download %u: %s (scanner exit %d)", d->id, failure, result);
+
+  for (size_t i = 0; i < 2; ++i) {
+    if (!outputs[i][0])
+      continue;
+    char moved[sizeof(primary)];
+    QuarantineUpdate update = {d, primary, companion, i == 0};
+#ifdef _WIN32
+    if (!verified[i])
+      continue;
+    int quarantine = file_download_quarantine_commit(outputs[i], &identities[i],
+        moved, sizeof(moved), persist_quarantine_path, &update);
+    if (quarantine) {
+      DWORD error = GetLastError();
+      if (quarantine == -2) {
+        /* A competing file prevented rollback, so retain the new path. */
+        if (!persist_quarantine_path(moved, &update)) {
+          snprintf(outputs[i], sizeof(primary), "%s", moved);
+          if (i == 0) {
+            dm_mutex_lock(mutex);
+            snprintf(d->dest_path, sizeof(d->dest_path), "%s", moved);
+            dm_mutex_unlock(mutex);
+          }
+          failure = "Could not persist scanner quarantine paths";
+        }
+      } else if (error == ERROR_SHARING_VIOLATION) {
+        failure = "Quarantine failed because the output is locked";
+      } else {
+        failure = "Could not quarantine scanner output";
+      }
+      LOG_ERROR("Download %u: %s (Windows error %lu)", d->id, failure, error);
+    }
+#else
+    if (engine_quarantine_output(outputs[i], moved, sizeof(moved)) != 0) {
+      LOG_ERROR("Download %u: could not quarantine output %zu", d->id, i + 1);
+      continue;
+    }
+    if (!persist_quarantine_path(moved, &update)) {
+      LOG_ERROR("Download %u: could not persist quarantine paths", d->id);
+      failure = "Could not persist scanner quarantine paths";
+    }
+#endif
+  }
+  queue_manager_set_site_error(d->id, failure);
+  return -6;
 }
 
 static int finalize_download(struct Download *d, uint64_t size,
@@ -601,7 +669,7 @@ static int engine_run_download_impl(struct Download *d) {
         clear_resume_state(d, true);
         return -2;
       }
-      LOG_INFO("Download complete: %s", d->dest_path);
+      LOG_INFO("Transfer finished: %s", d->dest_path);
       return scan_published_outputs(d);
     }
   } else {
@@ -804,7 +872,7 @@ static int engine_run_download_impl(struct Download *d) {
     return -2;
   }
 
-  LOG_INFO("Download complete: %s", d->dest_path);
+  LOG_INFO("Transfer finished: %s", d->dest_path);
   return scan_published_outputs(d);
 }
 

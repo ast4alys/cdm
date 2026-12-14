@@ -42,6 +42,15 @@ bool file_download_disk_full(void);
 bool file_download_size(const char *path, uint64_t *size);
 bool file_download_size_owned(const char *path, const FileIdentity *identity,
                               uint64_t *size);
+/* Hold an output and its parents stable while an external reader scans it. */
+FileHandle file_download_guard_output(const char *path, const FileIdentity *expected,
+                                      FileIdentity *actual);
+int file_download_quarantine(const char *path, const FileIdentity *identity,
+                             char *out, size_t out_size);
+/* Roll back the move if commit fails. -2 means the move could not be undone. */
+int file_download_quarantine_commit(const char *path, const FileIdentity *identity,
+                                    char *out, size_t out_size,
+                                    bool (*commit)(const char *, void *), void *context);
 #else
 typedef int FileHandle;
 #define INVALID_FILE_HANDLE (-1)

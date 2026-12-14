@@ -65,10 +65,17 @@ static bool make_junction(const wchar_t *junction, const wchar_t *target) {
   return ok != 0;
 }
 
+static bool reject_quarantine_update(const char *path, void *context) {
+  bool *called = context;
+  *called = strstr(path, "\\.quarantine\\reserved.bin") != NULL;
+  return false;
+}
+
 static int test_destination_policy(const wchar_t *root) {
   int result = 0;
   wchar_t sibling[MAX_PATH] = {0}, sentinel[MAX_PATH] = {0};
   wchar_t junction[MAX_PATH] = {0}, alias[MAX_PATH] = {0};
+  wchar_t quarantine[MAX_PATH] = {0};
   wchar_t reserved[MAX_PATH] = {0}, moved[MAX_PATH] = {0}, candidate[MAX_PATH];
   char path[1024], sentinel_path[1024] = {0}, reserve_path[1024], junction_path[1024];
   FILE *reader = NULL;
@@ -157,6 +164,21 @@ static int test_destination_policy(const wchar_t *root) {
   CHECK(DeleteFileW(reserved) && MoveFileW(moved, reserved));
   CHECK(file_download_resize_owned(reserve_path, 16, &identity) == 0);
   CHECK(file_download_size(reserve_path, &size) && size == 16);
+
+  CHECK(swprintf(quarantine, _countof(quarantine), L"%ls\\.quarantine", root) > 0);
+  CHECK(make_junction(quarantine, sibling));
+  char quarantined[1024];
+  CHECK(file_download_quarantine(reserve_path, &identity, quarantined,
+                                 sizeof(quarantined)) == -1);
+  CHECK(file_download_size_owned(reserve_path, &identity, &size) && size == 16);
+  CHECK(RemoveDirectoryW(quarantine));
+  bool called = false;
+  CHECK(file_download_quarantine_commit(reserve_path, &identity, quarantined,
+        sizeof(quarantined), reject_quarantine_update, &called) == -1);
+  CHECK(called && !file_path_exists(quarantined));
+  CHECK(file_download_size_owned(reserve_path, &identity, &size) && size == 16);
+  CHECK(RemoveDirectoryW(quarantine));
+  quarantine[0] = 0;
   CHECK(file_download_remove_owned(reserve_path, &identity) == 0);
 
   reader = file_fopen(sentinel_path, "rb");
@@ -176,6 +198,8 @@ cleanup:
     DeleteFileW(alias);
   if (junction[0])
     RemoveDirectoryW(junction);
+  if (quarantine[0])
+    RemoveDirectoryW(quarantine);
   if (sentinel[0])
     DeleteFileW(sentinel);
   if (sibling[0])

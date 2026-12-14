@@ -163,6 +163,8 @@ def check_restart(executable, env, root, output, database, server, origin):
             hashlib.sha256(SEGMENTED).digest()
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT id, status FROM downloads").fetchall() == [(int(job), "DONE")]
+    print(f"Restart resume: SHA-256 {hashlib.sha256(SEGMENTED).hexdigest()}, "
+          f"offsets {sorted(expected)}, one DONE row")
 
 
 def check_origin_variants(executable, env, root, output, server, origin):
@@ -241,6 +243,7 @@ def check_seeded_resume(executable, env, root, output, database, server, origin)
             assert file.read() == TAIL
             file.seek(TAIL_START & 0xffffffff)
             assert file.read(len(TAIL)) == b"\0" * len(TAIL)
+        print(f"Sparse resume: offset {TAIL_START}, {len(TAIL)} bytes, logical size {HIGH_SIZE}")
 
         configure_origin(server)
         command(executable, env, "cli", "resume", jobs[1])
@@ -256,7 +259,7 @@ def check_seeded_resume(executable, env, root, output, database, server, origin)
         assert not server.requests
 
 
-def status_events(pipe, job, buffer, events):
+def status_events(pipe, job, buffer, events, terminal="Error"):
     available = W.DWORD()
     assert peek_pipe(msvcrt.get_osfhandle(pipe.fileno()), None, 0,
                      None, C.byref(available), None)
@@ -266,13 +269,14 @@ def status_events(pipe, job, buffer, events):
         length, message = struct.unpack_from("<II", buffer)
         if len(buffer) < length + 8:
             break
-        assert message == 6 and length >= 12  # MSG_STATUS_EVENT
-        download, _, text_size = struct.unpack_from("<IfI", buffer, 8)
-        assert text_size == length - 12
-        if download == int(job):
-            events.append(buffer[20:8 + length].decode("ascii"))
+        if message == 6:  # MSG_STATUS_EVENT
+            assert length >= 12
+            download, _, text_size = struct.unpack_from("<IfI", buffer, 8)
+            assert text_size == length - 12
+            if download == int(job):
+                events.append(buffer[20:8 + length].decode("ascii"))
         del buffer[:8 + length]
-    return "Error" in events
+    return terminal in events
 
 
 def check_disk_full(executable, env, root, output, database, server, origin):

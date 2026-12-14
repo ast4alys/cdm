@@ -9,8 +9,17 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <winioctl.h>
 #include <winternl.h>
+
+/* The Windows SDK omits the declaration for this ntdll export. FileRenameInfo
+ * in SetFileInformationByHandle rejects a directory-relative destination. */
+NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE file, PIO_STATUS_BLOCK io,
+                                             PVOID information, ULONG length,
+                                             ULONG information_class);
+enum { NT_FILE_RENAME_INFORMATION = 10 };
 
 /* Each component needs at least one character and a separator. */
 typedef struct {
@@ -107,25 +116,34 @@ static bool local_ntfs(HANDLE directory) {
          wcscmp(fs, L"NTFS") == 0;
 }
 
-static HANDLE open_child(HANDLE directory, wchar_t *name, size_t length,
+static HANDLE open_child_secure(HANDLE directory, wchar_t *name, size_t length,
                          ACCESS_MASK access, ULONG share, ULONG disposition,
-                         ULONG options) {
+                         ULONG options, PSECURITY_DESCRIPTOR security) {
   UNICODE_STRING relative = {(USHORT)(length * sizeof(*name)),
                              (USHORT)(length * sizeof(*name)), name};
   OBJECT_ATTRIBUTES attributes;
-  InitializeObjectAttributes(&attributes, &relative, OBJ_CASE_INSENSITIVE,
-                             directory, NULL);
+  ULONG object_flags = OBJ_CASE_INSENSITIVE;
+  if (!(options & FILE_OPEN_REPARSE_POINT))
+    object_flags |= OBJ_DONT_REPARSE;
+  InitializeObjectAttributes(&attributes, &relative, object_flags, directory, security);
   IO_STATUS_BLOCK io;
   HANDLE file;
   /* Supply one component. Inspect the reparse object itself if one exists. */
   NTSTATUS status = NtCreateFile(&file, access, &attributes, &io, NULL,
                                  FILE_ATTRIBUTE_NORMAL, share, disposition,
-                                 options | FILE_OPEN_REPARSE_POINT, NULL, 0);
+                                 options, NULL, 0);
   if (status < 0) {
     SetLastError(RtlNtStatusToDosError(status));
     return INVALID_HANDLE_VALUE;
   }
   return file;
+}
+
+static HANDLE open_child(HANDLE directory, wchar_t *name, size_t length,
+                         ACCESS_MASK access, ULONG share, ULONG disposition,
+                         ULONG options) {
+  return open_child_secure(directory, name, length, access, share, disposition,
+                            options | FILE_OPEN_REPARSE_POINT, NULL);
 }
 
 static bool regular_object(HANDLE handle, bool directory) {
@@ -430,6 +448,226 @@ FileHandle file_download_open_owned(const char *path, const FileIdentity *identi
     return INVALID_FILE_HANDLE;
   }
   return open_writer(path, identity);
+}
+
+FileHandle file_download_guard_output(const char *path, const FileIdentity *expected,
+                                      FileIdentity *actual) {
+  FileHandle file = calloc(1, sizeof(*file));
+  if (!file) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return INVALID_FILE_HANDLE;
+  }
+  if (open_download_path(&file->path, path)) {
+    file->handle = open_output(&file->path, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN,
+                               FILE_SYNCHRONOUS_IO_NONALERT, expected);
+    if (file->handle != INVALID_HANDLE_VALUE) {
+      if (read_identity(file->handle, actual))
+        return file;
+      close_file(file->handle);
+    }
+    close_path(&file->path);
+  }
+  free(file);
+  return INVALID_FILE_HANDLE;
+}
+
+static bool owned_private_directory(HANDLE directory) {
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  PSID owner;
+  PACL acl;
+  if (GetSecurityInfo(directory, SE_FILE_OBJECT,
+                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                      &owner, NULL, &acl, NULL, &descriptor) != ERROR_SUCCESS)
+    return false;
+  HANDLE token = NULL;
+  union {
+    TOKEN_USER user;
+    unsigned char bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+  } identity;
+  DWORD size = sizeof(identity), revision;
+  SECURITY_DESCRIPTOR_CONTROL control;
+  bool ok = acl && owner &&
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+            GetTokenInformation(token, TokenUser, &identity, size, &size) &&
+            EqualSid(owner, identity.user.User.Sid) &&
+            GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+            (control & SE_DACL_PROTECTED);
+  for (DWORD i = 0; ok && i < acl->AceCount; ++i) {
+    ACCESS_ALLOWED_ACE *ace;
+    ok = GetAce(acl, i, (void **)&ace) &&
+         ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+         (EqualSid(&ace->SidStart, owner) ||
+          IsWellKnownSid(&ace->SidStart, WinCreatorOwnerRightsSid) ||
+          IsWellKnownSid(&ace->SidStart, WinLocalSystemSid));
+  }
+  if (token)
+    CloseHandle(token);
+  LocalFree(descriptor);
+  return ok;
+}
+
+static HANDLE open_quarantine_directory(HANDLE parent) {
+  wchar_t name[] = L".quarantine";
+  ACCESS_MASK access =
+      FILE_ADD_FILE | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+  ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+  HANDLE directory = open_child(parent, name, _countof(name) - 1, access, share,
+                                FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT);
+  if (directory == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
+    PSECURITY_DESCRIPTOR security;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", SDDL_REVISION_1, &security, NULL))
+      return INVALID_HANDLE_VALUE;
+    directory = open_child_secure(parent, name, _countof(name) - 1, access, share,
+        FILE_CREATE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, security);
+    DWORD error = GetLastError();
+    LocalFree(security);
+    if (directory == INVALID_HANDLE_VALUE) {
+      if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
+        directory = open_child(parent, name, _countof(name) - 1, access, share,
+                               FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT);
+      else
+        SetLastError(error);
+    }
+  }
+  if (directory == INVALID_HANDLE_VALUE)
+    return directory;
+  if (!regular_object(directory, true) || !owned_private_directory(directory)) {
+    CloseHandle(directory);
+    SetLastError(ERROR_ACCESS_DENIED);
+    return INVALID_HANDLE_VALUE;
+  }
+  return directory;
+}
+
+static bool rename_child(HANDLE file, HANDLE directory, const wchar_t *name,
+                         size_t length) {
+  union {
+    FILE_RENAME_INFO info;
+    unsigned char bytes[sizeof(FILE_RENAME_INFO) + 256 * sizeof(wchar_t)];
+  } rename = {0};
+  rename.info.RootDirectory = directory;
+  rename.info.FileNameLength = (DWORD)(length * sizeof(*name));
+  memcpy(rename.bytes + offsetof(FILE_RENAME_INFO, FileName), name,
+         rename.info.FileNameLength);
+  IO_STATUS_BLOCK io;
+  NTSTATUS status = NtSetInformationFile(file, &io, &rename,
+      (ULONG)(offsetof(FILE_RENAME_INFO, FileName) + rename.info.FileNameLength),
+      NT_FILE_RENAME_INFORMATION);
+  if (status < 0) {
+    SetLastError(RtlNtStatusToDosError(status));
+    return false;
+  }
+  return true;
+}
+
+static bool move_to_quarantine(HANDLE file, HANDLE directory, const DownloadPath *path,
+                               char *out, size_t out_size) {
+  /* NTFS limits each component to 255 UTF-16 code units. */
+  wchar_t name[256];
+  for (unsigned int suffix = 0; suffix < 1000000; ++suffix) {
+    int length = suffix ? swprintf(name, 256, L"%ls.%u", path->leaf, suffix)
+                        : swprintf(name, 256, L"%ls", path->leaf);
+    if (length < 0) {
+      SetLastError(ERROR_FILENAME_EXCED_RANGE);
+      return false;
+    }
+    wchar_t full[IPC_MAX_PATH_LEN];
+    if (swprintf(full, _countof(full), L"%.*ls.quarantine\\%ls",
+                 (int)(path->leaf - path->path), path->path, name) < 0 ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, out,
+                             out_size > INT_MAX ? INT_MAX : (int)out_size,
+                             NULL, NULL))
+      return false;
+    if (rename_child(file, directory, name, (size_t)length))
+      return true;
+    DWORD error = GetLastError();
+    if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS)
+      return false;
+  }
+  return false;
+}
+
+static int quarantine_file(HANDLE file, HANDLE directory, const DownloadPath *path,
+                            char *out, size_t out_size,
+                            bool (*commit)(const char *, void *), void *context) {
+  PSECURITY_DESCRIPTOR previous = NULL, private = NULL;
+  PACL prior_acl, private_acl;
+  BOOL present, defaulted;
+  SECURITY_DESCRIPTOR_CONTROL control;
+  DWORD revision;
+  DWORD error = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                NULL, NULL, &prior_acl, NULL, &previous);
+  if (error != ERROR_SUCCESS) {
+    SetLastError(error);
+    return -1;
+  }
+  bool protected = GetSecurityDescriptorControl(previous, &control, &revision) &&
+                   (control & SE_DACL_PROTECTED);
+  bool changed = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+      L"D:P(A;;FA;;;OW)(A;;FA;;;SY)", SDDL_REVISION_1, &private, NULL) &&
+      GetSecurityDescriptorDacl(private, &present, &private_acl, &defaulted);
+  if (changed) {
+    error = SetSecurityInfo(file, SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        NULL, NULL, private_acl, NULL);
+    changed = error == ERROR_SUCCESS;
+    if (!changed)
+      SetLastError(error);
+  }
+  bool moved = changed && move_to_quarantine(file, directory, path, out, out_size);
+  error = GetLastError();
+  int result = moved ? 0 : -1;
+  if (moved && commit && !commit(out, context)) {
+    if (rename_child(file, parent_handle(path), path->leaf, wcslen(path->leaf))) {
+      moved = false;
+      result = -1;
+      error = ERROR_WRITE_FAULT;
+    } else {
+      /* The original name may have been claimed. Never replace that file. */
+      result = -2;
+      error = GetLastError();
+    }
+  }
+  if (changed && !moved) {
+    SECURITY_INFORMATION restore = DACL_SECURITY_INFORMATION |
+        (protected ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+    SetSecurityInfo(file, SE_FILE_OBJECT, restore, NULL, NULL, prior_acl, NULL);
+  }
+  LocalFree(private);
+  LocalFree(previous);
+  SetLastError(error);
+  return result;
+}
+
+int file_download_quarantine_commit(const char *target, const FileIdentity *identity,
+                                    char *out, size_t out_size,
+                                    bool (*commit)(const char *, void *), void *context) {
+  if (!out || !out_size) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return -1;
+  }
+  DownloadPath path = {0};
+  if (!open_download_path(&path, target))
+    return -1;
+  HANDLE file = open_output(&path, DELETE | READ_CONTROL | WRITE_DAC, 0, FILE_OPEN,
+                            FILE_SYNCHRONOUS_IO_NONALERT, identity);
+  int result = -1;
+  if (file != INVALID_HANDLE_VALUE) {
+    HANDLE directory = open_quarantine_directory(parent_handle(&path));
+    if (directory != INVALID_HANDLE_VALUE) {
+      result = quarantine_file(file, directory, &path, out, out_size, commit, context);
+      close_file(directory);
+    }
+    close_file(file);
+  }
+  close_path(&path);
+  return result;
+}
+
+int file_download_quarantine(const char *target, const FileIdentity *identity,
+                             char *out, size_t out_size) {
+  return file_download_quarantine_commit(target, identity, out, out_size, NULL, NULL);
 }
 
 FILE *file_download_read_owned(const char *target, const FileIdentity *identity,

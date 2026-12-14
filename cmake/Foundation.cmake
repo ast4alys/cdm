@@ -123,6 +123,14 @@ if(BUILD_TESTING)
         add_test(NAME test_ipc_windows COMMAND test_ipc_windows)
         set_tests_properties(test_ipc_windows PROPERTIES TIMEOUT 20)
         if(TARGET cdm)
+            add_executable(windows_scanner_fixture tests/windows_scanner_fixture.c)
+            target_link_libraries(windows_scanner_fixture PRIVATE cdm_windows_runtime)
+            downloadmgr_enable_warnings(windows_scanner_fixture)
+            add_test(NAME test_windows_scanner COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_windows_scanner.py"
+                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")
+            set_tests_properties(test_windows_scanner PROPERTIES TIMEOUT 90
+                RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_http COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_http.py"
                 "$<TARGET_FILE:cdm>")

@@ -8,8 +8,57 @@
 #include <stdio.h>
 #include <string.h>
 
+static int split_command(char *text, char *argv[32]) {
+  char *read = text;
+  char *write = text;
+  int count = 0;
+  while (*read) {
+    while (*read == ' ' || *read == '\t')
+      read++;
+    if (!*read)
+      break;
+    if (count >= 31)
+      return -1;
+    argv[count++] = write;
+    char quote = 0;
+    while (*read) {
+      if (*read == '\\' && read[1]) {
+        read++;
+        *write++ = *read++;
+      } else if (quote && *read == quote) {
+        quote = 0;
+        read++;
+      } else if (!quote && (*read == '\'' || *read == '"')) {
+        quote = *read++;
+      } else if (!quote && (*read == ' ' || *read == '\t')) {
+        read++;
+        break;
+      } else {
+        *write++ = *read++;
+      }
+    }
+    if (quote)
+      return -1;
+    *write++ = '\0';
+  }
+  argv[count] = NULL;
+  return count;
+}
+
+static int split_scanner_args(char *text, char *argv[32]) {
+  char *parts[32] = {0};
+  int count = split_command(text, parts);
+  if (count < 0 || count > 29)
+    return -1;
+  for (int i = 0; i < count; i++)
+    argv[i + 1] = parts[i];
+  return count;
+}
+
 #ifdef _WIN32
 
+#include "file_io.h"
+#include "file_io_windows.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -32,11 +81,59 @@ void get_self_exe_path(char *buf, size_t buf_size) {
   free(path);
 }
 
+static bool executable_path(const wchar_t *candidate, char *out, size_t size) {
+  char utf8[4096];
+  DWORD type;
+  return GetBinaryTypeW(candidate, &type) &&
+         WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, candidate, -1,
+                             utf8, sizeof(utf8), NULL, NULL) &&
+         file_resolve_existing(utf8, out, size);
+}
+
 bool spawn_find_in_path(const char *name, char *buf, size_t buf_size) {
-  (void)name;
-  (void)buf;
-  (void)buf_size;
-  return false;
+  if (!buf || !buf_size)
+    return false;
+  buf[0] = '\0';
+  wchar_t *wide = file_wide_path(name);
+  if (!wide)
+    return false;
+  bool found = false;
+  const wchar_t *slash = wcsrchr(wide, L'/');
+  const wchar_t *backslash = wcsrchr(wide, L'\\');
+  if (backslash && (!slash || backslash > slash))
+    slash = backslash;
+  const wchar_t *suffix = wcschr(slash ? slash + 1 : wide, L'.') ? L"" : L".exe";
+  wchar_t candidate[4096];
+  if (slash || wcschr(wide, L':')) {
+    if (swprintf(candidate, _countof(candidate), L"%ls%ls", wide, suffix) >= 0)
+      found = executable_path(candidate, buf, buf_size);
+  } else {
+    DWORD capacity = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    wchar_t *path = capacity && capacity <= 32768
+                        ? malloc(capacity * sizeof(*path)) : NULL;
+    DWORD length = path ? GetEnvironmentVariableW(L"PATH", path, capacity) : 0;
+    if (length && length < capacity) {
+      wchar_t *context = NULL;
+      for (wchar_t *part = wcstok_s(path, L";", &context); part && !found;
+           part = wcstok_s(NULL, L";", &context)) {
+        size_t count = wcslen(part);
+        if (count >= 2 && *part == L'"' && part[count - 1] == L'"') {
+          part++;
+          count -= 2;
+        }
+        /* Skip relative entries and the implicit current-directory search. */
+        if (count < 3 || part[1] != L':' ||
+            (part[2] != L'\\' && part[2] != L'/'))
+          continue;
+        if (swprintf(candidate, _countof(candidate), L"%.*ls\\%ls%ls",
+                     (int)count, part, wide, suffix) >= 0)
+          found = executable_path(candidate, buf, buf_size);
+      }
+    }
+    free(path);
+  }
+  free(wide);
+  return found;
 }
 
 int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
@@ -119,13 +216,170 @@ int spawn_ffmpeg_merge_opus(const char *video, const char *audio, const char *ou
  (void)video;(void)audio;(void)output;(void)cancel;(void)pause;(void)timeout_sec;return -1;
 }
 
+static wchar_t *quote_scanner_arg(wchar_t *out, const wchar_t *arg) {
+  *out++ = L'"';
+  for (;;) {
+    size_t slashes = 0;
+    while (*arg == L'\\') {
+      ++slashes;
+      ++arg;
+    }
+    if (*arg == L'"' || !*arg)
+      slashes = slashes * 2 + (*arg == L'"');
+    for (size_t i = 0; i < slashes; ++i)
+      *out++ = L'\\';
+    if (!*arg)
+      break;
+    *out++ = *arg++;
+  }
+  *out++ = L'"';
+  return out;
+}
+
+static wchar_t *scanner_command_line(char *const argv[], int count) {
+  wchar_t *line = malloc(32767 * sizeof(*line));
+  if (!line)
+    return NULL;
+  wchar_t *cursor = line;
+  for (int i = 0; i < count; ++i) {
+    wchar_t *value = argv[i][0] ? file_wide_path(argv[i]) : NULL;
+    size_t length = value ? wcslen(value) : 0;
+    if ((argv[i][0] && !value) ||
+        2 * length + 4 > 32767 - (size_t)(cursor - line)) {
+      free(value);
+      free(line);
+      return NULL;
+    }
+    if (i)
+      *cursor++ = L' ';
+    cursor = quote_scanner_arg(cursor, value ? value : L"");
+    free(value);
+  }
+  *cursor = L'\0';
+  return line;
+}
+
+static bool scanner_interrupted(const _Atomic bool *cancel, const _Atomic bool *pause) {
+  return (cancel && atomic_load(cancel)) || (pause && atomic_load(pause));
+}
+
+static bool start_scanner(const wchar_t *exe, wchar_t *line,
+                          PROCESS_INFORMATION *process) {
+  SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
+  HANDLE null_io = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (null_io == INVALID_HANDLE_VALUE)
+    return false;
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+  LPPROC_THREAD_ATTRIBUTE_LIST attributes = size ? malloc(size) : NULL;
+  bool initialized = attributes &&
+                     InitializeProcThreadAttributeList(attributes, 1, 0, &size);
+  bool started = false;
+  if (initialized && UpdateProcThreadAttribute(attributes, 0,
+          PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &null_io, sizeof(null_io), NULL, NULL)) {
+    STARTUPINFOEXW startup = {
+        .StartupInfo = {.cb = sizeof(startup), .dwFlags = STARTF_USESTDHANDLES,
+                        .hStdInput = null_io, .hStdOutput = null_io, .hStdError = null_io},
+        .lpAttributeList = attributes,
+    };
+    started = CreateProcessW(exe, line, NULL, NULL, TRUE,
+        CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+        NULL, NULL, &startup.StartupInfo, process) != 0;
+  }
+  if (initialized)
+    DeleteProcThreadAttributeList(attributes);
+  free(attributes);
+  CloseHandle(null_io);
+  return started;
+}
+
+static bool stop_scanner_job(HANDLE job) {
+  if (!TerminateJobObject(job, 1))
+    return false;
+  ULONGLONG start = GetTickCount64();
+  do {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION counts;
+    if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                   &counts, sizeof(counts), NULL))
+      return false;
+    if (counts.ActiveProcesses == 0)
+      return true;
+    Sleep(20);
+  } while (GetTickCount64() - start < 2000);
+  return false;
+}
+
+static int wait_for_scanner(HANDLE process, const _Atomic bool *cancel,
+                            const _Atomic bool *pause, int timeout_sec) {
+  ULONGLONG limit = (ULONGLONG)timeout_sec * 1000;
+  ULONGLONG start = GetTickCount64();
+  for (;;) {
+    if (scanner_interrupted(cancel, pause))
+      return -2;
+    ULONGLONG elapsed = GetTickCount64() - start;
+    if (elapsed >= limit)
+      return 124;
+    DWORD remaining = limit - elapsed > 25 ? 25 : (DWORD)(limit - elapsed);
+    DWORD wait = WaitForSingleObject(process, remaining);
+    if (wait == WAIT_OBJECT_0) {
+      DWORD code;
+      if (!GetExitCodeProcess(process, &code))
+        return -1;
+      return code <= INT_MAX ? (int)code : 1;
+    }
+    if (wait != WAIT_TIMEOUT)
+      return -1;
+  }
+}
+
 int spawn_scanner(const char *command, const char *scanner_args,
                   const char *file_path, const _Atomic bool *cancel,
                   const _Atomic bool *pause, int timeout_sec) {
-  (void)command; (void)scanner_args; (void)file_path;
-  (void)cancel; (void)pause; (void)timeout_sec;
-  /* TODO(platform): safely spawn and reap configured scanner on Windows. */
-  return -1;
+  if (!command || !*command || !scanner_args || !file_path || !*file_path ||
+      timeout_sec < 1 || strlen(scanner_args) >= 2048)
+    return -1;
+  if (scanner_interrupted(cancel, pause))
+    return -2;
+  char executable[4096], args[2048];
+  if (!spawn_find_in_path(command, executable, sizeof(executable)))
+    return -1;
+  memcpy(args, scanner_args, strlen(scanner_args) + 1);
+  char *argv[32] = {executable};
+  int count = split_scanner_args(args, argv);
+  if (count < 0)
+    return -1;
+  argv[count + 1] = (char *)file_path;
+  wchar_t *exe = file_wide_path(executable);
+  wchar_t *line = scanner_command_line(argv, count + 2);
+  HANDLE job = CreateJobObjectW(NULL, NULL);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  PROCESS_INFORMATION process;
+  int result = -1;
+  if (exe && line && job &&
+      SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                              sizeof(limits)) &&
+      start_scanner(exe, line, &process)) {
+    if (AssignProcessToJobObject(job, process.hProcess)) {
+      if (ResumeThread(process.hThread) != (DWORD)-1)
+        result = wait_for_scanner(process.hProcess, cancel, pause, timeout_sec);
+      if (!stop_scanner_job(job) && result == 0)
+        result = -1;
+    } else {
+      /* The unassigned process has never executed user code. */
+      TerminateProcess(process.hProcess, 1);
+      WaitForSingleObject(process.hProcess, 2000);
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+  }
+  if (job)
+    CloseHandle(job);
+  free(line);
+  free(exe);
+  return result;
 }
 
 int spawn_post_action(const char *action, const char *argument) {
@@ -266,53 +520,6 @@ int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
   if (end == output || value <= 0 || value > 65535)
     return -1;
   return (int)value;
-}
-
-static int split_command(char *text, char *argv[32]) {
-  char *read = text;
-  char *write = text;
-  int count = 0;
-  while (*read) {
-    while (*read == ' ' || *read == '\t')
-      read++;
-    if (!*read)
-      break;
-    if (count >= 31)
-      return -1;
-    argv[count++] = write;
-    char quote = 0;
-    while (*read) {
-      if (*read == '\\' && read[1]) {
-        read++;
-        *write++ = *read++;
-      } else if (quote && *read == quote) {
-        quote = 0;
-        read++;
-      } else if (!quote && (*read == '\'' || *read == '"')) {
-        quote = *read++;
-      } else if (!quote && (*read == ' ' || *read == '\t')) {
-        read++;
-        break;
-      } else {
-        *write++ = *read++;
-      }
-    }
-    if (quote)
-      return -1;
-    *write++ = '\0';
-  }
-  argv[count] = NULL;
-  return count;
-}
-
-static int split_scanner_args(char *text, char *argv[32]) {
-  char *parts[32] = {0};
-  int count = split_command(text, parts);
-  if (count < 0 || count > 29)
-    return -1;
-  for (int i = 0; i < count; i++)
-    argv[i + 1] = parts[i];
-  return count;
 }
 
 int spawn_post_action(const char *action, const char *argument) {
