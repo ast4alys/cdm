@@ -83,10 +83,9 @@ $testBuild = "build-windows-dev-$([guid]::NewGuid().ToString('n').Substring(0, 8
 cmake --preset windows-x64-desktop -B $testBuild "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
 cmake --build $testBuild --parallel
 ctest --test-dir $testBuild --output-on-failure
-python -B tests/test_ipc_protocol_sync.py
+python -B tests/test_ipc_protocol_sync.py "$testBuild\cdm-gui.exe"
 python -B tests/test_windows_stage_desktop.py
 python -B tests/test_windows_package_version.py
-& "$testBuild\cdm-gui.exe" --ipc-version | Write-Output
 $env:CDM_TEST_WINDOWS_BINARY = (Resolve-Path "$testBuild\cdm.exe").Path
 Push-Location cdm-gui
 try {
@@ -99,7 +98,8 @@ try {
 }
 ```
 
-Use the same `$testBuild` for incremental builds. Expect IPC protocol `21`.
+Use the same `$testBuild` for incremental builds. The protocol check validates
+the built GUI's response against the daemon header.
 CTest writes `Testing\Temporary\LastTest.log` inside the selected build
 directory. If the CMake-driven Rust build fails, inspect `cargo-gui.log` and
 `cargo-gui.err` there.

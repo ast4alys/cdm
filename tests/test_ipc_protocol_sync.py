@@ -2,18 +2,23 @@
 """The C daemon and Rust client must agree on the IPC handshake and wire limits.
 
 `cdm` probes `cdm-gui --ipc-version` before launching it, so a drifted constant
-would make every GUI launch fail. Keep this check independent of a built tree.
+would make every GUI launch fail. A built GUI can also be checked by path.
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gui_binary", nargs="?", type=Path)
+    args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     header = (root / "src" / "platform" / "ipc_protocol.h").read_text(encoding="utf-8")
     client = (root / "cdm-gui" / "src" / "ipc" / "mod.rs").read_text(encoding="utf-8")
@@ -56,6 +61,23 @@ def main() -> int:
         rust_limit = re.search(rf"pub const {rust_name}:\s*\w+\s*=\s*(\d+)(?:\s*\*\s*(\d+))?;", client)
         assert c_limit and rust_limit, (c_name, rust_name)
         assert int(c_limit[1]) == int(rust_limit[1]) * int(rust_limit[2] or "1") == limit
+
+    if args.gui_binary is not None:
+        # Capture the Windows GUI process's output and wait for it to exit.
+        probe = subprocess.run(
+            [args.gui_binary.resolve(), "--ipc-version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if probe.returncode != 0 or probe.stdout.strip() != str(c_version):
+            sys.stderr.write(
+                f"{args.gui_binary} IPC probe exited with {probe.returncode}, "
+                f"reported {probe.stdout.strip()!r}, expected {str(c_version)!r}\n"
+            )
+            sys.stderr.write(probe.stderr)
+            return 1
     return 0
 
 

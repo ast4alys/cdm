@@ -209,7 +209,10 @@ jobs:
           toolchain: '1.100.1'
           components: rustfmt, clippy
       - name: Set up CMake, Ninja and vcpkg
+        id: windows-tools
         shell: pwsh
+        env:
+          CACHE_DEPENDENCIES: ${{ inputs.signing-input != true }}
         run: |
           python -m pip install cmake==3.31.6 ninja==1.11.1.4
           if ($LASTEXITCODE -ne 0) { throw 'CMake and Ninja installation failed.' }
@@ -223,7 +226,28 @@ jobs:
           & "$vcpkg/bootstrap-vcpkg.bat" -disableMetrics
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed.' }
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "CDM_VCPKG_ROOT=$vcpkg"
-      - name: Run Windows desktop, protocol, and Rust checks
+          if ($env:CACHE_DEPENDENCIES -eq 'true') {
+            $archives = Join-Path $env:RUNNER_TEMP 'cdm-vcpkg-archives'
+            New-Item -ItemType Directory -Force -Path $archives | Out-Null
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "VCPKG_BINARY_SOURCES=clear;files,$archives,readwrite"
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "image-version=$env:ImageVersion"
+          }
+      - name: Restore Windows vcpkg packages
+        if: inputs.signing-input != true
+        uses: actions/cache/restore@v6
+        id: vcpkg-cache
+        with:
+          path: ${{ runner.temp }}/cdm-vcpkg-archives
+          key: windows-2022-${{ runner.arch }}-vcpkg-${{ steps.windows-tools.outputs.image-version }}-${{ hashFiles('packaging/windows/vcpkg.json', 'packaging/windows/enter-build-shell.ps1', 'CMakePresets.json') }}
+      - name: Restore Windows Rust dependencies
+        if: inputs.signing-input != true
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: cdm-gui
+          key: windows-2022-${{ steps.windows-tools.outputs.image-version }}
+          cache-bin: false
+          cache-on-failure: true
+      - name: Configure Windows desktop tests
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -232,9 +256,21 @@ jobs:
           $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
           $testKey = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
           cmake --preset windows-x64-desktop "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
+      - name: Save Windows vcpkg packages
+        if: inputs.signing-input != true && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/cdm-vcpkg-archives
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+      - name: Run Windows desktop, protocol, and Rust checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./packaging/windows/enter-build-shell.ps1
+          $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
+          $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
           cmake --build --preset windows-x64-desktop
-          if ((& ./build-windows-x64/cdm-gui.exe --ipc-version) -ne '21') { throw 'Unexpected GUI IPC protocol.' }
-          python -B tests/test_ipc_protocol_sync.py
+          python -B tests/test_ipc_protocol_sync.py ./build-windows-x64/cdm-gui.exe
           $suite = ctest --preset windows-x64-desktop --show-only=json-v1 | ConvertFrom-Json
           if ('test_windows_managed_updates' -notin $suite.tests.name) { throw 'Windows managed update test is missing.' }
           ctest --preset windows-x64-desktop --output-on-failure
