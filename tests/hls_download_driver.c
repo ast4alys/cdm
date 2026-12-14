@@ -6,12 +6,17 @@
 #include "../src/utils/config.h"
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
+#include "../src/platform/spawn.h"
+#include <stdlib.h>
 
-int main(int argc, char **argv) {
+static int run(int argc, char **argv) {
   if (argc != 5 && argc != 6)
     return 2;
   config_init(argv[4]);
+  DownloadManagerConfig config;
+  config_get(&config);
+  spawn_media_tools_init_with_path(config.ffmpeg_path_configured
+                                       ? config.ffmpeg_path : NULL);
   if (db_init(argv[3]) != 0)
     return 3;
   if (db_restore_queue() != 0)
@@ -30,11 +35,22 @@ int main(int argc, char **argv) {
     if (argc == 6 && strcmp(argv[5], "bad-sha") == 0)
       memset(options.expected_sha256, '0', 64);
     uint32_t id = queue_manager_add(argv[1], argv[2], &options);
+#ifdef _WIN32
+    FileIdentity identity;
+    if (!id || file_download_reserve(argv[2], 0, &identity) != 0 ||
+        db_insert_owned_download(id, argv[1], argv[2], &options, false, &identity) != 0)
+      return 4;
+#else
     if (!id || file_preallocate(argv[2], 0) != 0 ||
         db_insert_reserved_download(id, argv[1], argv[2], &options) != 0)
       return 4;
+#endif
     d = queue_manager_find_by_id(id);
     d->reserved_file = true;
+#ifdef _WIN32
+    d->file_identity = identity;
+    d->has_file_identity = true;
+#endif
   }
   if (!d || (d->media_kind != DOWNLOAD_MEDIA_HLS &&
              d->media_kind != DOWNLOAD_MEDIA_DASH))
@@ -55,3 +71,27 @@ int main(int argc, char **argv) {
   db_close();
   return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **wide) {
+  if (argc != 5 && argc != 6)
+    return 2;
+  char *argv[6] = {0};
+  int result = 2;
+  for (int i = 0; i < argc; i++) {
+    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1,
+                                   NULL, 0, NULL, NULL);
+    if (size <= 0 || !(argv[i] = malloc((size_t)size)) ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1,
+                             argv[i], size, NULL, NULL))
+      goto done;
+  }
+  result = run(argc, argv);
+done:
+  for (int i = 0; i < argc; i++)
+    free(argv[i]);
+  return result;
+}
+#else
+int main(int argc, char **argv) { return run(argc, argv); }
+#endif

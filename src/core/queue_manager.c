@@ -4,6 +4,8 @@
 #include "queue_manager.h"
 #include "../engine/hls.h"
 #include "../engine/dash.h"
+#include "../engine/media_assets.h"
+#include "../engine/media_publication.h"
 #include "scheduler.h"
 #include "../persistence/db.h"
 #include "../platform/thread.h"
@@ -84,6 +86,14 @@ static void free_download(Download *download) {
   clear_browser_request(download);
   free(download->request);
   free(download);
+}
+
+static bool needs_browser_context(const Download *download) {
+#ifdef _WIN32
+  if (download->media_pending_scan)
+    return false;
+#endif
+  return download->requires_browser_context && !download->request;
 }
 
 #ifdef _WIN32
@@ -272,12 +282,49 @@ void queue_manager_seed_next_id(uint32_t min_next_id) {
 int queue_manager_remove_owned_output(Download *download) {
   if (!download->has_file_identity)
     return 0;
+  if (download->media_kind == DOWNLOAD_MEDIA_HLS ||
+      download->media_kind == DOWNLOAD_MEDIA_DASH ||
+      (download->media_kind == DOWNLOAD_MEDIA_VIDEO && download->site_format_id[0])) {
+    DbMediaPublication publication;
+    int pending = db_load_media_publication(download->id, &publication);
+    if (pending < 0)
+      return -1;
+    if (pending == 0) {
+      media_discard_job_assets(download->id, download->dest_path,
+                               &download->file_identity);
+    } else {
+      if (!download->media_pending_scan) {
+        DbOwnedMedia output;
+        int recovered = media_recover_publication(download->id, &output);
+        if (recovered < 0)
+          return -1;
+        if (recovered == 1) {
+          strcpy(download->dest_path, output.path);
+          download->file_identity = output.primary_identity;
+          download->media_pending_scan = true;
+        }
+      }
+      media_discard_job_assets(download->id, publication.reservation,
+                               &publication.reservation_identity);
+    }
+  }
+  if (download->media_pending_scan) {
+    DbOwnedMedia output;
+    if (db_get_owned_media(download->id, &output) != 0 ||
+        (output.companion[0] && (!output.has_companion_identity ||
+         (file_download_remove_owned(output.companion, &output.companion_identity) != 0 &&
+          GetLastError() != ERROR_FILE_NOT_FOUND))))
+      return -1;
+  }
   if (file_download_remove_owned(download->dest_path,
                                  &download->file_identity) != 0 &&
       GetLastError() != ERROR_FILE_NOT_FOUND)
     return -1;
   download->has_file_identity = false;
   download->reserved_file = false;
+  if (download->media_pending_scan && db_delete_media_publication(download->id) != 0)
+    return -1;
+  download->media_pending_scan = false;
   return 0;
 }
 #endif
@@ -433,7 +480,7 @@ int queue_manager_apply_schedule(uint32_t queue_id, bool active,
         LOG_WARN("Could not persist scheduled pause for download %u", cur->id);
     } else if (active && cur->schedule_paused) {
       if (cur->status == DOWNLOAD_PAUSED) {
-        if (cur->requires_browser_context && !cur->request)
+        if (needs_browser_context(cur))
           continue;
         if (resumed >= capacity)
           continue;
@@ -765,7 +812,7 @@ bool queue_manager_resume(uint32_t id) {
   dm_mutex_lock(&g_mutex);
   for (Download *cur = g_head; cur != NULL; cur = cur->next) {
     if (cur->id == id) {
-      if (cur->requires_browser_context && !cur->request)
+      if (needs_browser_context(cur))
         break;
       if (cur->status == DOWNLOAD_PAUSED || cur->status == DOWNLOAD_ERROR) {
         if (cur->schedule_paused) {

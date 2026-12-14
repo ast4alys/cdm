@@ -71,8 +71,11 @@ Create a new tag only for a new version; existing tags stay immutable.
 ## Update manifest signing (Ed25519)
 
 `scripts/sign-update-manifest.py` signs the SHA-256 of each asset with a PEM
-Ed25519 key. The daemon verifies the base64 signature with the public key
-compiled in through `-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX` (64 hex characters).
+Ed25519 key. It also writes a detached `.json.sig` signature for the feed.
+The Windows update check verifies that signature over the SHA-256 of
+`cdm-update-manifest-v1\n` followed by the exact JSON bytes. Asset and feed
+verification use the public key compiled in through
+`-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX` (64 hex characters).
 
 ### Initial setup
 
@@ -86,7 +89,7 @@ Store the PEM in the `UPDATE_SIGNING_KEY` secret and, if encrypted, its
 passphrase in `UPDATE_SIGNING_KEY_PASSPHRASE`. The release workflow derives the
 public key from that PEM and embeds it in its binaries. It signs the manifests
 for the new release. Any manifest carried forward from the other channel keeps
-its existing signature and versioned asset URLs.
+its versioned asset URLs and its detached signature, when present.
 
 Clients shipped before the verification key was embedded need a manual upgrade
 to accept the first signed update.

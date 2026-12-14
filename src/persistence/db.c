@@ -21,9 +21,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#ifndef CDM_WINDOWS_LIFECYCLE
-#include <unistd.h>
-#endif
 
 /* Global state */
 
@@ -161,7 +158,7 @@ int db_init(const char *db_path) {
                                           "queue_id", "schedule_paused",
                                           "category_id", "requires_browser_context", "media_kind", "companion_path", "site_grab", "last_error",
                                           "site_format_id", "site_format_has_audio", "site_grab_public",
-                                          "windows_file_identity"};
+                                          "windows_file_identity", "windows_companion_identity"};
   static const char *migration_types[] = {"TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "INTEGER DEFAULT 0", "INTEGER DEFAULT 0",
@@ -179,7 +176,8 @@ int db_init(const char *db_path) {
                                           "TEXT NOT NULL DEFAULT ''",
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(site_format_has_audio IN (0,1))",
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(site_grab_public IN (0,1))",
-                                          "BLOB CHECK(windows_file_identity IS NULL OR length(windows_file_identity)=24)"};
+                                          "BLOB CHECK(windows_file_identity IS NULL OR length(windows_file_identity)=24)",
+                                          "BLOB CHECK(windows_companion_identity IS NULL OR length(windows_companion_identity)=24)"};
 
   char *migration_error = NULL;
   /* SQLite requires a NULL default when adding REFERENCES with FK checks
@@ -289,7 +287,22 @@ int db_init(const char *db_path) {
   }
   sqlite3_finalize(fk_check);
 
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 14; COMMIT;", NULL, NULL,
+  if (sqlite3_exec(g_db,
+      "CREATE TABLE IF NOT EXISTS windows_media_publications("
+      " download_id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,"
+      " reservation TEXT NOT NULL, reservation_id BLOB NOT NULL CHECK(length(reservation_id)=24),"
+      " primary_name TEXT NOT NULL, primary_path TEXT NOT NULL,"
+      " primary_id BLOB NOT NULL CHECK(length(primary_id)=24),"
+      " companion_name TEXT NOT NULL, companion_path TEXT NOT NULL,"
+      " companion_id BLOB CHECK(companion_id IS NULL OR length(companion_id)=24),"
+      " total_size INTEGER NOT NULL,scan_error TEXT NOT NULL DEFAULT '');"
+      "CREATE TRIGGER IF NOT EXISTS windows_media_publication_done"
+      " AFTER UPDATE OF status ON downloads WHEN NEW.status='DONE' BEGIN"
+      " DELETE FROM windows_media_publications WHERE download_id=NEW.id; END;",
+      NULL, NULL, &migration_error) != SQLITE_OK)
+    goto action_migration_failed;
+
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 15; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -527,7 +540,6 @@ void db_close(void) {
   }
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 static int delete_rows_for_id(const char *sql, uint32_t id) {
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
@@ -539,7 +551,7 @@ static int delete_rows_for_id(const char *sql, uint32_t id) {
 }
 
 static bool delete_download_file(const char *path, uint32_t id) {
-  if (unlink(path) == 0 || errno == ENOENT)
+  if (file_remove(path) == 0 || errno == ENOENT)
     return true;
   LOG_WARN("could not delete file for download %u (%s): %s", id, path,
            strerror(errno));
@@ -553,7 +565,9 @@ int db_delete_download(uint32_t id, int delete_file) {
 
   int result = -1;
   char *path = NULL, *companion = NULL;
+#ifndef _WIN32
   int media_kind = DOWNLOAD_MEDIA_NONE;
+#endif
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db,
                          "SELECT status, dest_path, media_kind, companion_path FROM downloads WHERE id = ?",
@@ -569,16 +583,18 @@ int db_delete_download(uint32_t id, int delete_file) {
     goto rollback;
   const char *status = (const char *)sqlite3_column_text(stmt, 0);
   const char *stored_path = (const char *)sqlite3_column_text(stmt, 1);
+#ifndef _WIN32
   media_kind = sqlite3_column_int(stmt, 2);
+#endif
   if ((status && strcmp(status, "ACTIVE") == 0) ||
       (delete_file && (!status || strcmp(status, "DONE") != 0))) {
     result = 1;
     goto rollback;
   }
-  if (!stored_path || !(path = strdup(stored_path)))
+  if (!stored_path || !(path = sqlite3_mprintf("%s", stored_path)))
     goto rollback;
   const char *stored_companion = (const char *)sqlite3_column_text(stmt, 3);
-  companion = strdup(stored_companion ? stored_companion : "");
+  companion = sqlite3_mprintf("%s", stored_companion);
   if (!companion) goto rollback;
   sqlite3_finalize(stmt);
   stmt = NULL;
@@ -593,22 +609,22 @@ int db_delete_download(uint32_t id, int delete_file) {
   if (sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
     goto rollback;
   result = 0;
+#ifndef _WIN32
   if (media_kind == DOWNLOAD_MEDIA_HLS) hls_discard_state(path);
   if (media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(path);
-  free(companion);
-  free(path);
+#endif
+  sqlite3_free(companion);
+  sqlite3_free(path);
   return result;
 
 rollback:
   if (stmt)
     sqlite3_finalize(stmt);
   sqlite3_exec(g_db, "ROLLBACK;", NULL, NULL, NULL);
-  free(companion);
-  free(path);
+  sqlite3_free(companion);
+  sqlite3_free(path);
   return result;
 }
-
-#endif
 
 static void read_queue_row(sqlite3_stmt *stmt, Queue *out) {
   memset(out, 0, sizeof(*out));
@@ -936,6 +952,184 @@ int db_set_owned_output(uint32_t id, const char *path,
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   return rc == SQLITE_DONE ? 0 : -1;
+}
+
+static bool read_media_text(sqlite3_stmt *stmt, int column, char *out, size_t capacity) {
+  const char *text = (const char *)sqlite3_column_text(stmt, column);
+  int bytes = sqlite3_column_bytes(stmt, column);
+  if (!text || bytes < 0 || (size_t)bytes >= capacity ||
+      memchr(text, 0, (size_t)bytes))
+    return false;
+  memcpy(out, text, (size_t)bytes + 1);
+  return true;
+}
+
+static bool read_media_identity(sqlite3_stmt *stmt, int column,
+                                FileIdentity *out, bool *present) {
+  *present = sqlite3_column_type(stmt, column) != SQLITE_NULL;
+  if (!*present)
+    return true;
+  const void *bytes = sqlite3_column_blob(stmt, column);
+  if (!bytes || sqlite3_column_bytes(stmt, column) != sizeof(*out))
+    return false;
+  memcpy(out, bytes, sizeof(*out));
+  return true;
+}
+
+static bool read_owned_media(sqlite3_stmt *stmt, int first, DbOwnedMedia *out) {
+  sqlite3_int64 length = sqlite3_column_int64(stmt, first + 4);
+  if (length < 0 ||
+      !read_media_text(stmt, first, out->path, sizeof(out->path)) ||
+      !read_media_text(stmt, first + 1, out->companion, sizeof(out->companion)) ||
+      !read_media_identity(stmt, first + 2, &out->primary_identity, &out->has_primary_identity) ||
+      !read_media_identity(stmt, first + 3, &out->companion_identity, &out->has_companion_identity))
+    return false;
+  out->size = (uint64_t)length;
+  return true;
+}
+
+int db_get_owned_media(uint32_t id, DbOwnedMedia *out) {
+  sqlite3_stmt *stmt = NULL;
+  if (!out || !db_ready() || sqlite3_prepare_v2(g_db,
+      "SELECT dest_path,companion_path,windows_file_identity,windows_companion_identity,total_size"
+      " FROM downloads WHERE id=?", -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  *out = (DbOwnedMedia){0};
+  bool ok = sqlite3_step(stmt) == SQLITE_ROW && read_owned_media(stmt, 0, out);
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
+}
+
+static bool valid_owned_media(const DbOwnedMedia *output) {
+  return output && output->path[0] && output->has_primary_identity &&
+      memchr(output->path, 0, sizeof(output->path)) &&
+      memchr(output->companion, 0, sizeof(output->companion)) &&
+      output->has_companion_identity == (output->companion[0] != 0) &&
+      output->size > 0 && output->size <= INT64_MAX;
+}
+
+static bool bind_owned_media(sqlite3_stmt *stmt, int first, const DbOwnedMedia *out) {
+  return sqlite3_bind_text(stmt, first, out->path, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, first + 1, out->companion, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_blob(stmt, first + 2, &out->primary_identity,
+                        sizeof(out->primary_identity), SQLITE_STATIC) == SQLITE_OK &&
+      (out->has_companion_identity
+          ? sqlite3_bind_blob(stmt, first + 3, &out->companion_identity,
+                               sizeof(out->companion_identity), SQLITE_STATIC)
+          : sqlite3_bind_null(stmt, first + 3)) == SQLITE_OK &&
+      sqlite3_bind_int64(stmt, first + 4, (sqlite3_int64)out->size) == SQLITE_OK;
+}
+
+static bool change_one_media_row(sqlite3_stmt *stmt) {
+  /* Other workers share this connection. Keep step and changes together. */
+  sqlite3_mutex *mutex = sqlite3_db_mutex(g_db);
+  sqlite3_mutex_enter(mutex);
+  bool changed = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(g_db) == 1;
+  sqlite3_mutex_leave(mutex);
+  return changed;
+}
+
+int db_save_media_publication(uint32_t id, const DbMediaPublication *p) {
+  sqlite3_stmt *stmt = NULL;
+  if (!p || !p->reservation[0] || !p->primary_name[0] ||
+      !memchr(p->reservation, 0, sizeof(p->reservation)) ||
+      !memchr(p->primary_name, 0, sizeof(p->primary_name)) ||
+      !memchr(p->companion_name, 0, sizeof(p->companion_name)) ||
+      !valid_owned_media(&p->output) ||
+      p->output.has_companion_identity != (p->companion_name[0] != 0) ||
+      !db_ready() || sqlite3_prepare_v2(g_db,
+      "INSERT INTO windows_media_publications"
+      " (download_id,reservation,reservation_id,primary_name,companion_name,"
+      " primary_path,companion_path,primary_id,companion_id,total_size)"
+      " SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 FROM downloads"
+      " WHERE id=?1 AND dest_path=?2 AND windows_file_identity=?3"
+      " AND status!='DONE' AND status!='CANCELED'"
+      " ON CONFLICT(download_id) DO UPDATE SET"
+      " primary_path=excluded.primary_path,companion_path=excluded.companion_path"
+      " WHERE reservation_id=excluded.reservation_id AND reservation=excluded.reservation"
+      " AND primary_name=excluded.primary_name AND companion_name=excluded.companion_name"
+      " AND primary_id=excluded.primary_id AND companion_id IS excluded.companion_id"
+      " AND total_size=excluded.total_size",
+      -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 2, p->reservation, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_blob(stmt, 3, &p->reservation_identity,
+                        sizeof(p->reservation_identity), SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 4, p->primary_name, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 5, p->companion_name, -1, SQLITE_STATIC) == SQLITE_OK &&
+      bind_owned_media(stmt, 6, &p->output) &&
+      change_one_media_row(stmt);
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
+}
+
+int db_load_media_publication(uint32_t id, DbMediaPublication *p) {
+  sqlite3_stmt *stmt = NULL;
+  if (!p || !db_ready() || sqlite3_prepare_v2(g_db,
+      "SELECT reservation,reservation_id,primary_name,companion_name,"
+      " primary_path,companion_path,primary_id,companion_id,total_size,scan_error"
+      " FROM windows_media_publications WHERE download_id=?", -1, &stmt,
+      NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  *p = (DbMediaPublication){0};
+  int result = sqlite3_step(stmt);
+  bool present;
+  bool ok = result == SQLITE_ROW &&
+      read_media_text(stmt, 0, p->reservation, sizeof(p->reservation)) &&
+      read_media_identity(stmt, 1, &p->reservation_identity, &present) && present &&
+      read_media_text(stmt, 2, p->primary_name, sizeof(p->primary_name)) &&
+      read_media_text(stmt, 3, p->companion_name, sizeof(p->companion_name)) &&
+      read_owned_media(stmt, 4, &p->output) && valid_owned_media(&p->output) &&
+      read_media_text(stmt, 9, p->output.scan_error, sizeof(p->output.scan_error));
+  sqlite3_finalize(stmt);
+  return result == SQLITE_DONE ? 0 : ok ? 1 : -1;
+}
+
+int db_delete_media_publication(uint32_t id) {
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() || sqlite3_prepare_v2(g_db,
+      "DELETE FROM windows_media_publications WHERE download_id=?",
+      -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  int result = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return result == SQLITE_DONE ? 0 : -1;
+}
+
+int db_complete_media_outputs_owned(uint32_t id, const DbOwnedMedia *out) {
+  sqlite3_stmt *stmt = NULL;
+  if (!valid_owned_media(out) || !db_ready() || sqlite3_prepare_v2(g_db,
+      "UPDATE downloads SET dest_path=?1,companion_path=?2,windows_file_identity=?3,"
+      " windows_companion_identity=?4,total_size=?5,auto_filename=0,reserved_file=1"
+      " WHERE id=?6 AND status!='DONE' AND status!='CANCELED'"
+      " AND EXISTS(SELECT 1 FROM windows_media_publications p WHERE p.download_id=?6"
+      " AND p.reservation=downloads.dest_path AND p.reservation_id=downloads.windows_file_identity"
+      " AND p.primary_path=?1 AND p.companion_path=?2 AND p.primary_id=?3"
+      " AND p.companion_id IS ?4 AND p.total_size=?5)",
+      -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = bind_owned_media(stmt, 1, out) && sqlite3_bind_int64(stmt, 6, id) == SQLITE_OK &&
+      change_one_media_row(stmt);
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
+}
+
+int db_record_media_scan_failure(uint32_t id, const char *error) {
+  sqlite3_stmt *stmt = NULL;
+  if (!error || !*error || strlen(error) >= sizeof(((DbOwnedMedia *)0)->scan_error) ||
+      !db_ready() || sqlite3_prepare_v2(g_db,
+      "UPDATE windows_media_publications SET scan_error=?1 WHERE download_id=?2"
+      " AND primary_id=(SELECT windows_file_identity FROM downloads WHERE id=?2)",
+      -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = sqlite3_bind_text(stmt, 1, error, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_int64(stmt, 2, id) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
 }
 #endif
 
@@ -1420,7 +1614,9 @@ int db_restore_queue(void) {
                     "last_modified, auth_user, auth_password, "
                     "COALESCE(queue_id,1), created_at, schedule_paused, "
                     "requires_browser_context, media_kind, site_grab, last_error, "
-                    "site_format_id, site_format_has_audio, site_grab_public, windows_file_identity "
+                    "site_format_id, site_format_has_audio, site_grab_public, windows_file_identity, "
+                    "EXISTS(SELECT 1 FROM windows_media_publications p WHERE p.download_id=downloads.id "
+                    "AND p.primary_id=downloads.windows_file_identity) "
                     "FROM downloads WHERE status != 'DONE'";
 
   sqlite3_stmt *stmt = NULL;
@@ -1454,6 +1650,7 @@ int db_restore_queue(void) {
     d->site_format_has_audio = sqlite3_column_int(stmt, 25) != 0;
     d->site_grab_public = sqlite3_column_int(stmt, 26) != 0;
 #ifdef _WIN32
+    d->media_pending_scan = sqlite3_column_int(stmt, 28) != 0;
     if (sqlite3_column_type(stmt, 27) == SQLITE_BLOB &&
         sqlite3_column_bytes(stmt, 27) == sizeof(d->file_identity)) {
       const void *identity = sqlite3_column_blob(stmt, 27);
@@ -1525,7 +1722,8 @@ int db_restore_queue(void) {
     else
       d->status = DOWNLOAD_QUEUED;
 
-    if (d->requires_browser_context && d->status != DOWNLOAD_CANCELED) {
+    if (d->requires_browser_context && d->status != DOWNLOAD_CANCELED &&
+        !sqlite3_column_int(stmt, 28)) {
       d->status = DOWNLOAD_PAUSED;
       db_update_status(d->id, "PAUSED");
     }

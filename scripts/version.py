@@ -10,6 +10,7 @@ package manifest consumes the resolved values through this module or its CLI:
     version.py emit-c PATH          generated cdm_version.h
     version.py emit-rust PATH       generated cdm_version.rs constants
     version.py emit-json PATH       build metadata for CI/SBOM
+    version.py windows-msi          numeric MSI and Burn version
 """
 
 from __future__ import annotations
@@ -126,6 +127,17 @@ class Release:
     def rpm_release(self) -> str:
         """RPM Release field: RC sorts before the final release."""
         return f"0.1.rc{self.rc}" if self.is_rc else "1"
+
+    @property
+    def windows_msi(self) -> str:
+        """Pack the patch and release slot into MSI's 16-bit third field."""
+        major, minor, patch = (int(part) for part in self.version.split("."))
+        if max(major, minor, patch) > 255:
+            raise VersionError("Windows MSI major, minor and patch must be 0 through 255")
+        if self.is_rc and self.rc > 254:
+            raise VersionError("Windows MSI release candidates must be 1 through 254")
+        slot = self.rc if self.is_rc else 255
+        return f"{major}.{minor}.{patch * 256 + slot}"
 
     @property
     def min_supported(self) -> str:
@@ -577,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_channel_override(get_parser)
 
     sub.add_parser("check", help="verify checked-in version references")
+    sub.add_parser("windows-msi", help="print the numeric MSI and Burn version")
 
     for name in ("emit-c", "emit-rust", "emit-json"):
         emit_parser = sub.add_parser(name, help=f"write the {name[5:]} encoding")
@@ -607,6 +620,8 @@ def main(argv: list[str] | None = None) -> int:
             _write(args.path, emit_rust(release))
         elif args.command == "emit-json":
             _write(args.path, emit_json(release))
+        elif args.command == "windows-msi":
+            print(release.windows_msi)
     except (OSError, VersionError) as error:
         print(f"version: {error}", file=sys.stderr)
         return 1

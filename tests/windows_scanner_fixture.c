@@ -10,7 +10,8 @@
 
 static int record_args(const wchar_t *path, int argc, wchar_t **argv) {
   FILE *out = NULL;
-  if (_wfopen_s(&out, path, L"wb") != 0)
+  const wchar_t *mode = wcscmp(argv[1], L"gate-companion") == 0 ? L"ab" : L"wb";
+  if (_wfopen_s(&out, path, mode) != 0)
     return -1;
   bool ok = true;
   for (int i = 3; i < argc; ++i) {
@@ -116,18 +117,22 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   if (wcscmp(argv[1], L"timeout-verdict") == 0)
     return 124;
+  bool dash_audio = wcsstr(argv[argc - 1], L".mp4.audio") != NULL;
   if (wcscmp(argv[1], L"companion") == 0)
-    return wcsstr(argv[argc - 1], L"companion.aac") ? 7 : 0;
+    return dash_audio || wcsstr(argv[argc - 1], L"companion.aac") ? 7 : 0;
+  bool gate_companion = wcscmp(argv[1], L"gate-companion") == 0;
+  if (gate_companion && !dash_audio)
+    return 0;
   if (wcscmp(argv[1], L"hold") == 0) {
     if (argc != 6 || !write_pid(argv[3]) || !launch_child(argv[4]))
       return 97;
     Sleep(15000);
-  } else if (wcscmp(argv[1], L"gate-reject") == 0) {
+  } else if (gate_companion || wcscmp(argv[1], L"gate-reject") == 0) {
     if (argc != 5)
       return 98;
     for (unsigned i = 0; i < 800; ++i) {
       if (GetFileAttributesW(argv[3]) != INVALID_FILE_ATTRIBUTES)
-        return 7;
+        return gate_companion ? 0 : 7;
       Sleep(10);
     }
   }

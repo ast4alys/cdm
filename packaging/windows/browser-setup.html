@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cdm browser setup</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 3rem auto; max-width: 46rem; padding: 0 1.25rem; line-height: 1.6; }
+  code { overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Enable cdm in your browser</h1>
+  <p>Setup installed the extension files and registered the cdm native messaging host for your Windows account. Load the extension in each browser profile where you want to use it.</p>
+  <p>If you previously loaded a separate copy of the cdm extension, remove it before loading this one.</p>
+  <h2>Chrome and Microsoft Edge</h2>
+  <ol>
+    <li>Open <code>chrome://extensions</code> in Chrome or <code>edge://extensions</code> in Edge.</li>
+    <li>Turn on <strong>Developer mode</strong> and select <strong>Load unpacked</strong>.</li>
+    <li>Select <code>%LOCALAPPDATA%\Programs\cdm\browser\chromium</code>.</li>
+  </ol>
+  <h2>Firefox</h2>
+  <ol>
+    <li>Open <code>about:debugging#/runtime/this-firefox</code>.</li>
+    <li>Choose <strong>Load Temporary Add-on</strong> and open <code>%LOCALAPPDATA%\Programs\cdm\browser\firefox\manifest.json</code>.</li>
+  </ol>
+  <p>Firefox removes temporary add-ons when it exits. Repeat these steps after restarting Firefox.</p>
+</main>
+</html>

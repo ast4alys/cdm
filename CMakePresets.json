@@ -70,6 +70,16 @@
         "DOWNLOADMGR_FOUNDATION_ONLY": "OFF",
         "DOWNLOADMGR_BUILD_RUST_GUI": "OFF"
       }
+    },
+    {
+      "name": "windows-x64-desktop",
+      "displayName": "Windows x64 desktop and browser integration",
+      "inherits": "windows-x64-lifecycle",
+      "cacheVariables": {
+        "DOWNLOADMGR_FOUNDATION_ONLY": "OFF",
+        "BUILD_TESTING": "ON",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -92,6 +102,10 @@
     {
       "name": "windows-x64-lifecycle",
       "configurePreset": "windows-x64-lifecycle"
+    },
+    {
+      "name": "windows-x64-desktop",
+      "configurePreset": "windows-x64-desktop"
     },
     {
       "name": "windows-x64-core-check",
@@ -121,6 +135,11 @@
       "execution": {
         "noTestsAction": "error"
       }
+    },
+    {
+      "name": "windows-x64-desktop",
+      "inherits": "windows-x64",
+      "configurePreset": "windows-x64-desktop"
     }
   ]
 }

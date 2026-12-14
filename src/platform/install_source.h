@@ -35,12 +35,12 @@ CdmInstallSource cdm_install_source_detect(void);
  *
  * `marker_path` overrides the marker file path (NULL uses
  * `$CDM_INSTALL_SOURCE_FILE`, then the platform marker: Linux
- * `/usr/share/cdm/install-source`, macOS
- * `/Library/Application Support/cdm/install-source`, Windows
- * `%ProgramData%\cdm\install-source`).
+ * `/usr/share/cdm/install-source` or macOS
+ * `/Library/Application Support/cdm/install-source`).
+ * Windows uses only `share\cdm\install-source` beside the executable when
+ * `marker_path` is NULL.
  * `exe_path` overrides the executable path used for bundle and portable
- * markers (NULL uses the running executable). Environment checks always
- * apply.
+ * markers (NULL uses the running executable).
  */
 CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
                                                 const char *exe_path);

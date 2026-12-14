@@ -111,13 +111,18 @@ static int download_thread_fn(void *arg) {
 
   if (canceled && rc != -6) {
     LOG_INFO("Download %u canceled", dl->id);
+#ifdef _WIN32
+    int removed = queue_manager_remove_owned_output(dl);
+    if (removed != 0)
+      LOG_WARN("Could not remove owned output for download %u", dl->id);
+#endif
     queue_manager_clear_resume_state(dl->id);
     db_delete_chunks(dl->id);
-    db_update_total_size(dl->id, 0);
 #ifdef _WIN32
-    if (queue_manager_remove_owned_output(dl) != 0)
-      LOG_WARN("Could not remove owned output for download %u", dl->id);
+    if (removed == 0)
+      db_update_total_size(dl->id, 0);
 #else
+    db_update_total_size(dl->id, 0);
     if (dl->dest_path[0] != '\0')
       unlink(dl->dest_path);
 #endif
@@ -287,9 +292,6 @@ void scheduler_schedule_tick_at(time_t now) {
 }
 
 void scheduler_post_actions_tick_at(time_t now) {
-#ifdef CDM_WINDOWS_LIFECYCLE
-  (void)now;
-#else
   if (now == (time_t)-1)
     return;
   Queue *queues = NULL;
@@ -308,13 +310,14 @@ void scheduler_post_actions_tick_at(time_t now) {
     int due = db_queue_post_action_due(queue->id, (int64_t)now);
     if (due < 0)
       LOG_WARN("Could not evaluate post-action for queue %u", queue->id);
-    else if (due > 0 &&
-             spawn_post_action(queue->post_action,
-                               queue->post_action_arg) != 0)
-      LOG_WARN("Could not start post-action for queue %u", queue->id);
+    else if (due > 0) {
+      int result = spawn_post_action(queue->post_action, queue->post_action_arg);
+      if (result != 0)
+        LOG_WARN("Queue %u post-action %s failed (error %d)",
+                 queue->id, queue->post_action, result);
+    }
   }
   free(queues);
-#endif
 }
 
 void scheduler_tick(void) {

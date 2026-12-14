@@ -31,6 +31,15 @@ endfunction()
 cdm_strip_lto(CFLAGS)
 cdm_strip_lto(CXXFLAGS)
 
+if(CMAKE_HOST_WIN32 AND NOT DEFINED ENV{GPUI_FXC_PATH})
+    # GPUI treats all output from where.exe as one path. Select a single SDK
+    # compiler even when the developer environment lists it more than once.
+    find_program(cdm_fxc NAMES fxc.exe HINTS "$ENV{WindowsSdkVerBinPath}/x64")
+    if(cdm_fxc)
+        set(ENV{GPUI_FXC_PATH} "${cdm_fxc}")
+    endif()
+endif()
+
 execute_process(
     COMMAND "${CARGO_EXECUTABLE}" build --release --locked
             --manifest-path "${MANIFEST}"

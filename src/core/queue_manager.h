@@ -32,7 +32,7 @@ typedef enum {
 } DownloadMediaKind;
 
 /* Request options (supplied by the user) */
-typedef struct {
+typedef struct RequestOptions {
   DownloadMediaKind media_kind;
   bool site_grab; // legacy persisted external-site flag; execution is disabled
   bool site_grab_public; // legacy persisted consent flag
@@ -109,6 +109,7 @@ typedef struct Download {
   bool reserved_file;
 #ifdef _WIN32
   bool has_file_identity;
+  bool media_pending_scan; // queue mutex; committed media can resume without browser context
   FileIdentity file_identity;
 #endif
   bool schedule_paused; // queue mutex; persisted so only scheduled pauses resume

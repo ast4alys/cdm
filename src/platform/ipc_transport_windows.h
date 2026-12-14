@@ -21,6 +21,12 @@ void ipc_win_endpoint_path(const IpcWinEndpoint *endpoint, char *out,
  * retains the singleton until destroyed, including across login sessions. */
 int ipc_win_singleton_acquire(IpcWinEndpoint *endpoint);
 bool ipc_win_request_shutdown(const IpcWinEndpoint *endpoint);
+#ifdef CDM_MSI_CUSTOM_ACTION
+/* Stop the daemon only when the pipe server is running this exact image.
+ * A daemon in a different directory is left running. */
+bool ipc_win_stop_installed_daemon(const wchar_t *executable, uint32_t timeout_ms,
+                                   bool *requested);
+#endif
 bool ipc_win_shutdown_requested(const IpcWinEndpoint *endpoint);
 
 /* Keep at least one server pipe open while publishing additional instances.

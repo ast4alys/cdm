@@ -14,6 +14,7 @@ if(DOWNLOADMGR_BUILD_RUST_GUI)
                 "-DDESTINATION=${CDM_GUI_BINARY}"
                 "-DLOG_DIR=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildRustGui.cmake"
+        BYPRODUCTS "${CDM_GUI_BINARY}"
         COMMENT "Building Rust/GPUI frontend (cdm-gui)"
         USES_TERMINAL
         VERBATIM

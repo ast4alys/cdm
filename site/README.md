@@ -14,6 +14,10 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$output"
 
 Open <http://127.0.0.1:8000/>. The browser reads public release metadata directly from GitHub. Package links go to the actual GitHub release assets. CDM recommends AppImage on generic x86-64 Linux because browsers rarely expose the distribution. Visitors can choose any published format in the Downloads section. If the live lookup fails, the deployed site uses a release snapshot saved by the workflow. The GitHub Releases links also work without JavaScript or a snapshot.
 
+The Windows link appears when a published release includes its x64 setup EXE.
+It can point to a Windows prerelease while the Linux links continue to follow
+GitHub's latest release. Windows users see the checksums for the selected setup.
+
 ## Publish on GitHub Pages
 
 Select **GitHub Actions** under **Settings → Pages → Build and deployment → Source**. The workflow deploys site changes pushed to `main` and refreshes the release snapshot after successful Release workflows. It can also run manually from **Actions → Deploy CDM landing page**. [GitHub Pages publishing documentation](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages)

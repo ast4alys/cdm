@@ -6,11 +6,13 @@ on:
       target:
         description: Distribution to build
         type: choice
-        default: both
+        default: all
         options:
+          - all
           - both
           - fedora
           - arch
+          - windows
   workflow_call:
     inputs:
       target:
@@ -29,7 +31,7 @@ permissions:
 jobs:
   build-rpm:
     name: Build RPM
-    if: inputs.target == 'both' || inputs.target == 'fedora'
+    if: inputs.target == 'all' || inputs.target == 'both' || inputs.target == 'fedora'
     runs-on: ubuntu-24.04
     container: fedora:45
     timeout-minutes: 60
@@ -111,7 +113,7 @@ jobs:
 
   build-arch:
     name: Build Arch package
-    if: inputs.target == 'both' || inputs.target == 'arch'
+    if: inputs.target == 'all' || inputs.target == 'both' || inputs.target == 'arch'
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
     timeout-minutes: 120
@@ -176,5 +178,109 @@ jobs:
         with:
           name: arch-package
           path: cdm-*-linux-*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Build and check unsigned Windows setup
+    if: inputs.target == 'all' || inputs.target == 'windows'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-tools
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.11.1'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - name: Set up CMake, Ninja and vcpkg
+        shell: pwsh
+        run: |
+          python -m pip install cmake==3.31.6 ninja==1.11.1.4
+          if ($LASTEXITCODE -ne 0) { throw 'CMake and Ninja installation failed.' }
+          $vcpkg = Join-Path $env:RUNNER_TEMP 'cdm-vcpkg'
+          $baseline = (Get-Content -Raw packaging/windows/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git init $vcpkg
+          git -C $vcpkg fetch --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the vcpkg baseline.' }
+          git -C $vcpkg checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check out the vcpkg baseline.' }
+          & "$vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed.' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CDM_VCPKG_ROOT=$vcpkg"
+      - name: Run Windows desktop, protocol, and Rust checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./packaging/windows/enter-build-shell.ps1
+          $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
+          $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
+          $testKey = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+          cmake --preset windows-x64-desktop "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
+          cmake --build --preset windows-x64-desktop
+          if ((& ./build-windows-x64/cdm-gui.exe --ipc-version) -ne '21') { throw 'Unexpected GUI IPC protocol.' }
+          python -B tests/test_ipc_protocol_sync.py
+          $suite = ctest --preset windows-x64-desktop --show-only=json-v1 | ConvertFrom-Json
+          if ('test_windows_managed_updates' -notin $suite.tests.name) { throw 'Windows managed update test is missing.' }
+          ctest --preset windows-x64-desktop --output-on-failure
+          python -B tests/test_windows_stage_desktop.py
+          python -B tests/test_windows_package_version.py
+          $env:CDM_TEST_WINDOWS_BINARY = (Resolve-Path build-windows-x64/cdm.exe).Path
+          Push-Location cdm-gui
+          try {
+            cargo fmt --check
+            cargo clippy --all-targets --locked -- -D warnings
+            cargo test --locked
+            cargo test --locked daemon::windows_tests:: -- --ignored --test-threads=1
+          } finally { Pop-Location }
+      - name: Build and inspect the production payload
+        shell: pwsh
+        env:
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ inputs.update-public-key }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./packaging/windows/enter-build-shell.ps1
+          $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
+          cmake --preset windows-x64-desktop -DBUILD_TESTING=OFF "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$env:CDM_UPDATE_PUBLIC_KEY_HEX"
+          cmake --build --preset windows-x64-desktop
+          & ./packaging/windows/stage-desktop.ps1 -BuildDir build-windows-x64 -StageDir build-windows-package/stage
+          & ./packaging/windows/build-setup.ps1 -SourceDir build-windows-package/stage -Out build-windows-package/setup
+          & ./packaging/windows/check-setup.ps1 -Out build-windows-package/setup
+          @{
+              commit = (git rev-parse HEAD)
+              version = (python -B scripts/version.py get product)
+              msi_version = (python -B scripts/version.py windows-msi)
+              wix = (wix --version)
+              cmake = (cmake --version | Select-Object -First 1)
+              ninja = (ninja --version)
+              msvc = $env:VCToolsVersion
+              sdk = $env:WindowsSDKVersion.TrimEnd('\')
+              clang = (clang-cl --version | Select-Object -First 1)
+              rust = (rustc --version)
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM build-windows-package/build.json
+      - name: Upload unsigned setup and build record
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-unsigned-setup
+          path: |
+            build-windows-package/setup/*-setup.exe
+            build-windows-package/build.json
+            build-windows-x64/Testing/Temporary/LastTest.log
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload unsigned stage for signing
+        if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-signing-input
+          path: |
+            build-windows-package/stage
+            build-windows-package/build.json
           if-no-files-found: error
           retention-days: 7

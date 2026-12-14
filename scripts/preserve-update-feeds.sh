@@ -52,6 +52,10 @@ if [[ -n "$latest" ]]; then
     for manifest in "$prior"/update-"$other_channel"*.json; do
       feed_version "$manifest" "$other_channel" >/dev/null
       cp "$manifest" "$assets_dir/"
+      signature="$(basename "$manifest").sig"
+      if grep -Fxq "$signature" <<< "$assets"; then
+        gh release download "$latest" --pattern "$signature" --dir "$assets_dir" >&2
+      fi
     done
   fi
 fi

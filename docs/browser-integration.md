@@ -26,7 +26,106 @@ a matching `cdm-gui` for browser offer windows. See the
 [browser context IPC contract](ipc.md#browser-context-extension-protocol-v8)
 for field validation and ownership.
 
-## Install Chrome or Chromium
+## Register on Windows
+
+The Windows setup EXE installs ready-to-load extensions and registers their
+native messaging host for your Windows account. Select **Browser setup** on
+the completion screen, or open
+`%LOCALAPPDATA%\Programs\cdm\browser\setup.html` later.
+
+- In Chrome or Edge, open `chrome://extensions` or `edge://extensions`.
+  Turn on **Developer mode**, choose **Load unpacked**, and select
+  `%LOCALAPPDATA%\Programs\cdm\browser\chromium`.
+- In Firefox, open `about:debugging#/runtime/this-firefox`. Choose **Load
+  Temporary Add-on** and select
+  `%LOCALAPPDATA%\Programs\cdm\browser\firefox\manifest.json`. Reload the
+  temporary add-on after restarting Firefox.
+
+Chrome and Edge's documented Windows startup installation uses machine-wide
+registry entries. Chrome requires a Chrome Web Store build for this route.
+Firefox requires a Mozilla-signed add-on for a persistent release installation.
+[Chrome distribution](https://developer.chrome.com/docs/extensions/how-to/distribute/install-extensions) ·
+[Edge distribution](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/alternate-distribution-options) ·
+[Firefox signing](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/)
+
+### Register a staged build or a separate extension copy
+
+Use a desktop stage with the three sibling executables, or the installed
+program under `%LOCALAPPDATA%\Programs\cdm` with a separate copy of the
+extension. Extract the corresponding ZIP from the program's `browser\`
+directory and load it in the browser. Copy the ID displayed by Chrome,
+Chromium, or Edge. Use the fixed Gecko ID for Firefox.
+Run registration in PowerShell as the Windows user who runs the browser.
+Use the full path below from any directory. For a staged build, set `$cdm`
+to the full path to the staged `cdm.exe`.
+
+```powershell
+$cdm = Join-Path $env:LOCALAPPDATA 'Programs\cdm\cdm.exe'
+& $cdm browser install --chrome --id YOUR_CHROME_EXTENSION_ID
+& $cdm browser install --chromium --id YOUR_CHROMIUM_EXTENSION_ID
+& $cdm browser install --edge --id YOUR_EDGE_EXTENSION_ID
+& $cdm browser install --firefox --id browser@cdm.local
+```
+
+Each flag writes its own `browser\<browser>\org.cdm.browser.json` under the
+cdm config directory, normally `%APPDATA%\cdm`. The manifest records the
+absolute path to the sibling host and one exact extension ID. Rerun the
+selected command if the extension ID or the sibling host location changes.
+
+| Flag | Registry key under HKCU |
+|---|---|
+| `--chrome` | `Software\Google\Chrome\NativeMessagingHosts\org.cdm.browser` |
+| `--chromium` | `Software\Chromium\NativeMessagingHosts\org.cdm.browser` |
+| `--edge` | `Software\Microsoft\Edge\NativeMessagingHosts\org.cdm.browser` |
+| `--firefox` | `Software\Mozilla\NativeMessagingHosts\org.cdm.browser` |
+
+The default `REG_SZ` value holds the absolute manifest path. These HKCU
+keys are shared between the 32-bit and 64-bit registry views. Edge can fall
+back to Chromium or Chrome after its own registration is removed.
+[Windows registry views](https://learn.microsoft.com/en-us/windows/win32/winprog64/shared-registry-keys) ·
+[Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) ·
+[Chromium launcher](https://chromium.googlesource.com/chromium/src/+/b65bc1b87d2e413d2638e94cf402adc385232228/chrome/browser/extensions/api/messaging/native_process_launcher_win.cc) ·
+[Edge native messaging](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging) ·
+[Firefox native manifests](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests)
+
+Use `& $cdm browser uninstall --chrome` or the corresponding flag to remove
+that browser's cdm registration. Run removal with the same config directory
+used for installation. If the registry value points elsewhere, cdm leaves it
+in place and reports a conflict.
+
+See the [Windows browser matrix](windows-testing.md#browser-matrix) for the
+remaining real-browser qualification. The Brave, Opera, and Vivaldi flags
+are available on Linux.
+
+### Check the Windows browser extension
+
+1. Load the installed extension using the setup steps above.
+2. In PowerShell, start a local download fixture. Keep this
+   window open while testing. The fixture requires Python 3.
+
+   ```powershell
+   $fixture = New-Item -ItemType Directory (Join-Path $env:TEMP "cdm-browser-$([guid]::NewGuid())")
+   [IO.File]::WriteAllBytes((Join-Path $fixture.FullName 'accept.bin'), [byte[]]::new(2MB))
+   [IO.File]::WriteAllBytes((Join-Path $fixture.FullName 'dismiss.bin'), [byte[]]::new(2MB))
+   '<a href="accept.bin" download>Accept test</a><br><a href="dismiss.bin" download>Dismiss test</a>' |
+       Set-Content (Join-Path $fixture.FullName 'index.html')
+   python -m http.server 8765 --bind 127.0.0.1 --directory $fixture.FullName
+   ```
+
+3. Open `http://127.0.0.1:8765/`, then set **Automatic capture** to **Ask**
+   in the CDM extension popup. Click **Accept test** and confirm in the CDM
+   offer window. Check that CDM shows one completed download and the file is
+   2 MiB. Click **Dismiss test** and dismiss the offer. Check that the browser
+   downloads that file and CDM adds no second job. To check native messaging
+   independently of automatic capture, right-click either link and choose
+   **Download with cdm**.
+4. If the offer never opens, check the extension's background or service-worker
+   console. Use the registry table above with `org.cdm.browser.windows` as the
+   final key name. Its default value should point to the native messaging
+   manifest beside the installed `cdm_native_host.exe`. Check that the
+   manifest lists the extension ID from the browser you are testing.
+
+## Install Chrome or Chromium on Linux
 
 1. Install cdm from a DEB, RPM, Arch package, or CMake install. Both `cdm` and
    `cdm_native_host` must be executable in the same binary directory. Install
@@ -65,7 +164,7 @@ register its host:
 cdm browser install --firefox --id browser@cdm.local
 ```
 
-Firefox writes the host manifest under
+On Linux, cdm writes the host manifest under
 `~/.mozilla/native-messaging-hosts/`. Temporary add-ons are removed on Firefox
 restart, so reload the extension after restarting. Persistent Firefox
 installation requires a signed extension package; `cdm-firefox.zip` is an
@@ -80,7 +179,7 @@ temporary add-on, remove it and load its installed `manifest.json` again in
 popup, inspect the extension's background/service-worker console first: a
 startup error can prevent the download listener from registering.
 
-## Install Edge, Brave, Opera, or Vivaldi
+## Install Edge, Brave, Opera, or Vivaldi on Linux
 
 Load the same Chromium extension directory through the browser's extensions
 page, then pass its actual 32-character extension ID:
@@ -191,7 +290,7 @@ changes for an existing partial download are refused. Changed partial content
 requires re-downloading. This follows existing redirects; it cannot obtain a
 new expired signed URL from a site or recreate browser login state.
 
-## Remove browser integration
+## Remove browser integration on Linux
 
 Disable or remove the extension in the browser, then remove its host manifest:
 

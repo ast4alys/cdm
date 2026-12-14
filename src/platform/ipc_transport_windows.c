@@ -32,7 +32,13 @@ struct IpcWinPipe {
 
 static bool current_user(TOKEN_USER **user) {
   HANDLE token;
+#ifdef CDM_MSI_CUSTOM_ACTION
+  if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
+      (GetLastError() != ERROR_NO_TOKEN ||
+       !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)))
+#else
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+#endif
     return false;
   DWORD size = 0;
   GetTokenInformation(token, TokenUser, NULL, 0, &size);
@@ -174,6 +180,49 @@ bool ipc_win_request_shutdown(const IpcWinEndpoint *endpoint) {
   SetLastError(error);
   return ok;
 }
+
+#ifdef CDM_MSI_CUSTOM_ACTION
+bool ipc_win_stop_installed_daemon(const wchar_t *executable, uint32_t timeout_ms,
+                                   bool *requested) {
+  IpcWinEndpoint *endpoint = ipc_win_endpoint_create(0);
+  if (!endpoint)
+    return false;
+  /* Open the signal before resolving the server PID. Keeping it open prevents
+   * a replacement daemon from creating a new event under the same name. */
+  HANDLE signal = OpenEventW(READ_CONTROL | EVENT_MODIFY_STATE, FALSE,
+                             endpoint->shutdown_name);
+  IpcWinPipe *pipe = ipc_win_pipe_connect(endpoint, 750);
+  bool ok = !pipe && GetLastError() == ERROR_FILE_NOT_FOUND;
+  uint32_t pid;
+  if (pipe && ipc_win_pipe_server_pid(pipe, &pid)) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                 FALSE, pid);
+    if (process) {
+      wchar_t image[4096];
+      DWORD length = _countof(image);
+      if (QueryFullProcessImageNameW(process, 0, image, &length)) {
+        if (CompareStringOrdinal(image, -1, executable, -1, TRUE) != CSTR_EQUAL)
+          ok = true;
+        else if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+          ok = true;
+        else if (signal && same_owner(signal, endpoint) && SetEvent(signal)) {
+          *requested = true;
+          ok = WaitForSingleObject(process, timeout_ms) == WAIT_OBJECT_0;
+        }
+      } else {
+        ok = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+      }
+      CloseHandle(process);
+    }
+  }
+  if (pipe)
+    ipc_win_pipe_close(pipe);
+  if (signal)
+    CloseHandle(signal);
+  ipc_win_endpoint_destroy(endpoint);
+  return ok;
+}
+#endif
 
 bool ipc_win_shutdown_requested(const IpcWinEndpoint *endpoint) {
   return endpoint->shutdown &&

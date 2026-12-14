@@ -14,7 +14,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "ipc_socket.h"
-#include "spawn.h"
 #elif defined(__APPLE__)
 #include <errno.h>
 #include <limits.h>
@@ -44,27 +43,97 @@
 #define CDM_RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define CDM_RUN_VALUE L"cdm-daemon"
 
-static bool wide_from_utf8(const char *text, wchar_t *out, size_t out_count) {
-  if (!text || out_count == 0)
-    return false;
-  int length = MultiByteToWideChar(CP_UTF8, 0, text, -1, out,
-                                   (int)out_count);
-  return length > 0;
+/* Windows Run entries support command lines up to 260 characters. */
+#define CDM_RUN_COMMAND_CAP (MAX_PATH + 1)
+
+static int windows_run_error(LSTATUS status) {
+  fprintf(stderr, "Could not access the cdm login entry (Windows error %ld).\n",
+          (long)status);
+  return -1;
 }
 
+static bool windows_run_missing(LSTATUS status) {
+  return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+}
+
+static LSTATUS windows_open_run(REGSAM access, bool create, HKEY *key) {
+  HKEY user;
+  LSTATUS status = RegOpenCurrentUser(KEY_READ, &user);
+  if (status != ERROR_SUCCESS)
+    return status;
+  HKEY root = user;
+#ifdef CDM_ENABLE_TEST_FAILPOINTS
+  wchar_t id[33];
+  DWORD length = GetEnvironmentVariableW(L"CDM_TEST_AUTOSTART_REGISTRY", id,
+                                         _countof(id));
+  if (length || GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+    if (length != 32 || wcsspn(id, L"0123456789abcdef") != 32) {
+      fprintf(stderr, "Invalid login registry fixture ID.\n");
+      RegCloseKey(user);
+      return ERROR_INVALID_PARAMETER;
+    }
+    wchar_t path[96];
+    swprintf(path, _countof(path), L"Software\\cdm\\AutostartTests\\%ls", id);
+    status = RegOpenKeyExW(user, path, 0, KEY_READ | KEY_WRITE, &root);
+    if (status != ERROR_SUCCESS) {
+      RegCloseKey(user);
+      return status;
+    }
+  }
+#endif
+  status = create
+      ? RegCreateKeyExW(root, CDM_RUN_KEY, 0, NULL, 0, access, NULL, key, NULL)
+      : RegOpenKeyExW(root, CDM_RUN_KEY, 0, access, key);
+  if (root != user)
+    RegCloseKey(root);
+  RegCloseKey(user);
+  return status;
+}
+
+static DWORD windows_run_command(const wchar_t *executable, wchar_t *command) {
+  int length = swprintf(command, CDM_RUN_COMMAND_CAP, L"\"%ls\" daemon", executable);
+  return length < 0 || length >= CDM_RUN_COMMAND_CAP
+             ? 0 : (DWORD)((length + 1) * sizeof(*command));
+}
+
+int daemon_autostart_windows_remove_install(const wchar_t *executable) {
+  wchar_t expected[CDM_RUN_COMMAND_CAP], existing[CDM_RUN_COMMAND_CAP];
+  DWORD bytes = windows_run_command(executable, expected);
+  if (!bytes)
+    return 0; /* The login adapter could not have registered this path. */
+
+  HKEY key;
+  LSTATUS status = windows_open_run(KEY_QUERY_VALUE | KEY_SET_VALUE, false, &key);
+  if (status == ERROR_SUCCESS) {
+    DWORD size = sizeof(existing), type;
+    status = RegQueryValueExW(key, CDM_RUN_VALUE, NULL, &type, (BYTE *)existing, &size);
+    if (status == ERROR_SUCCESS && type == REG_SZ && size == bytes &&
+        CompareStringOrdinal(existing, (int)(size / sizeof(*existing)), expected,
+                             (int)(bytes / sizeof(*expected)), TRUE) == CSTR_EQUAL)
+      status = RegDeleteValueW(key, CDM_RUN_VALUE);
+    RegCloseKey(key);
+  }
+  return status == ERROR_SUCCESS || status == ERROR_MORE_DATA || windows_run_missing(status)
+             ? 0 : windows_run_error(status);
+}
+
+#ifndef CDM_MSI_CUSTOM_ACTION
 static int windows_show_status(void) {
   HKEY key = NULL;
   bool enabled = false;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, CDM_RUN_KEY, 0, KEY_QUERY_VALUE, &key) ==
-      ERROR_SUCCESS) {
-    wchar_t value[2048];
+  LSTATUS status = windows_open_run(KEY_QUERY_VALUE, false, &key);
+  if (status == ERROR_SUCCESS) {
+    wchar_t value[CDM_RUN_COMMAND_CAP];
     DWORD size = sizeof(value);
     DWORD type = 0;
-    enabled = RegQueryValueExW(key, CDM_RUN_VALUE, NULL, &type, (LPBYTE)value,
-                               &size) == ERROR_SUCCESS &&
-              type == REG_SZ;
+    status = RegQueryValueExW(key, CDM_RUN_VALUE, NULL, &type, (BYTE *)value, &size);
     RegCloseKey(key);
+    enabled = status == ERROR_SUCCESS && type == REG_SZ &&
+              size >= 2 * sizeof(*value) && size % sizeof(*value) == 0 &&
+              value[0] && value[size / sizeof(*value) - 1] == L'\0';
   }
+  if (status != ERROR_SUCCESS && !windows_run_missing(status))
+    return windows_run_error(status);
   printf("Autostart: %s\n", enabled ? "enabled" : "disabled");
   printf("Entry: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\"
          "cdm-daemon\n");
@@ -78,35 +147,38 @@ static int windows_show_status(void) {
 }
 
 static int windows_set_enabled(bool enabled) {
-  HKEY key = NULL;
-  if (RegCreateKeyExW(HKEY_CURRENT_USER, CDM_RUN_KEY, 0, NULL, 0,
-                      KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS)
-    return -1;
-  LONG result = ERROR_SUCCESS;
-  if (!enabled) {
-    result = RegDeleteValueW(key, CDM_RUN_VALUE);
-    if (result == ERROR_FILE_NOT_FOUND)
-      result = ERROR_SUCCESS;
-  } else {
-    char executable[1024];
-    get_self_exe_path(executable, sizeof(executable));
-    wchar_t wide_exe[1024];
-    if (!executable[0] ||
-        !wide_from_utf8(executable, wide_exe,
-                        sizeof(wide_exe) / sizeof(wide_exe[0]))) {
-      RegCloseKey(key);
+  wchar_t command[CDM_RUN_COMMAND_CAP];
+  DWORD bytes = 0;
+  if (enabled) {
+    wchar_t exe[CDM_RUN_COMMAND_CAP];
+    DWORD length = GetModuleFileNameW(NULL, exe, _countof(exe));
+    if (length && length < _countof(exe))
+      bytes = windows_run_command(exe, command);
+    if (!bytes) {
+      fprintf(stderr, "The cdm executable path does not fit in a Windows login entry.\n");
       return -1;
     }
-    wchar_t command[2048];
-    _snwprintf(command, sizeof(command) / sizeof(command[0]), L"\"%ls\" daemon",
-               wide_exe);
-    DWORD bytes = (DWORD)((wcslen(command) + 1) * sizeof(wchar_t));
-    result = RegSetValueExW(key, CDM_RUN_VALUE, 0, REG_SZ, (const BYTE *)command,
-                            bytes);
   }
-  RegCloseKey(key);
-  if (result != ERROR_SUCCESS)
-    return -1;
+
+  HKEY key = NULL;
+  LSTATUS status = windows_open_run(KEY_SET_VALUE | KEY_QUERY_VALUE, enabled, &key);
+  if (status == ERROR_SUCCESS) {
+    if (enabled)
+      status = RegSetValueExW(key, CDM_RUN_VALUE, 0, REG_SZ, (const BYTE *)command, bytes);
+    else
+      status = RegDeleteValueW(key, CDM_RUN_VALUE);
+    if (status == ERROR_SUCCESS && enabled) {
+      wchar_t written[CDM_RUN_COMMAND_CAP];
+      DWORD size = sizeof(written), type;
+      status = RegQueryValueExW(key, CDM_RUN_VALUE, NULL, &type, (BYTE *)written, &size);
+      if (status == ERROR_SUCCESS &&
+          (type != REG_SZ || size != bytes || memcmp(command, written, bytes) != 0))
+        status = ERROR_INVALID_DATA;
+    }
+    RegCloseKey(key);
+  }
+  if (status != ERROR_SUCCESS && (enabled || !windows_run_missing(status)))
+    return windows_run_error(status);
   printf("Autostart: %s (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion"
          "\\Run\\cdm-daemon)\n",
          enabled ? "enabled" : "disabled");
@@ -122,6 +194,7 @@ int daemon_autostart_command(const char *action) {
     return windows_set_enabled(false) == 0 ? 0 : 1;
   return 1;
 }
+#endif
 
 #elif defined(__APPLE__)
 

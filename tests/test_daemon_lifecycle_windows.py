@@ -178,7 +178,7 @@ def test_foreground(executable, schema, root):
             assert "\n77\t" in listing, listing
             pipe = log_diagnostics(executable, env, daemon.pid)
         assert_pipe_released(pipe)
-        check_db(database, [(77, "http://127.0.0.1/old", "PAUSED")])
+        check_db(database, [(77, "http://127.0.0.1/old", "PAUSED")], legacy_checkpoint=True)
     print("Foreground stop and reopen preserved fixture row 77 and its chunks.")
 
 

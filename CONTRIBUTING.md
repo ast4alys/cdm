@@ -1,8 +1,12 @@
 # Contributing to Core Download Manager
 
-cdm currently builds and packages for Linux. Windows and macOS are not yet supported. Contributions should include a focused change, a description of its behavior, and the commands used to verify it.
+cdm releases on Linux. The native Windows 11 x64 port is undergoing release qualification, and macOS is planned. Contributions should include a focused change, a description of its behavior, and the commands used to verify it.
 
-## Development dependencies
+## Windows development
+
+Use the [Windows contributor guide](packaging/windows/README.md) to set up the x64 toolchain, build and test from a clean CMake directory, and generate an unsigned setup EXE. Use the [Windows VM test guide](docs/windows-testing.md) for install, upgrade, uninstall, and real-browser checks.
+
+## Linux development dependencies
 
 - A C11 compiler (GCC or Clang), CMake 3.20+, Python 3, and pkg-config.
 - Development files for libcurl 7.60+, SQLite 3.24+, libnotify, GLib/GIO, OpenSSL Crypto, and libxml2 2.9+.
@@ -13,7 +17,7 @@ cdm currently builds and packages for Linux. Windows and macOS are not yet suppo
 
 The distro dependency scripts show the package names for [Debian and Ubuntu](packaging/deps/deb.sh), [Fedora](packaging/deps/rpm.sh), and [Arch](packaging/deps/arch.sh). Run a script only if you want it to install packages on your machine. The RPM and Arch scripts prepare package builds without Criterion; install that library separately to run the C test suite.
 
-## Clone, build, and test
+## Clone, build, and test on Linux
 
 ```sh
 git clone https://github.com/opu-hossain/cdm.git
@@ -47,7 +51,7 @@ cargo test --locked
 
 Keep socket I/O, framing, filtering, and config parsing in the pure Rust modules with unit tests; keep GPUI views thin. CI runs these checks on every pull request and push to `main` or `dev`.
 
-## Build packages
+## Build Linux packages
 
 Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM/Arch packages include the desktop client. Package output names follow `.release.toml`, currently `0.4.2-rc1`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md). The release workflow also builds the portable tarball (`packaging/tarball/`) and AppImage (`packaging/appimage/`), and publishes the AUR (`packaging/aur/`), APT (`packaging/apt/`), Fedora COPR (`packaging/fedora/`), and Flatpak (`packaging/flatpak/`) metadata.
 

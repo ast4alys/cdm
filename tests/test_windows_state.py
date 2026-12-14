@@ -26,11 +26,11 @@ def status(executable, env):
 
 
 @contextmanager
-def running_daemon(executable, env, transcript):
+def running_daemon(executable, env, transcript, *, cwd=None, expected_exit=0):
     assert "Daemon: not running" in status(executable, env)
     with transcript.open("w+b") as output:
         daemon = subprocess.Popen(
-            [executable, "daemon"], env=env, stdin=subprocess.DEVNULL,
+            [executable, "daemon"], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
             stdout=output, stderr=output,
         )
         try:
@@ -43,8 +43,9 @@ def running_daemon(executable, env, transcript):
             else:
                 raise AssertionError("Daemon did not start")
             yield daemon
-            command(executable, env, "daemon", "stop")
-            assert daemon.wait(timeout=8) == 0
+            if expected_exit == 0:
+                command(executable, env, "daemon", "stop")
+            assert daemon.wait(timeout=8) == expected_exit
             assert "Daemon: not running" in status(executable, env)
         except Exception:
             output.seek(0)
@@ -56,13 +57,13 @@ def running_daemon(executable, env, transcript):
                 daemon.wait(timeout=8)
 
 
-def check_db(path, expected_rows):
+def check_db(path, expected_rows, *, legacy_checkpoint=False):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
-        assert db.execute("PRAGMA user_version").fetchone() == (14,)
+        assert db.execute("PRAGMA user_version").fetchone() == (15,)
         rows = db.execute("SELECT id, url, status FROM downloads ORDER BY id").fetchall()
         assert rows == expected_rows, rows
-        if expected_rows:
+        if legacy_checkpoint:
             assert db.execute("SELECT bytes_done FROM chunks WHERE download_id = 77").fetchone() == (40,)
 
 
@@ -157,7 +158,7 @@ def main():
             with running_daemon(executable, env, root / "daemon-output.txt"):
                 listing = command(executable, env, "cli", "list").stdout
                 assert "\n77\t" in listing, listing
-            check_db(legacy_path, rows)
+            check_db(legacy_path, rows, legacy_checkpoint=True)
 
         portable_dir = root / "portable install"
         portable_dir.mkdir()

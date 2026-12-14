@@ -1,6 +1,8 @@
 //! Standalone browser-offer utility window.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -452,7 +454,7 @@ impl OfferView {
         let destination = match self.model.validate() {
             Ok(path) => path,
             Err(error) => {
-                self.model.error = Some(error.into());
+                self.model.error = Some(error);
                 cx.notify();
                 return;
             }
@@ -961,18 +963,27 @@ fn context_lines(flags: u32) -> Vec<&'static str> {
 }
 
 fn progress_loop(download_id: u32, sender: mpsc::Sender<OfferEvent>, stop: Arc<AtomicBool>) {
+    let mut disconnected = false;
     while !stop.load(Ordering::Relaxed) {
-        let connected = IpcClient::connect_browser_progress().and_then(|mut client| {
+        let connected = IpcClient::connect_listener_until(stop.clone()).and_then(|mut client| {
             let initial = client.browser_subscribe_progress(download_id)?;
             Ok((client, initial))
         });
         let Ok((mut client, initial)) = connected else {
-            let _ = sender.send(OfferEvent::Disconnected);
+            if stop.load(Ordering::Relaxed)
+                || (!disconnected && sender.send(OfferEvent::Disconnected).is_err())
+            {
+                return;
+            }
+            disconnected = true;
             thread::sleep(RECONNECT_DELAY);
             continue;
         };
         let terminal = matches!(initial.status.as_str(), "DONE" | "CANCELED");
-        if sender.send(OfferEvent::Initial(initial)).is_err() || terminal {
+        if stop.load(Ordering::Relaxed)
+            || sender.send(OfferEvent::Initial(initial)).is_err()
+            || terminal
+        {
             return;
         }
         loop {
@@ -996,15 +1007,18 @@ fn progress_loop(download_id: u32, sender: mpsc::Sender<OfferEvent>, stop: Arc<A
                 Err(_) => break,
             }
         }
-        if sender.send(OfferEvent::Disconnected).is_err() {
+        if stop.load(Ordering::Relaxed) || sender.send(OfferEvent::Disconnected).is_err() {
             return;
         }
+        disconnected = true;
         thread::sleep(RECONNECT_DELAY);
     }
 }
 
 pub fn run(offer_id: u32) -> Result<(), String> {
     let session = OfferSession::connect(offer_id)?;
+    let open_error = Rc::new(Cell::new(None));
+    let startup_error = Rc::clone(&open_error);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
@@ -1043,14 +1057,24 @@ pub fn run(offer_id: u32) -> Result<(), String> {
                     view
                 },
             );
-            if let Err(error) = opened {
-                tracing::error!("could not create offer window: {error}");
-                return;
+            let result = opened.and_then(|(handle, _)| {
+                handle.update(cx, |_, window, _| {
+                    // GPUI runs next-frame callbacks before drawing that frame.
+                    window.on_next_frame(|window, _| {
+                        window.refresh();
+                        window.on_next_frame(|_, _| crate::platform::report_browser_ready());
+                    });
+                })
+            });
+            match result {
+                Ok(()) => cx.activate(true),
+                Err(error) => {
+                    startup_error.set(Some(error.to_string()));
+                    cx.quit();
+                }
             }
-            cx.activate(true);
-            crate::platform::report_browser_ready();
         });
-    Ok(())
+    open_error.take().map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -1092,7 +1116,7 @@ mod tests {
                 ],
                 ..BrowserMediaInfo::default()
             }),
-            "/tmp".into(),
+            crate::platform::test_download_directory().into(),
         )
     }
 
@@ -1148,7 +1172,10 @@ mod tests {
         cx.simulate_keystrokes("enter");
         view.read_with(cx, |view, _| {
             assert_eq!(view.model.phase, OfferPhase::Progress);
-            assert_eq!(view.model.destination, "/tmp/selected.ts");
+            assert_eq!(
+                Path::new(&view.model.destination),
+                Path::new(&view.model.folder).join("selected.ts")
+            );
         });
         draw(cx);
         assert!(

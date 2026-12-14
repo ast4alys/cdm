@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 #include "../platform/install_source.h"
+#include "signature.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,23 +51,6 @@ bool cdm_update_sha256_file(const char *path, char digest[CDM_UPDATE_SHA256_HEX_
 bool cdm_update_verify_file(const char *path, unsigned long long expected_size,
                             const char *expected_sha256, const char *signature,
                             char *error, size_t error_size);
-
-/** Verify an Ed25519 signature over a raw SHA-256 digest. */
-bool cdm_update_verify_signature(const unsigned char digest[32],
-                                 const char *signature, char *error,
-                                 size_t error_size);
-
-/**
- * Same as cdm_update_verify_signature(), with an explicit 64-character hex
- * public key. Exposed for tests and for callers that manage their own key.
- */
-bool cdm_update_verify_signature_with_key(const char *public_key_hex,
-                                          const unsigned char digest[32],
-                                          const char *signature, char *error,
-                                          size_t error_size);
-
-/** The embedded update signing key in hex, or an empty string. */
-const char *cdm_update_public_key_hex(void);
 
 /**
  * Extract a tar (or gzip-compressed tar) into `destination`.

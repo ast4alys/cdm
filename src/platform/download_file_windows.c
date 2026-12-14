@@ -2,6 +2,7 @@
 #include "file_io.h"
 #include "file_io_windows.h"
 #include "ipc_protocol.h"
+#include "media_storage.h"
 #include "paths.h"
 
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 #include <io.h>
 #include <windows.h>
 #include <aclapi.h>
+#include <bcrypt.h>
 #include <sddl.h>
 #include <winioctl.h>
 #include <winternl.h>
@@ -19,7 +21,12 @@
 NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE file, PIO_STATUS_BLOCK io,
                                              PVOID information, ULONG length,
                                              ULONG information_class);
-enum { NT_FILE_RENAME_INFORMATION = 10 };
+enum {
+  NT_FILE_RENAME_INFORMATION = 10,
+  NT_FILE_RENAME_INFORMATION_EX = 65,
+  NT_FILE_RENAME_REPLACE = 1,
+  NT_FILE_RENAME_POSIX = 2
+};
 
 /* Each component needs at least one character and a separator. */
 typedef struct {
@@ -506,25 +513,24 @@ static bool owned_private_directory(HANDLE directory) {
   return ok;
 }
 
-static HANDLE open_quarantine_directory(HANDLE parent) {
-  wchar_t name[] = L".quarantine";
-  ACCESS_MASK access =
-      FILE_ADD_FILE | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
-  ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-  HANDLE directory = open_child(parent, name, _countof(name) - 1, access, share,
+static HANDLE open_private_directory(HANDLE parent, wchar_t *name, size_t length,
+                                     ACCESS_MASK extra_access, ULONG share) {
+  ACCESS_MASK access = extra_access | FILE_ADD_FILE | FILE_TRAVERSE |
+                       FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+  HANDLE directory = open_child(parent, name, length, access, share,
                                 FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT);
   if (directory == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
     PSECURITY_DESCRIPTOR security;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", SDDL_REVISION_1, &security, NULL))
       return INVALID_HANDLE_VALUE;
-    directory = open_child_secure(parent, name, _countof(name) - 1, access, share,
+    directory = open_child_secure(parent, name, length, access, share,
         FILE_CREATE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, security);
     DWORD error = GetLastError();
     LocalFree(security);
     if (directory == INVALID_HANDLE_VALUE) {
       if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
-        directory = open_child(parent, name, _countof(name) - 1, access, share,
+        directory = open_child(parent, name, length, access, share,
                                FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT);
       else
         SetLastError(error);
@@ -540,12 +546,22 @@ static HANDLE open_quarantine_directory(HANDLE parent) {
   return directory;
 }
 
-static bool rename_child(HANDLE file, HANDLE directory, const wchar_t *name,
-                         size_t length) {
+static HANDLE open_quarantine_directory(HANDLE parent) {
+  wchar_t name[] = L".quarantine";
+  return open_private_directory(parent, name, _countof(name) - 1, 0,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE);
+}
+
+static bool rename_child_with_policy(HANDLE file, HANDLE directory,
+                                     const wchar_t *name, size_t length,
+                                     bool replace) {
   union {
     FILE_RENAME_INFO info;
+    ULONG flags;
     unsigned char bytes[sizeof(FILE_RENAME_INFO) + 256 * sizeof(wchar_t)];
   } rename = {0};
+  if (replace)
+    rename.flags = NT_FILE_RENAME_REPLACE | NT_FILE_RENAME_POSIX;
   rename.info.RootDirectory = directory;
   rename.info.FileNameLength = (DWORD)(length * sizeof(*name));
   memcpy(rename.bytes + offsetof(FILE_RENAME_INFO, FileName), name,
@@ -553,12 +569,17 @@ static bool rename_child(HANDLE file, HANDLE directory, const wchar_t *name,
   IO_STATUS_BLOCK io;
   NTSTATUS status = NtSetInformationFile(file, &io, &rename,
       (ULONG)(offsetof(FILE_RENAME_INFO, FileName) + rename.info.FileNameLength),
-      NT_FILE_RENAME_INFORMATION);
+      replace ? NT_FILE_RENAME_INFORMATION_EX : NT_FILE_RENAME_INFORMATION);
   if (status < 0) {
     SetLastError(RtlNtStatusToDosError(status));
     return false;
   }
   return true;
+}
+
+static bool rename_child(HANDLE file, HANDLE directory, const wchar_t *name,
+                         size_t length) {
+  return rename_child_with_policy(file, directory, name, length, false);
 }
 
 static bool move_to_quarantine(HANDLE file, HANDLE directory, const DownloadPath *path,
@@ -670,16 +691,7 @@ int file_download_quarantine(const char *target, const FileIdentity *identity,
   return file_download_quarantine_commit(target, identity, out, out_size, NULL, NULL);
 }
 
-FILE *file_download_read_owned(const char *target, const FileIdentity *identity,
-                              uint64_t *size) {
-  if (!identity || !size)
-    return NULL;
-  DownloadPath path = {0};
-  if (!open_download_path(&path, target))
-    return NULL;
-  HANDLE handle = open_output(&path, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN,
-                              FILE_SYNCHRONOUS_IO_NONALERT, identity);
-  close_path(&path);
+static FILE *read_stream(HANDLE handle, uint64_t *size) {
   if (handle == INVALID_HANDLE_VALUE)
     return NULL;
   LARGE_INTEGER length;
@@ -687,7 +699,7 @@ FILE *file_download_read_owned(const char *target, const FileIdentity *identity,
     close_file(handle);
     return NULL;
   }
-  int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
+  int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
   if (fd < 0) {
     close_file(handle);
     return NULL;
@@ -700,6 +712,91 @@ FILE *file_download_read_owned(const char *target, const FileIdentity *identity,
   return file;
 }
 
+FILE *file_open_scratch(const char *destination) {
+  DownloadPath path = {0};
+  HANDLE parent;
+  if (destination) {
+    if (!open_download_path(&path, destination))
+      return NULL;
+    parent = parent_handle(&path);
+  } else {
+    wchar_t temp[MAX_PATH];
+    DWORD length = GetTempPathW(_countof(temp), temp);
+    if (!length || length >= _countof(temp))
+      return NULL;
+    parent = CreateFileW(temp, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ |
+                         FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (parent == INVALID_HANDLE_VALUE)
+      return NULL;
+    if (!regular_object(parent, true)) {
+      close_file(parent);
+      return NULL;
+    }
+  }
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  for (unsigned attempt = 0; attempt < 8; ++attempt) {
+    uint64_t nonce;
+    wchar_t name[40];
+    if (BCryptGenRandom(NULL, (PUCHAR)&nonce, sizeof(nonce),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+      break;
+    int length = swprintf(name, _countof(name), L".cdm-response-%016llx",
+                          (unsigned long long)nonce);
+    if (length < 0)
+      break;
+    handle = open_child(parent, name, (size_t)length,
+        GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, 0, FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE);
+    if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_ALREADY_EXISTS)
+      break;
+  }
+  if (destination)
+    close_path(&path);
+  else
+    close_file(parent);
+  if (handle == INVALID_HANDLE_VALUE)
+    return NULL;
+  int fd = _open_osfhandle((intptr_t)handle, _O_RDWR | _O_BINARY | _O_NOINHERIT);
+  if (fd < 0) {
+    close_file(handle);
+    return NULL;
+  }
+  FILE *file = _fdopen(fd, "w+b");
+  if (!file)
+    _close(fd);
+  return file;
+}
+
+const void *file_map_readonly(FILE *file, size_t size) {
+  if (fflush(file) != 0)
+    return NULL;
+  HANDLE mapping = CreateFileMappingW((HANDLE)_get_osfhandle(_fileno(file)),
+                                     NULL, PAGE_READONLY, 0, 0, NULL);
+  if (!mapping)
+    return NULL;
+  const void *data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size);
+  close_file(mapping);
+  return data;
+}
+
+void file_unmap_readonly(const void *data, size_t size) {
+  (void)size;
+  UnmapViewOfFile(data);
+}
+
+FILE *file_download_read_owned(const char *target, const FileIdentity *identity,
+                              uint64_t *size) {
+  if (!identity || !size)
+    return NULL;
+  DownloadPath path = {0};
+  if (!open_download_path(&path, target))
+    return NULL;
+  HANDLE handle = open_output(&path, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN,
+                              FILE_SYNCHRONOUS_IO_NONALERT, identity);
+  close_path(&path);
+  return read_stream(handle, size);
+}
 int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offset) {
   if (offset > INT64_MAX || size > MAXDWORD || size > (uint64_t)INT64_MAX - offset) {
     SetLastError(ERROR_ARITHMETIC_OVERFLOW);
@@ -735,6 +832,14 @@ bool file_download_handle_size(FileHandle file, uint64_t *size) {
     return false;
   *size = (uint64_t)length.QuadPart;
   return true;
+}
+
+bool file_handle_size(FileHandle file, uint64_t *size) {
+  return file_download_handle_size(file, size);
+}
+
+bool file_handle_resize(FileHandle file, uint64_t size) {
+  return media_stage_resize(file, size);
 }
 
 bool file_download_disk_full(void) {
@@ -781,4 +886,439 @@ void file_close(FileHandle file) {
     close_path(&file->path);
     free(file);
   }
+}
+
+struct MediaStage {
+  DownloadPath reservation;
+  HANDLE directory, lock;
+  wchar_t *name;
+  char path[IPC_MAX_PATH_LEN];
+};
+
+static int media_file_error(void) {
+  DWORD error = GetLastError();
+  return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ? -2 : -1;
+}
+
+static MediaStage *media_stage_open_directory(uint32_t job, const char *reservation,
+                                             const FileIdentity *identity,
+                                             bool create) {
+  if (!job || !reservation || !identity) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return NULL;
+  }
+  MediaStage *stage = calloc(1, sizeof(*stage));
+  if (!stage) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+  }
+  stage->directory = stage->lock = INVALID_HANDLE_VALUE;
+  if (!open_download_path(&stage->reservation, reservation)) {
+    free(stage);
+    return NULL;
+  }
+  char name[64];
+  int prefix = snprintf(name, sizeof(name), ".cdm-media-%u-", job);
+  for (size_t i = 0; i < sizeof(identity->id); ++i)
+    snprintf(name + prefix + i * 2, 3, "%02x", (unsigned)identity->id[i]);
+  stage->name = file_wide_path(name);
+  const char *leaf = reservation + strlen(reservation);
+  while (leaf > reservation && leaf[-1] != '\\' && leaf[-1] != '/')
+    --leaf;
+  int length = snprintf(stage->path, sizeof(stage->path), "%.*s%s",
+                        (int)(leaf - reservation), reservation, name);
+  if (stage->name && length > 0 && (size_t)length < sizeof(stage->path)) {
+    if (create) {
+      stage->directory = open_private_directory(parent_handle(&stage->reservation),
+          stage->name, wcslen(stage->name), FILE_LIST_DIRECTORY,
+          FILE_SHARE_READ | FILE_SHARE_WRITE);
+    } else {
+      stage->directory = open_child(parent_handle(&stage->reservation), stage->name,
+          wcslen(stage->name), FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_TRAVERSE | FILE_READ_ATTRIBUTES |
+          READ_CONTROL | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+          FILE_OPEN, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+      if (stage->directory != INVALID_HANDLE_VALUE &&
+          (!regular_object(stage->directory, true) ||
+           !owned_private_directory(stage->directory))) {
+        close_file(stage->directory);
+        stage->directory = INVALID_HANDLE_VALUE;
+        SetLastError(ERROR_ACCESS_DENIED);
+      }
+    }
+    if (stage->directory != INVALID_HANDLE_VALUE) {
+      wchar_t lock_name[] = L".lock";
+      stage->lock = open_child(stage->directory, lock_name, _countof(lock_name) - 1,
+          FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | DELETE | SYNCHRONIZE, 0,
+          FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+      if (stage->lock != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size;
+        if (regular_object(stage->lock, false) && GetFileSizeEx(stage->lock, &size) &&
+            size.QuadPart == 0)
+          return stage;
+        SetLastError(ERROR_FILE_INVALID);
+      }
+    }
+  } else {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+  }
+  media_stage_close(stage);
+  return NULL;
+}
+
+MediaStage *media_stage_reopen(uint32_t job, const char *reservation,
+                             const FileIdentity *identity) {
+  return media_stage_open_directory(job, reservation, identity, true);
+}
+
+MediaStage *media_stage_reopen_existing(uint32_t job, const char *reservation,
+                                        const FileIdentity *identity) {
+  return media_stage_open_directory(job, reservation, identity, false);
+}
+
+MediaStage *media_stage_open(uint32_t job, const char *reservation,
+                             const FileIdentity *identity) {
+  uint64_t size;
+  if (!reservation || !identity ||
+      !file_download_size_owned(reservation, identity, &size))
+    return NULL;
+  if (size != 0) {
+    SetLastError(ERROR_FILE_INVALID);
+    return NULL;
+  }
+  return media_stage_reopen(job, reservation, identity);
+}
+
+void media_stage_close(MediaStage *stage) {
+  if (!stage)
+    return;
+  if (stage->lock != INVALID_HANDLE_VALUE)
+    close_file(stage->lock);
+  if (stage->directory != INVALID_HANDLE_VALUE)
+    close_file(stage->directory);
+  close_path(&stage->reservation);
+  free(stage->name);
+  free(stage);
+}
+
+bool media_stage_discard_empty(MediaStage *stage) {
+  FileIdentity identity;
+  if (!stage || stage->lock == INVALID_HANDLE_VALUE ||
+      !read_identity(stage->directory, &identity) || !delete_open_file(stage->lock))
+    return false;
+  close_file(stage->lock);
+  close_file(stage->directory);
+  stage->lock = stage->directory = INVALID_HANDLE_VALUE;
+  /* A competing opener pins the directory without delete sharing. If one
+   * arrived after we released the lock, let it keep the directory. */
+  HANDLE directory = open_child(parent_handle(&stage->reservation), stage->name,
+      wcslen(stage->name), FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, 0,
+      FILE_OPEN, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  if (directory == INVALID_HANDLE_VALUE)
+    return false;
+  bool removed = regular_object(directory, true) && same_identity(directory, &identity) &&
+                 delete_open_file(directory);
+  close_file(directory);
+  return removed;
+}
+
+bool media_stage_visit(MediaStage *stage, void (*visit)(const char *, void *),
+                       void *context) {
+  union {
+    FILE_ID_BOTH_DIR_INFO entry;
+    unsigned char bytes[8192];
+  } buffer;
+  FILE_INFO_BY_HANDLE_CLASS info = FileIdBothDirectoryRestartInfo;
+  while (GetFileInformationByHandleEx(stage->directory, info,
+                                      buffer.bytes, sizeof(buffer.bytes))) {
+    info = FileIdBothDirectoryInfo;
+    unsigned char *next = buffer.bytes;
+    for (;;) {
+      const FILE_ID_BOTH_DIR_INFO *entry = (const FILE_ID_BOTH_DIR_INFO *)next;
+      size_t length = entry->FileNameLength / sizeof(wchar_t);
+      if (length < MEDIA_STAGE_NAME_MAX) {
+        char name[MEDIA_STAGE_NAME_MAX];
+        size_t i = 0;
+        for (; i < length && entry->FileName[i] < 128; ++i)
+          name[i] = (char)entry->FileName[i];
+        if (i == length) {
+          name[length] = 0;
+          visit(name, context);
+        }
+      }
+      if (!entry->NextEntryOffset)
+        break;
+      next += entry->NextEntryOffset;
+    }
+  }
+  return GetLastError() == ERROR_NO_MORE_FILES;
+}
+
+static HANDLE open_stage_file(MediaStage *stage, const char *name,
+                              ACCESS_MASK access, ULONG share, ULONG disposition,
+                              ULONG options, const FileIdentity *expected) {
+  wchar_t *wide = name ? file_wide_path(name) : NULL;
+  size_t length = wide ? wcslen(wide) : 0;
+  HANDLE file = INVALID_HANDLE_VALUE;
+  if (!stage || !length || strlen(name) >= MEDIA_STAGE_NAME_MAX ||
+      !valid_component(wide, length) || wcspbrk(wide, L"\\/")) {
+    SetLastError(ERROR_INVALID_NAME);
+  } else {
+    file = open_child(stage->directory, wide, length,
+        access | FILE_READ_ATTRIBUTES | SYNCHRONIZE, share, disposition,
+        options | FILE_NON_DIRECTORY_FILE);
+    if (file != INVALID_HANDLE_VALUE &&
+        (!regular_object(file, false) || !same_identity(file, expected))) {
+      close_file(file);
+      file = INVALID_HANDLE_VALUE;
+    }
+  }
+  free(wide);
+  return file;
+}
+
+int media_stage_create(MediaStage *stage, const char *name, FileIdentity *identity) {
+  if (!identity)
+    return -1;
+  HANDLE file = open_stage_file(stage, name, GENERIC_WRITE | DELETE,
+                                0, FILE_CREATE, FILE_SYNCHRONOUS_IO_NONALERT, NULL);
+  if (file == INVALID_HANDLE_VALUE)
+    return media_file_error();
+  bool ok = read_identity(file, identity);
+  if (!ok)
+    delete_open_file(file);
+  close_file(file);
+  return ok ? 0 : -1;
+}
+
+int media_stage_create_recorded(MediaStage *stage, const char *name,
+                                const char *record, const FileIdentity *expected,
+                                FileIdentity *identity) {
+  HANDLE file = open_stage_file(stage, name, GENERIC_WRITE | DELETE, 0,
+                                FILE_CREATE, FILE_SYNCHRONOUS_IO_NONALERT, NULL);
+  if (file == INVALID_HANDLE_VALUE)
+    return media_file_error();
+  FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
+  FileIdentity record_identity;
+  bool ok = SetFileInformationByHandle(file, FileDispositionInfo,
+                                       &disposition, sizeof(disposition)) &&
+            read_identity(file, identity) &&
+            media_stage_write_journal(stage, record, expected,
+                                      identity, sizeof(*identity), &record_identity) == 0;
+  if (ok) {
+    disposition.DeleteFile = FALSE;
+    ok = SetFileInformationByHandle(file, FileDispositionInfo,
+                                     &disposition, sizeof(disposition)) != 0;
+  }
+  if (!ok)
+    (void)delete_open_file(file);
+  close_file(file);
+  return ok ? 0 : -1;
+}
+
+FileHandle media_stage_open_owned(MediaStage *stage, const char *name,
+                                  const FileIdentity *identity) {
+  if (!identity)
+    return INVALID_FILE_HANDLE;
+  FileHandle file = calloc(1, sizeof(*file));
+  if (!file) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return INVALID_FILE_HANDLE;
+  }
+  file->handle = open_stage_file(stage, name, GENERIC_WRITE, FILE_SHARE_READ,
+                                  FILE_OPEN, 0, identity);
+  if (file->handle != INVALID_HANDLE_VALUE)
+    return file;
+  free(file);
+  return INVALID_FILE_HANDLE;
+}
+
+FILE *media_stage_read_owned(MediaStage *stage, const char *name,
+                             const FileIdentity *identity, uint64_t *size) {
+  if (!identity || !size)
+    return NULL;
+  return read_stream(open_stage_file(stage, name, GENERIC_READ, FILE_SHARE_READ,
+                     FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, identity), size);
+}
+
+FILE *media_stage_read_journal(MediaStage *stage, const char *name,
+                               FileIdentity *identity, uint64_t *size) {
+  if (!identity || !size)
+    return NULL;
+  HANDLE file = open_stage_file(stage, name, GENERIC_READ, FILE_SHARE_READ,
+      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL);
+  if (file == INVALID_HANDLE_VALUE)
+    return NULL;
+  if (!read_identity(file, identity)) {
+    close_file(file);
+    return NULL;
+  }
+  return read_stream(file, size);
+}
+
+bool media_stage_resize(FileHandle file, uint64_t size) {
+  if (!file || size > INT64_MAX) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return false;
+  }
+  /* set_length issues a synchronous sparse-file IOCTL. Use an event when
+   * resizing an overlapped writer so sparse allocation finishes first. */
+  if (size) {
+    OVERLAPPED operation = {0};
+    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!operation.hEvent)
+      return false;
+    DWORD transferred;
+    BOOL sparse = DeviceIoControl(file->handle, FSCTL_SET_SPARSE, NULL, 0,
+                                   NULL, 0, &transferred, &operation);
+    if (!sparse && GetLastError() == ERROR_IO_PENDING)
+      sparse = GetOverlappedResult(file->handle, &operation, &transferred, TRUE);
+    close_file(operation.hEvent);
+    if (!sparse)
+      return false;
+  }
+  FILE_END_OF_FILE_INFO end = {.EndOfFile.QuadPart = (LONGLONG)size};
+  return SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end,
+                                    sizeof(end)) != 0;
+}
+
+int media_stage_remove_owned(MediaStage *stage, const char *name,
+                             const FileIdentity *identity) {
+  if (!identity)
+    return -1;
+  HANDLE file = open_stage_file(stage, name, DELETE, 0,
+      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, identity);
+  if (file == INVALID_HANDLE_VALUE)
+    return -1;
+  bool ok = delete_open_file(file);
+  close_file(file);
+  return ok ? 0 : -1;
+}
+
+bool media_stage_file_path(MediaStage *stage, const char *name,
+                           const FileIdentity *identity, char *out, size_t size) {
+  if (!identity || !out || !size)
+    return false;
+  HANDLE file = open_stage_file(stage, name, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, identity);
+  if (file == INVALID_HANDLE_VALUE)
+    return false;
+  close_file(file);
+  int length = snprintf(out, size, "%s\\%s", stage->path, name);
+  return length > 0 && (size_t)length < size && length < IPC_MAX_PATH_LEN;
+}
+
+FileHandle media_stage_guard_tool_file(MediaStage *stage, const char *name,
+                                       const FileIdentity *identity, bool writable) {
+  if (!identity)
+    return INVALID_FILE_HANDLE;
+  FileHandle file = calloc(1, sizeof(*file));
+  if (!file)
+    return INVALID_FILE_HANDLE;
+  file->handle = open_stage_file(stage, name, 0,
+      writable ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ,
+      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, identity);
+  if (file->handle != INVALID_HANDLE_VALUE)
+    return file;
+  free(file);
+  return INVALID_FILE_HANDLE;
+}
+
+int media_stage_write_journal(MediaStage *stage, const char *name,
+                              const FileIdentity *expected, const void *data,
+                              size_t size, FileIdentity *identity) {
+  wchar_t *wide = name ? file_wide_path(name) : NULL;
+  size_t length = wide ? wcslen(wide) : 0;
+  if (!stage || !length || strlen(name) >= MEDIA_STAGE_NAME_MAX ||
+      wcspbrk(wide, L"\\/") || !valid_component(wide, length) ||
+      !identity || size > MAXDWORD || (!data && size)) {
+    free(wide);
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return -1;
+  }
+  HANDLE old = INVALID_HANDLE_VALUE;
+  if (expected) {
+    old = open_stage_file(stage, name, 0, FILE_SHARE_READ,
+                         FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, expected);
+    if (old == INVALID_HANDLE_VALUE) {
+      free(wide);
+      return -1;
+    }
+  }
+  uint64_t nonce;
+  HANDLE temp = INVALID_HANDLE_VALUE;
+  if (BCryptGenRandom(NULL, (PUCHAR)&nonce, sizeof(nonce),
+                       BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+    char temporary[32];
+    snprintf(temporary, sizeof(temporary), ".journal-%016llx",
+             (unsigned long long)nonce);
+    temp = open_stage_file(stage, temporary, GENERIC_WRITE | DELETE, 0,
+                            FILE_CREATE, FILE_SYNCHRONOUS_IO_NONALERT, NULL);
+  }
+  int result = -1;
+  if (temp != INVALID_HANDLE_VALUE) {
+    DWORD written;
+    FileIdentity actual;
+    if (WriteFile(temp, data, (DWORD)size, &written, NULL) && written == size &&
+        FlushFileBuffers(temp) && read_identity(temp, &actual)) {
+      if (rename_child_with_policy(temp, stage->directory, wide, length, expected != NULL)) {
+        *identity = actual;
+        result = 0;
+      } else {
+        result = media_file_error();
+      }
+    }
+    if (result != 0)
+      delete_open_file(temp);
+    close_file(temp);
+  }
+  if (old != INVALID_HANDLE_VALUE)
+    close_file(old);
+  free(wide);
+  return result;
+}
+
+static bool same_stage_parent(MediaStage *stage, const DownloadPath *path) {
+  FileIdentity parent;
+  return read_identity(parent_handle(&stage->reservation), &parent) &&
+         same_identity(parent_handle(path), &parent);
+}
+
+bool media_stage_public_path_allowed(MediaStage *stage, const char *public_path) {
+  DownloadPath path = {0};
+  if (!stage || !open_download_path(&path, public_path))
+    return false;
+  bool same_parent = same_stage_parent(stage, &path);
+  close_path(&path);
+  return same_parent;
+}
+
+int media_stage_move(MediaStage *stage, const char *name, const char *public_path,
+                     const FileIdentity *identity, bool publish) {
+  if (!stage || !name || !identity)
+    return -1;
+  DownloadPath path = {0};
+  if (!open_download_path(&path, public_path))
+    return -1;
+  int result = -1;
+  wchar_t *wide = file_wide_path(name);
+  size_t length = wide ? wcslen(wide) : 0;
+  if (length && strlen(name) < MEDIA_STAGE_NAME_MAX &&
+      !wcspbrk(wide, L"\\/") && valid_component(wide, length) &&
+      same_stage_parent(stage, &path)) {
+    HANDLE file = publish
+        ? open_stage_file(stage, name, DELETE, 0, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT, identity)
+        : open_output(&path, DELETE, 0, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, identity);
+    if (file != INVALID_HANDLE_VALUE) {
+      result = (publish
+          ? rename_child(file, parent_handle(&path), path.leaf, wcslen(path.leaf))
+          : rename_child(file, stage->directory, wide, length)) ? 0 : media_file_error();
+      close_file(file);
+    }
+  } else {
+    SetLastError(ERROR_INVALID_NAME);
+  }
+  free(wide);
+  close_path(&path);
+  return result;
 }

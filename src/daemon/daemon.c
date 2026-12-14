@@ -43,11 +43,11 @@ static bool g_data_dir_migrated = false;
 static bool g_daemon_log_migrated = false;
 static char g_daemon_log_path[1024] = {0};
 static char g_old_daemon_log_path[1024] = {0};
-#ifndef CDM_WINDOWS_LIFECYCLE
-/* Tray callbacks run on a separate GLib thread; the daemon loop owns actions. */
+/* The daemon loop owns actions requested by tray menu callbacks. */
 enum { TRAY_NONE, TRAY_PAUSE_ALL, TRAY_RESUME_ALL, TRAY_QUIT };
 static _Atomic int g_tray_request = TRAY_NONE;
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 /* Update checks are daemon-owned and run on a separate, low-priority thread so
  * a slow feed never blocks scheduler_tick(). */
 static _Atomic bool g_update_stop = false;
@@ -117,6 +117,7 @@ static void stop_update_thread(void) {
   (void)dm_thread_join(&g_update_thread, NULL);
   g_update_thread_started = false;
 }
+#endif
 
 static void request_tray_action(void *user_data) {
   atomic_store(&g_tray_request, (int)(intptr_t)user_data);
@@ -167,7 +168,6 @@ static void apply_tray_bulk_action(bool pause_all) {
   }
 }
 
-#endif
 static void request_shutdown(int sig) {
   (void)sig;
   g_shutdown_requested = 1;
@@ -412,9 +412,10 @@ int run_daemon(void) {
 #endif
 
   config_init(NULL);
-#ifndef CDM_WINDOWS_LIFECYCLE
-  spawn_media_tools_init();
-#endif
+  DownloadManagerConfig media_config;
+  config_get(&media_config);
+  spawn_media_tools_init_with_path(media_config.ffmpeg_path_configured
+                                      ? media_config.ffmpeg_path : NULL);
 
   if (g_daemon_log_migrated)
     LOG_INFO("Migrated daemon log from %s to %s", g_old_daemon_log_path,
@@ -445,9 +446,7 @@ int run_daemon(void) {
   }
 
   curl_global_init(CURL_GLOBAL_DEFAULT);
-#ifndef CDM_WINDOWS_LIFECYCLE
   dm_notify_init();
-#endif
 
   /* Restore any downloads that were in progress before a crash. */
   db_restore_queue();
@@ -475,22 +474,21 @@ int run_daemon(void) {
     active_log = g_daemon_log_path;
   LOG_INFO("Daemon started, listening on socket, logging to %s", active_log);
 
+  bool tray_started = tray_init("folder-download") == 0;
+  if (tray_started) {
+    const TrayMenuItem items[] = {
+        {"Pause all", true, request_tray_action, (void *)(intptr_t)TRAY_PAUSE_ALL},
+        {"Resume all", true, request_tray_action, (void *)(intptr_t)TRAY_RESUME_ALL},
+        {"Quit", true, request_tray_action, (void *)(intptr_t)TRAY_QUIT},
+    };
+    tray_set_menu(items, sizeof(items) / sizeof(items[0]));
+  }
+
   /* Main event loop (tick ≈ 200 ms). */
   int iteration = 0;
-#ifndef CDM_WINDOWS_LIFECYCLE
-  bool tray_started = false;
-#endif
   while (!g_shutdown_requested && !ipc_daemon_shutdown_requested()) {
-#ifndef CDM_WINDOWS_LIFECYCLE
-    if (iteration == 0 && tray_init("folder-download") == 0) {
-      const TrayMenuItem items[] = {
-          {"Pause all", true, request_tray_action, (void *)(intptr_t)TRAY_PAUSE_ALL},
-          {"Resume all", true, request_tray_action, (void *)(intptr_t)TRAY_RESUME_ALL},
-          {"Quit", true, request_tray_action, (void *)(intptr_t)TRAY_QUIT},
-      };
-      tray_set_menu(items, sizeof(items) / sizeof(items[0]));
-      tray_started = true;
-    }
+    if (tray_started)
+      tray_poll();
     int action = atomic_exchange(&g_tray_request, TRAY_NONE);
     if (action == TRAY_QUIT) {
       g_shutdown_requested = 1;
@@ -498,7 +496,6 @@ int run_daemon(void) {
     }
     if (action == TRAY_PAUSE_ALL || action == TRAY_RESUME_ALL)
       apply_tray_bulk_action(action == TRAY_PAUSE_ALL);
-#endif
     if (iteration % 25 == 0) /* roughly every 5 seconds */
       LOG_DEBUG("Daemon heartbeat: iter %d", iteration);
     iteration++;
@@ -516,18 +513,16 @@ int run_daemon(void) {
   }
 
   LOG_INFO("Received shutdown signal, cleaning up");
-#ifndef CDM_WINDOWS_LIFECYCLE
   if (tray_started)
     tray_shutdown();
+#ifndef CDM_WINDOWS_LIFECYCLE
   stop_update_thread();
 #endif
   ipc_server_stop();
   scheduler_shutdown();
   db_close();
   curl_global_cleanup();
-#ifndef CDM_WINDOWS_LIFECYCLE
   dm_notify_shutdown();
-#endif
   log_close();
   ipc_daemon_lock_release(lock_fd);
   return 0;

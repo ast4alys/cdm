@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "file_io.h"
+#include "media_storage.h"
 #include "paths.h"
 
 #include <stdint.h>
@@ -138,6 +139,7 @@ static int test_destination_policy(const wchar_t *root) {
   CHECK(file_preallocate(junction_path, 0) == -1);
   CHECK(file_open_rw(junction_path) == INVALID_FILE_HANDLE);
   CHECK(file_download_remove_owned(junction_path, &(FileIdentity){0}) == -1);
+  CHECK(!media_stage_open(1, junction_path, &child_identity));
 
   CHECK(swprintf(alias, _countof(alias), L"%ls\\alias.bin", root) > 0);
   CHECK(CreateHardLinkW(alias, sentinel, NULL));

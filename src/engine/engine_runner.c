@@ -16,6 +16,8 @@
 #include "../utils/path.h"
 #include "finalize.h"
 #include "hls.h"
+#include "media_assets.h"
+#include "media_publication.h"
 #include "dash.h"
 #include "youtube_download.h"
 #include "segmenter.h"
@@ -342,8 +344,15 @@ static int scan_published_outputs(struct Download *d) {
   dm_mutex_lock(mutex);
   memcpy(primary, d->dest_path, sizeof(primary));
   dm_mutex_unlock(mutex);
+#ifdef _WIN32
+  DbOwnedMedia metadata;
+  bool metadata_failed = db_get_owned_media(d->id, &metadata) != 0;
+  if (!metadata_failed)
+    memcpy(companion, metadata.companion, sizeof(companion));
+#else
   bool metadata_failed = db_get_companion_path(d->id, companion,
                                                 sizeof(companion)) != 0;
+#endif
   if (metadata_failed)
     LOG_ERROR("Download %u: scanner could not load output metadata", d->id);
   char *outputs[] = {primary, companion};
@@ -354,7 +363,8 @@ static int scan_published_outputs(struct Download *d) {
   for (size_t i = 0; i < 2; ++i) {
     if (!outputs[i][0])
       continue;
-    const FileIdentity *expected = i == 0 ? &d->file_identity : NULL;
+    const FileIdentity *expected = i == 0 ? &d->file_identity :
+        metadata.has_companion_identity ? &metadata.companion_identity : NULL;
     held[i] = file_download_guard_output(outputs[i], expected, &identities[i]);
     if (held[i] == INVALID_FILE_HANDLE && !failure) {
       DWORD error = GetLastError();
@@ -368,11 +378,16 @@ static int scan_published_outputs(struct Download *d) {
   }
 #endif
   int result = 0;
+  int scanner_timeout = 120;
+#if defined(_WIN32) && defined(CDM_ENABLE_TEST_FAILPOINTS)
+  if (getenv("CDM_TEST_SHORT_SCANNER_TIMEOUT"))
+    scanner_timeout = 2;
+#endif
   for (size_t i = 0; i < 2 && !failure && result == 0; ++i) {
     if (outputs[i][0])
       result = spawn_scanner(config.scanner_command, config.scanner_args,
                              outputs[i], &d->cancel_requested,
-                             &d->pause_requested, 120);
+                             &d->pause_requested, scanner_timeout);
   }
 #ifdef _WIN32
   bool verified[] = {held[0] != INVALID_FILE_HANDLE, held[1] != INVALID_FILE_HANDLE};
@@ -388,6 +403,10 @@ static int scan_published_outputs(struct Download *d) {
     failure = result == 124 ? "Scanner timed out" :
               result < 0 ? "Scanner could not be started" : "Blocked by scanner";
   LOG_WARN("Download %u: %s (scanner exit %d)", d->id, failure, result);
+#ifdef _WIN32
+  if (d->media_pending_scan && db_record_media_scan_failure(d->id, failure) != 0)
+    LOG_ERROR("Download %u: could not persist media scanner rejection", d->id);
+#endif
 
   for (size_t i = 0; i < 2; ++i) {
     if (!outputs[i][0])
@@ -443,19 +462,60 @@ static int finalize_download(struct Download *d, uint64_t size,
 #endif
 }
 
+#ifdef _WIN32
+static int recover_media_outputs(struct Download *d, bool *handled) {
+  DbOwnedMedia output;
+  int recovered = media_recover_publication(d->id, &output);
+  *handled = recovered != 0;
+  if (recovered == 0)
+    return 0;
+  if (recovered < 0) {
+    queue_manager_set_site_error(d->id, "Cannot recover media publication safely");
+    return -4;
+  }
+  if (d->media_kind == DOWNLOAD_MEDIA_HLS || d->media_kind == DOWNLOAD_MEDIA_DASH) {
+    DbMediaPublication publication;
+    if (db_load_media_publication(d->id, &publication) == 1)
+      media_discard_job_assets(d->id, publication.reservation,
+                               &publication.reservation_identity);
+  }
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  memcpy(d->dest_path, output.path, sizeof(d->dest_path));
+  d->file_identity = output.primary_identity;
+  d->has_file_identity = true;
+  d->media_pending_scan = true;
+  d->total_size = output.size;
+  atomic_store(&d->bytes_downloaded, output.size);
+  dm_mutex_unlock(mutex);
+  if (output.scan_error[0]) {
+    queue_manager_set_site_error(d->id, output.scan_error);
+    return -6;
+  }
+  return scan_published_outputs(d);
+}
+#endif
+
 static int engine_run_download_impl(struct Download *d) {
   atomic_store(&d->finishing, false);
   const RequestOptions *request = d->request;
+  bool youtube = d->media_kind == DOWNLOAD_MEDIA_VIDEO && d->site_format_id[0];
   /* Existing databases may contain jobs from the retired external site tool. */
   if (d->site_grab) return -8;
+#ifdef _WIN32
+  if (d->media_kind != DOWNLOAD_MEDIA_NONE) {
+    bool handled;
+    int result = recover_media_outputs(d, &handled);
+    if (handled)
+      return result;
+  }
+#endif
   if (d->requires_browser_context && (!request || !request->browser_context))
     return -5;
 #ifdef CDM_WINDOWS_LIFECYCLE
-  if (d->media_kind == DOWNLOAD_MEDIA_HLS ||
-      d->media_kind == DOWNLOAD_MEDIA_DASH ||
-      (d->media_kind == DOWNLOAD_MEDIA_VIDEO && d->site_format_id[0]))
-    return -9;
-  if ((d->reserved_file || d->chunk_count > 0) && !d->has_file_identity) {
+  bool adaptive = d->media_kind == DOWNLOAD_MEDIA_HLS ||
+                  d->media_kind == DOWNLOAD_MEDIA_DASH || youtube;
+  if ((adaptive || d->reserved_file || d->chunk_count > 0) && !d->has_file_identity) {
     queue_manager_set_site_error(d->id, "Cannot verify ownership of the partial file");
     return -4;
   }
@@ -467,7 +527,9 @@ static int engine_run_download_impl(struct Download *d) {
                                               : "Cannot verify ownership of the partial file");
     return -4;
   }
-#else
+  if (adaptive && (!d->reserved_file || current_size != 0))
+    return -3;
+#endif
   if (d->media_kind == DOWNLOAD_MEDIA_HLS) {
     int rc = hls_run_download(d);
     return rc == 0 ? scan_published_outputs(d) : rc;
@@ -476,11 +538,12 @@ static int engine_run_download_impl(struct Download *d) {
     int rc = dash_run_download(d);
     return rc == 0 ? scan_published_outputs(d) : rc;
   }
-  if (d->media_kind == DOWNLOAD_MEDIA_VIDEO && d->site_format_id[0]) {
+  if (youtube) {
     int rc = youtube_run_download(d);
     return rc == 0 ? scan_published_outputs(d) : rc;
   }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
   if (d->chunk_count > 0 && access(d->dest_path, F_OK) != 0 &&
       errno == ENOENT) {
     LOG_ERROR("Resume file for download %u is missing: %s", d->id,

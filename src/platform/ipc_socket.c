@@ -11,6 +11,8 @@
 #include "../core/queue_manager.h"
 #include "../engine/dash.h"
 #include "../engine/hls.h"
+#include "../engine/media_assets.h"
+#include "../engine/youtube_download.h"
 #include "../persistence/export.h"
 #include "../persistence/db.h"
 #include "../update/service.h"
@@ -350,7 +352,6 @@ static void browser_expire_offers(void) {
   }
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 static BrowserOfferSlot *browser_find_offer(uint32_t id) {
   for (size_t i = 0; i < MAX_BROWSER_OFFERS; i++)
     if (id && g_browser_offers[i].offer.offer_id == id)
@@ -617,6 +618,10 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
       strncmp(out->url, "https://www.youtube.com/watch?v=", 32) != 0)
     valid = false;
   if (context && context->youtube_height && !*youtube_itag) valid = false;
+#ifdef _WIN32
+  if (valid && context && context->youtube_height)
+    valid = youtube_browser_offer_valid(out->url, *youtube_itag, context);
+#endif
   if (valid && out->filename[0] == '\0')
     path_filename_from_url(out->url, out->filename, sizeof(out->filename));
   if (valid && (strchr(out->filename, '/') || strchr(out->filename, '\\') ||
@@ -627,7 +632,6 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
   return valid;
 }
 
-#endif
 static IpcBrowserProgress browser_progress_snapshot(uint32_t id,
                                                     const char *error) {
   IpcBrowserProgress event = {.download_id = id};
@@ -909,11 +913,6 @@ static bool start_update_check(IpcConnection client_fd, bool force) {
 
 #endif
 static bool queue_ipc_valid(const Queue *queue) {
-#ifdef CDM_WINDOWS_LIFECYCLE
-  if (queue && queue->post_action[0] &&
-      strncmp(queue->post_action, "none", sizeof("none")) != 0)
-    return false;
-#endif
   return queue && queue->priority >= 0 && queue->priority <= 1000 &&
          queue->max_concurrent >= 0 && queue->max_concurrent <= 64 &&
          queue->name[0] && memchr(queue->name, 0, sizeof(queue->name)) &&
@@ -931,6 +930,12 @@ static uint32_t reserve_download(const char *url, const char *dest,
   for (unsigned int attempt = 0; attempt < 1000000; attempt++) {
     if (!path_make_unique(dest, unique_dest, sizeof(unique_dest)))
       break;
+#ifdef _WIN32
+    if ((opts->media_kind == DOWNLOAD_MEDIA_HLS || opts->media_kind == DOWNLOAD_MEDIA_DASH ||
+         (opts->media_kind == DOWNLOAD_MEDIA_VIDEO && opts->site_format_id[0])) &&
+        !media_job_path_allowed(unique_dest, opts->media_kind))
+      break;
+#endif
     id = auto_filename ? queue_manager_add_auto(url, unique_dest, opts)
                        : queue_manager_add(url, unique_dest, opts);
     if (id == 0)
@@ -958,7 +963,7 @@ static uint32_t reserve_download(const char *url, const char *dest,
       if (saved == 0)
         break;
 #ifdef _WIN32
-      (void)queue_manager_remove_owned_output(download);
+      (void)file_download_remove_owned(unique_dest, &download->file_identity);
 #else
       file_remove(unique_dest);
 #endif
@@ -976,7 +981,6 @@ static uint32_t reserve_download(const char *url, const char *dest,
   return id;
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 static bool browser_http_file_offer(const BrowserOfferSlot *slot) {
   return slot->media_kind == IPC_BROWSER_MEDIA_NONE ||
          (slot->media_kind == IPC_BROWSER_MEDIA_VIDEO && !slot->youtube_itag);
@@ -1377,57 +1381,35 @@ static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
   dm_thread_detach(&thread);
 }
 
-#endif
 #ifdef CDM_WINDOWS_LIFECYCLE
 /* Protocol 21 uses several reply layouts. Consume the request and reject it
  * using its original layout, including the zero sentinel for legacy clients. */
 static bool reject_deferred_request(IpcConnection client, const MsgHeader *header) {
   enum {
     REPLY_RESULT, REPLY_JSON, REPLY_ZERO, REPLY_ADD,
-    REPLY_OFFER, REPLY_FORMAT, REPLY_PROGRESS, REPLY_NONE
+    REPLY_OFFER, REPLY_FORMAT
   } reply;
   switch (header->type) {
-  case MSG_BROWSER_CONFIRM:
-  case MSG_BROWSER_KIND_INFO_V1:
   case MSG_BROWSER_SITE_CAPABILITY_V1:
-  case MSG_BROWSER_CONTEXT_INFO_V1:
     reply = REPLY_ZERO;
     break;
-  case MSG_BROWSER_CONFIRM_V2:
-  case MSG_BROWSER_CONFIRM_AUTO_V1:
   case MSG_BROWSER_CONFIRM_SITE_V1:
-  case MSG_BROWSER_CONFIRM_MEDIA_V1:
     reply = REPLY_ADD;
     break;
-  case MSG_BROWSER_OFFER:
-  case MSG_BROWSER_OFFER_V2:
-  case MSG_BROWSER_OFFER_YOUTUBE_V1:
-  case MSG_BROWSER_OFFER_YOUTUBE_V2:
-  case MSG_BROWSER_OFFER_MEDIA_V3:
   case MSG_BROWSER_OFFER_FORMAT_V1:
   case MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1:
-  case MSG_BROWSER_GET_OFFER:
     reply = REPLY_OFFER;
     break;
   case MSG_BROWSER_FORMAT_INFO_V1:
     reply = REPLY_FORMAT;
     break;
-  case MSG_BROWSER_SUBSCRIBE_PROGRESS:
-    reply = REPLY_PROGRESS;
-    break;
-  case MSG_BROWSER_OFFER_SUBSCRIBE_V1:
-    reply = REPLY_NONE;
-    break;
-  case MSG_BROWSER_MEDIA_INFO_V1:
   case MSG_UPDATE_STATUS_V1:
   case MSG_UPDATE_CHECK_V1:
   case MSG_UPDATE_DOWNLOAD_V1:
   case MSG_UPDATE_APPLY_V1:
     reply = REPLY_JSON;
     break;
-  case MSG_BROWSER_DISMISS:
   case MSG_REFRESH_URL:
-  case MSG_REMOVE_DOWNLOAD:
     reply = REPLY_RESULT;
     break;
   default:
@@ -1465,18 +1447,11 @@ static bool reject_deferred_request(IpcConnection client, const MsgHeader *heade
     ipc_write_exact(client, &response, sizeof(response));
     break;
   }
-  case REPLY_PROGRESS: {
-    IpcBrowserProgress response = {.status = "UNSUPPORTED"};
-    ipc_write_exact(client, &response, sizeof(response));
-    break;
-  }
   case REPLY_ZERO: {
     uint32_t unavailable = 0;
     ipc_write_exact(client, &unavailable, sizeof(unavailable));
     break;
   }
-  case REPLY_NONE:
-    break; /* This subscription has no reply. */
   case REPLY_RESULT:
     send_command_result(client, IPC_RESULT_REJECTED);
     break;
@@ -1578,22 +1553,18 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     uint32_t id = 0;
     int found = 0;
     char normalized[IPC_MAX_URL_LEN];
-    bool supported = true;
-#ifdef CDM_WINDOWS_LIFECYCLE
-    supported = opts.media_kind == DOWNLOAD_MEDIA_NONE;
-#endif
-    if (supported && !invalid_queue_id && opts.queue_id) {
+    if (!invalid_queue_id && opts.queue_id) {
       Queue selected;
       invalid_queue_id = queue_get(opts.queue_id, &selected) != 0;
     }
-    if (supported && !invalid_queue_id &&
+    if (!invalid_queue_id &&
         url_normalize(url, normalized, sizeof(normalized)))
       found = db_find_active_by_url(normalized, &id);
     const char *requested = dest;
     char routed[IPC_MAX_PATH_LEN];
     if (auto_directory && !auto_filename)
       invalid_queue_id = true;
-    if (supported && !invalid_queue_id && found == 0 && auto_directory) {
+    if (!invalid_queue_id && found == 0 && auto_directory) {
       const char *filename = path_last_component(dest);
       Category category = {0};
       if (!category_for_filename(filename, &category))
@@ -1606,13 +1577,13 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
           requested = routed;
       }
     }
-    if (supported && !invalid_queue_id && found == 0)
+    if (!invalid_queue_id && found == 0)
       id = reserve_download(url, requested, &opts, auto_filename);
     LOG_INFO("MSG_ADD_DOWNLOAD: queue_manager_add returned id=%u", id);
     if (hdr->type == MSG_ADD_DOWNLOAD_V2 ||
         hdr->type == MSG_ADD_DOWNLOAD_V3) {
       IpcAddResponse response = {
-          .result = !supported || invalid_queue_id || found == 1 ? IPC_RESULT_REJECTED
+          .result = invalid_queue_id || found == 1 ? IPC_RESULT_REJECTED
                                : id ? IPC_RESULT_OK : IPC_RESULT_ERROR,
           .id = id};
       ipc_write_exact(client_fd, &response, sizeof(response));
@@ -1621,7 +1592,6 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     }
     break;
   }
-#ifndef CDM_WINDOWS_LIFECYCLE
   case MSG_BROWSER_OFFER:
   case MSG_BROWSER_OFFER_V2:
   case MSG_BROWSER_OFFER_YOUTUBE_V1:
@@ -1860,7 +1830,6 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     dm_mutex_unlock(&g_client_mutex);
     break;
   }
-#endif
   case MSG_RELOAD_CONFIG:
     config_init(NULL);
     send_command_result(client_fd, IPC_RESULT_OK);
@@ -2056,13 +2025,18 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
         break;
       }
       Download *download = queue_manager_find_by_id(id);
+#ifdef _WIN32
+      int removed = download ? queue_manager_remove_owned_output(download) : -1;
+      if (removed != 0)
+        LOG_WARN("Could not remove owned output for download %u", id);
+#endif
       queue_manager_clear_resume_state(id);
       db_delete_chunks(id);
-      db_update_total_size(id, 0);
 #ifdef _WIN32
-      if (download && queue_manager_remove_owned_output(download) != 0)
-        LOG_WARN("Could not remove owned output for download %u", id);
+      if (removed == 0)
+        db_update_total_size(id, 0);
 #else
+      db_update_total_size(id, 0);
       if (download && download->dest_path[0] != '\0')
         file_remove(download->dest_path);
 #endif
@@ -2072,7 +2046,6 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     send_command_result(client_fd, IPC_RESULT_OK);
     break;
   }
-#ifndef CDM_WINDOWS_LIFECYCLE
   case MSG_REMOVE_DOWNLOAD: {
     uint32_t id = 0;
     uint8_t delete_file = 0;
@@ -2101,7 +2074,6 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
       ipc_broadcast_status(id, "REMOVED", 0.0f);
     break;
   }
-#endif
   case MSG_CATEGORY_LIST_V1: {
     Category *rows = NULL;
     size_t count = 0;
@@ -2338,7 +2310,6 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     }
     break;
   }
-#ifndef CDM_WINDOWS_LIFECYCLE
   case MSG_BROWSER_OFFER_SUBSCRIBE_V1: {
     dm_mutex_lock(&g_client_mutex);
     for (int i = 0; i < g_client_count; i++)
@@ -2349,7 +2320,6 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     dm_mutex_unlock(&g_client_mutex);
     break;
   }
-#endif
   case MSG_SUBSCRIBE:
   case MSG_SUBSCRIBE_V2: {
     dm_mutex_lock(&g_client_mutex);
@@ -2373,17 +2343,18 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
 
 /* Server lifecycle */
 
-static IpcConnection connect_daemon_socket(void) {
+static IpcConnection connect_daemon_socket(uint32_t timeout_ms) {
 #ifdef _WIN32
   IpcWinEndpoint *endpoint = ipc_win_endpoint_create(0);
   if (!endpoint)
     return IPC_INVALID_CONNECTION;
-  IpcConnection connection = ipc_win_pipe_connect(endpoint, 100);
+  IpcConnection connection = ipc_win_pipe_connect(endpoint, timeout_ms);
   DWORD error = GetLastError();
   ipc_win_endpoint_destroy(endpoint);
   SetLastError(error);
   return connection;
 #else
+  (void)timeout_ms;
   char socket_path[1024];
   get_socket_path(socket_path, sizeof(socket_path));
   return ipc_unix_connect(socket_path);
@@ -2391,7 +2362,7 @@ static IpcConnection connect_daemon_socket(void) {
 }
 
 bool ipc_server_is_running(void) {
-  IpcConnection fd = connect_daemon_socket();
+  IpcConnection fd = connect_daemon_socket(100);
   if (!ipc_connection_valid(fd))
     return false;
   ipc_client_disconnect(fd);
@@ -2405,7 +2376,7 @@ int ipc_server_get_pid(IpcProcessId *pid_out) {
   }
   *pid_out = 0;
 #ifdef _WIN32
-  IpcConnection connection = connect_daemon_socket();
+  IpcConnection connection = connect_daemon_socket(100);
   if (!ipc_connection_valid(connection)) {
     DWORD error = GetLastError();
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
@@ -2421,7 +2392,7 @@ int ipc_server_get_pid(IpcProcessId *pid_out) {
   }
   return 1;
 #else
-  int fd = connect_daemon_socket();
+  int fd = connect_daemon_socket(0);
   if (fd < 0)
     return errno == ENOENT || errno == ECONNREFUSED ? 0 : -1;
 #ifdef SO_PEERCRED
@@ -2718,7 +2689,7 @@ void ipc_server_stop(void) {
 /* Client lifecycle */
 
 IpcConnection ipc_client_connect(void) {
-  IpcConnection fd = connect_daemon_socket();
+  IpcConnection fd = connect_daemon_socket(100);
   if (!ipc_connection_valid(fd))
     return IPC_INVALID_CONNECTION;
   LOG_DEBUG("IPC client connected");
@@ -2731,6 +2702,23 @@ void ipc_client_disconnect(IpcConnection fd) {
 #else
   if (fd >= 0)
     close(fd);
+#endif
+}
+
+int ipc_client_try_read(IpcConnection sock, void *buf, size_t len) {
+  if (!ipc_connection_valid(sock))
+    return -1;
+  if (!len)
+    return 0;
+#ifdef _WIN32
+  return ipc_win_pipe_try_read(sock, buf, len);
+#else
+  if (len > IPC_MAX_FRAME_SIZE)
+    len = IPC_MAX_FRAME_SIZE;
+  ssize_t received = recv(sock, buf, len, MSG_DONTWAIT);
+  if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+    return 0;
+  return received > 0 ? (int)received : -1;
 #endif
 }
 
@@ -2850,13 +2838,16 @@ int ipc_send_add_download_v3(IpcConnection sock, const char *url, const char *de
 }
 
 IpcConnection ipc_client_connect_timeout(int timeout_ms) {
+#ifdef _WIN32
+  uint32_t timeout = timeout_ms > 0 ? (uint32_t)timeout_ms : 30000;
+  IpcConnection fd = connect_daemon_socket(timeout);
+  if (ipc_connection_valid(fd))
+    ipc_win_pipe_set_timeout(fd, timeout);
+#else
   IpcConnection fd = ipc_client_connect();
   if (!ipc_connection_valid(fd))
     return IPC_INVALID_CONNECTION;
 
-#ifdef _WIN32
-  ipc_win_pipe_set_timeout(fd, timeout_ms > 0 ? (uint32_t)timeout_ms : 30000);
-#else
   struct timeval tv;
   tv.tv_sec = timeout_ms / 1000;
   tv.tv_usec = (timeout_ms % 1000) * 1000;

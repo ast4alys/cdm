@@ -5,8 +5,17 @@
 
 #include "../utils/log.h"
 
+#include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+static char ffmpeg_executable[4096];
+
+static bool process_interrupted(const _Atomic bool *cancel,
+                                const _Atomic bool *pause) {
+  return (cancel && atomic_load(cancel)) || (pause && atomic_load(pause));
+}
 
 static int split_command(char *text, char *argv[32]) {
   char *read = text;
@@ -63,6 +72,8 @@ static int split_scanner_args(char *text, char *argv[32]) {
 #include <stdlib.h>
 #include <wchar.h>
 #include <windows.h>
+#include <powrprof.h>
+#include <shellapi.h>
 
 void get_self_exe_path(char *buf, size_t buf_size) {
   if (!buf || !buf_size)
@@ -136,87 +147,30 @@ bool spawn_find_in_path(const char *name, char *buf, size_t buf_size) {
   return found;
 }
 
-int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
-  (void)path;
-  (void)timeout_ms;
-  return -1;
-}
-
-int spawn_daemon_detached(const char *exe_path) {
-  if (!exe_path || !*exe_path)
-    return -1;
-  int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, exe_path, -1,
-                                   NULL, 0);
-  if (!length)
-    return -1;
-  size_t command_size = (size_t)length + _countof(L"\"\" daemon") - 1;
-  if (command_size > 32767)
-    return -1;
-  wchar_t *exe = malloc((size_t)length * sizeof(*exe));
-  wchar_t *command = malloc(command_size * sizeof(*command));
-  if (!exe || !command ||
-      !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, exe_path, -1,
-                          exe, length) ||
-      swprintf(command, command_size, L"\"%ls\" daemon", exe) < 0) {
-    free(command);
-    free(exe);
-    return -1;
+static BOOL CALLBACK locate_ffmpeg(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+  (void)once;
+  (void)context;
+  bool found = false;
+  if (parameter) {
+    wchar_t *path = file_wide_path(parameter);
+    if (path && path[0] && path[1] == L':' &&
+        (path[2] == L'\\' || path[2] == L'/'))
+      found = executable_path(path, ffmpeg_executable, sizeof(ffmpeg_executable));
+    free(path);
+  } else {
+    found = spawn_find_in_path("ffmpeg", ffmpeg_executable, sizeof(ffmpeg_executable));
   }
-
-  STARTUPINFOW startup = {.cb = sizeof(startup)};
-  PROCESS_INFORMATION pi;
-  BOOL ok = CreateProcessW(exe, command, NULL, NULL, FALSE,
-                           DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL,
-                           NULL, &startup, &pi);
-  DWORD error = GetLastError();
-  free(command);
-  free(exe);
-  if (!ok) {
-    fprintf(stderr, "CreateProcessW failed: %lu\n", error);
-    return -1;
-  }
-  CloseHandle(pi.hProcess);
-  CloseHandle(pi.hThread);
-  return 0;
+  if (!found)
+    ffmpeg_executable[0] = '\0';
+  return TRUE;
 }
 
-int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
-  STARTUPINFOA si;
-  PROCESS_INFORMATION pi;
-  memset(&si, 0, sizeof(si));
-  si.cb = sizeof(si);
-  memset(&pi, 0, sizeof(pi));
-  char cmdline[1200];
-  snprintf(cmdline, sizeof(cmdline), "\"%s\" --offer %u", gui_path, offer_id);
-  BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
-                           DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-                           NULL, NULL, &si, &pi);
-  if (!ok) return -1;
-  CloseHandle(pi.hProcess);
-  CloseHandle(pi.hThread);
-  return 0;
+void spawn_media_tools_init_with_path(const char *configured_path) {
+  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+  InitOnceExecuteOnce(&once, locate_ffmpeg, (void *)configured_path, NULL);
 }
 
-void spawn_media_tools_init(void) {}
-bool spawn_ffmpeg_available(void) { return false; }
-int spawn_ffmpeg_remux(const char *input, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause,
-                       int timeout_sec) {
-  (void)input; (void)output; (void)cancel; (void)pause; (void)timeout_sec;
-  /* TODO(platform): implement argv-safe ffmpeg spawning and cancellation. */
-  return -1;
-}
-
-int spawn_ffmpeg_merge(const char *video, const char *audio, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause, int timeout_sec) {
- (void)video;(void)audio;(void)output;(void)cancel;(void)pause;(void)timeout_sec;return -1;
-}
-int spawn_ffmpeg_merge_opus(const char *video, const char *audio, const char *output,
-                           const _Atomic bool *cancel, const _Atomic bool *pause, int timeout_sec) {
- (void)video;(void)audio;(void)output;(void)cancel;(void)pause;(void)timeout_sec;return -1;
-}
-
-static wchar_t *quote_scanner_arg(wchar_t *out, const wchar_t *arg) {
+static wchar_t *quote_windows_arg(wchar_t *out, const wchar_t *arg) {
   *out++ = L'"';
   for (;;) {
     size_t slashes = 0;
@@ -236,12 +190,12 @@ static wchar_t *quote_scanner_arg(wchar_t *out, const wchar_t *arg) {
   return out;
 }
 
-static wchar_t *scanner_command_line(char *const argv[], int count) {
+static wchar_t *windows_command_line(const char *const argv[]) {
   wchar_t *line = malloc(32767 * sizeof(*line));
   if (!line)
     return NULL;
   wchar_t *cursor = line;
-  for (int i = 0; i < count; ++i) {
+  for (size_t i = 0; argv[i]; ++i) {
     wchar_t *value = argv[i][0] ? file_wide_path(argv[i]) : NULL;
     size_t length = value ? wcslen(value) : 0;
     if ((argv[i][0] && !value) ||
@@ -252,53 +206,66 @@ static wchar_t *scanner_command_line(char *const argv[], int count) {
     }
     if (i)
       *cursor++ = L' ';
-    cursor = quote_scanner_arg(cursor, value ? value : L"");
+    cursor = quote_windows_arg(cursor, value ? value : L"");
     free(value);
   }
   *cursor = L'\0';
   return line;
 }
 
-static bool scanner_interrupted(const _Atomic bool *cancel, const _Atomic bool *pause) {
-  return (cancel && atomic_load(cancel)) || (pause && atomic_load(pause));
-}
-
-static bool start_scanner(const wchar_t *exe, wchar_t *line,
-                          PROCESS_INFORMATION *process) {
+static DWORD start_process_with_handles(const wchar_t *exe, wchar_t *line,
+                                        DWORD flags, HANDLE output,
+                                        HANDLE ready, wchar_t *environment,
+                                        PROCESS_INFORMATION *process) {
   SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
   HANDLE null_io = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (null_io == INVALID_HANDLE_VALUE)
-    return false;
+    return GetLastError();
   SIZE_T size = 0;
   InitializeProcThreadAttributeList(NULL, 1, 0, &size);
   LPPROC_THREAD_ATTRIBUTE_LIST attributes = size ? malloc(size) : NULL;
   bool initialized = attributes &&
                      InitializeProcThreadAttributeList(attributes, 1, 0, &size);
-  bool started = false;
+  DWORD error = ERROR_NOT_ENOUGH_MEMORY;
+  if (attributes && !initialized)
+    error = GetLastError();
+  HANDLE handles[3] = {null_io};
+  size_t handle_count = 1;
+  if (output) handles[handle_count++] = output;
+  if (ready) handles[handle_count++] = ready;
   if (initialized && UpdateProcThreadAttribute(attributes, 0,
-          PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &null_io, sizeof(null_io), NULL, NULL)) {
+          PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
+          handle_count * sizeof(handles[0]), NULL, NULL)) {
     STARTUPINFOEXW startup = {
         .StartupInfo = {.cb = sizeof(startup), .dwFlags = STARTF_USESTDHANDLES,
-                        .hStdInput = null_io, .hStdOutput = null_io, .hStdError = null_io},
+                        .hStdInput = null_io, .hStdOutput = output ? output : null_io,
+                        .hStdError = null_io},
         .lpAttributeList = attributes,
     };
-    started = CreateProcessW(exe, line, NULL, NULL, TRUE,
-        CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-        NULL, NULL, &startup.StartupInfo, process) != 0;
+    error = CreateProcessW(exe, line, NULL, NULL, TRUE,
+        flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+        environment, NULL, &startup.StartupInfo,
+        process) ? ERROR_SUCCESS : GetLastError();
+  } else if (initialized) {
+    error = GetLastError();
   }
   if (initialized)
     DeleteProcThreadAttributeList(attributes);
   free(attributes);
   CloseHandle(null_io);
-  return started;
+  return error;
 }
 
-static bool stop_scanner_job(HANDLE job) {
-  if (!TerminateJobObject(job, 1))
-    return false;
+static DWORD start_process(const wchar_t *exe, wchar_t *line, DWORD flags,
+                           PROCESS_INFORMATION *process) {
+  return start_process_with_handles(exe, line, flags, NULL, NULL, NULL, process);
+}
+
+static bool stop_process_job(HANDLE job) {
   ULONGLONG start = GetTickCount64();
+  bool terminated = false;
   do {
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION counts;
     if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
@@ -306,17 +273,227 @@ static bool stop_scanner_job(HANDLE job) {
       return false;
     if (counts.ActiveProcesses == 0)
       return true;
+    if (!terminated) {
+      if (!TerminateJobObject(job, 1))
+        return false;
+      terminated = true;
+    }
     Sleep(20);
   } while (GetTickCount64() - start < 2000);
   return false;
 }
 
-static int wait_for_scanner(HANDLE process, const _Atomic bool *cancel,
+static bool job_kill_on_close(HANDLE job, bool enabled) {
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+  if (enabled)
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  return SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                 &limits, sizeof(limits)) != 0;
+}
+
+static bool absolute_windows_path(const wchar_t *path) {
+  return (path[0] == L'\\' && path[1] == L'\\') ||
+         (path[0] == L'/' && path[1] == L'/') ||
+         (path[0] && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/'));
+}
+
+static bool start_gui_job(const char *const argv[], HANDLE job, DWORD flags,
+                          HANDLE output, HANDLE ready, wchar_t *environment,
+                          PROCESS_INFORMATION *process) {
+  wchar_t *exe = file_wide_path(argv[0]);
+  wchar_t *line = windows_command_line(argv);
+  bool started = exe && absolute_windows_path(exe) && line && job &&
+      job_kill_on_close(job, true) &&
+      start_process_with_handles(exe, line, flags | CREATE_SUSPENDED, output,
+                                 ready, environment, process) == ERROR_SUCCESS;
+  free(line);
+  free(exe);
+  if (!started)
+    return false;
+  if (AssignProcessToJobObject(job, process->hProcess) &&
+      ResumeThread(process->hThread) != (DWORD)-1) {
+    CloseHandle(process->hThread);
+    return true;
+  }
+  TerminateProcess(process->hProcess, 1);
+  CloseHandle(process->hThread);
+  CloseHandle(process->hProcess);
+  return false;
+}
+
+bool spawn_find_gui(char *out, size_t size) {
+  wchar_t path[4096];
+  DWORD length = GetEnvironmentVariableW(L"CDM_GUI_BINARY", path, _countof(path));
+  if (length)
+    return length < _countof(path) && absolute_windows_path(path) &&
+           executable_path(path, out, size);
+  length = GetModuleFileNameW(NULL, path, _countof(path));
+  if (!length || length >= _countof(path))
+    return false;
+  wchar_t *slash = wcsrchr(path, L'\\');
+  const wchar_t sibling[] = L"cdm-gui.exe";
+  if (!slash || (size_t)(slash + 1 - path) + _countof(sibling) > _countof(path))
+    return false;
+  wcscpy(slash + 1, sibling);
+  return executable_path(path, out, size);
+}
+
+static int launch_detached(const char *const argv[]) {
+  wchar_t *exe = file_wide_path(argv[0]);
+  wchar_t *line = windows_command_line(argv);
+  PROCESS_INFORMATION process;
+  bool started = exe && absolute_windows_path(exe) && line &&
+      start_process(exe, line, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                    &process) == ERROR_SUCCESS;
+  free(line);
+  free(exe);
+  if (!started)
+    return -1;
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  return 0;
+}
+
+int spawn_gui_detached(const char *path) {
+  const char *argv[] = {path, NULL};
+  return path && *path ? launch_detached(argv) : -1;
+}
+
+int spawn_daemon_detached(const char *path) {
+  const char *argv[] = {path, "daemon", NULL};
+  return path && *path ? launch_detached(argv) : -1;
+}
+
+static int parse_probe_version(const unsigned char *bytes, size_t used) {
+  unsigned int version = 0;
+  size_t offset = 0;
+  while (offset < used && bytes[offset] >= '0' && bytes[offset] <= '9') {
+    version = version * 10 + bytes[offset++] - '0';
+    if (version > UINT16_MAX) return -1;
+  }
+  while (offset < used && isspace(bytes[offset])) ++offset;
+  return version && offset == used ? (int)version : -1;
+}
+
+static int capture_probe_version(HANDLE output, HANDLE process, ULONGLONG deadline) {
+  unsigned char bytes[64];
+  size_t used = 0;
+  for (;;) {
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline) return -1;
+    DWORD state = WaitForSingleObject(process, 0);
+    if (state != WAIT_OBJECT_0 && state != WAIT_TIMEOUT) return -1;
+    DWORD available = 0;
+    if (!PeekNamedPipe(output, NULL, 0, NULL, &available, NULL) &&
+        GetLastError() != ERROR_BROKEN_PIPE)
+      return -1;
+    if (available) {
+      DWORD received;
+      if (available > sizeof(bytes) - used ||
+          !ReadFile(output, bytes + used, available, &received, NULL))
+        return -1;
+      used += received;
+    }
+    if (state == WAIT_OBJECT_0) {
+      DWORD exit_code;
+      return GetExitCodeProcess(process, &exit_code) && exit_code == 0
+                 ? parse_probe_version(bytes, used) : -1;
+    }
+    DWORD remaining = (DWORD)(deadline - now);
+    WaitForSingleObject(process, remaining < 10 ? remaining : 10);
+  }
+}
+
+int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
+  if (!path || !*path) return -1;
+  ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 1500);
+  SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
+  HANDLE output, writer;
+  if (!CreatePipe(&output, &writer, &inheritable, 0)) return -1;
+  HANDLE job = CreateJobObjectW(NULL, NULL);
+  PROCESS_INFORMATION process;
+  const char *argv[] = {path, "--ipc-version", NULL};
+  bool started = SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0) &&
+      start_gui_job(argv, job, CREATE_NO_WINDOW, writer, NULL, NULL, &process);
+  CloseHandle(writer);
+  int version = started ? capture_probe_version(output, process.hProcess, deadline) : -1;
+  if (job) CloseHandle(job);
+  if (started) CloseHandle(process.hProcess);
+  CloseHandle(output);
+  return version;
+}
+
+static wchar_t *ready_environment(HANDLE ready) {
+  const wchar_t key[] = L"CDM_BROWSER_READY_HANDLE=";
+  wchar_t entry[64];
+  if (swprintf(entry, _countof(entry), L"%ls%llu", key,
+               (unsigned long long)(uintptr_t)ready) < 0)
+    return NULL;
+  wchar_t *original = GetEnvironmentStringsW();
+  if (!original) return NULL;
+  const wchar_t *end = original;
+  while (*end) end += wcslen(end) + 1;
+  size_t entry_size = wcslen(entry) + 1;
+  wchar_t *block = malloc(((size_t)(end - original) + entry_size + 1) * sizeof(*block));
+  if (block) {
+    wchar_t *out = block;
+    bool inserted = false;
+    for (const wchar_t *var = original; *var; var += wcslen(var) + 1) {
+      if (_wcsnicmp(var, key, _countof(key) - 1) == 0) continue;
+      if (!inserted && _wcsicmp(entry, var) < 0) {
+        memcpy(out, entry, entry_size * sizeof(*out));
+        out += entry_size;
+        inserted = true;
+      }
+      size_t count = wcslen(var) + 1;
+      memcpy(out, var, count * sizeof(*out));
+      out += count;
+    }
+    if (!inserted) {
+      memcpy(out, entry, entry_size * sizeof(*out));
+      out += entry_size;
+    }
+    *out = L'\0';
+  }
+  FreeEnvironmentStringsW(original);
+  return block;
+}
+
+int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
+  if (!gui_path || !*gui_path) return -1;
+  SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
+  HANDLE ready = CreateEventW(&inheritable, TRUE, FALSE, NULL);
+  if (!ready) return -1;
+  wchar_t *environment = ready_environment(ready);
+  HANDLE job = CreateJobObjectW(NULL, NULL);
+  char id[16];
+  snprintf(id, sizeof(id), "%u", offer_id);
+  const char *argv[] = {gui_path, "--offer", id, NULL};
+  PROCESS_INFORMATION process;
+  int result = -1;
+  if (environment && start_gui_job(argv, job,
+          DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, ready, environment, &process)) {
+    HANDLE signals[] = {ready, process.hProcess};
+    if (WaitForMultipleObjects(2, signals, FALSE, 5000) == WAIT_OBJECT_0 &&
+        job_kill_on_close(job, false)) {
+      result = 0;
+    } else if (!stop_process_job(job)) {
+      LOG_WARN("Could not confirm browser popup process tree exited");
+    }
+    CloseHandle(process.hProcess);
+  }
+  if (job) CloseHandle(job);
+  CloseHandle(ready);
+  free(environment);
+  return result;
+}
+
+static int wait_for_process(HANDLE process, const _Atomic bool *cancel,
                             const _Atomic bool *pause, int timeout_sec) {
   ULONGLONG limit = (ULONGLONG)timeout_sec * 1000;
   ULONGLONG start = GetTickCount64();
   for (;;) {
-    if (scanner_interrupted(cancel, pause))
+    if (process_interrupted(cancel, pause))
       return -2;
     ULONGLONG elapsed = GetTickCount64() - start;
     if (elapsed >= limit)
@@ -334,25 +511,12 @@ static int wait_for_scanner(HANDLE process, const _Atomic bool *cancel,
   }
 }
 
-int spawn_scanner(const char *command, const char *scanner_args,
-                  const char *file_path, const _Atomic bool *cancel,
-                  const _Atomic bool *pause, int timeout_sec) {
-  if (!command || !*command || !scanner_args || !file_path || !*file_path ||
-      timeout_sec < 1 || strlen(scanner_args) >= 2048)
-    return -1;
-  if (scanner_interrupted(cancel, pause))
+static int run_process(const char *const argv[], const _Atomic bool *cancel,
+                       const _Atomic bool *pause, int timeout_sec) {
+  if (process_interrupted(cancel, pause))
     return -2;
-  char executable[4096], args[2048];
-  if (!spawn_find_in_path(command, executable, sizeof(executable)))
-    return -1;
-  memcpy(args, scanner_args, strlen(scanner_args) + 1);
-  char *argv[32] = {executable};
-  int count = split_scanner_args(args, argv);
-  if (count < 0)
-    return -1;
-  argv[count + 1] = (char *)file_path;
-  wchar_t *exe = file_wide_path(executable);
-  wchar_t *line = scanner_command_line(argv, count + 2);
+  wchar_t *exe = file_wide_path(argv[0]);
+  wchar_t *line = windows_command_line(argv);
   HANDLE job = CreateJobObjectW(NULL, NULL);
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
   limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -361,16 +525,22 @@ int spawn_scanner(const char *command, const char *scanner_args,
   if (exe && line && job &&
       SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
                               sizeof(limits)) &&
-      start_scanner(exe, line, &process)) {
+      start_process(exe, line, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                    &process) == ERROR_SUCCESS) {
     if (AssignProcessToJobObject(job, process.hProcess)) {
-      if (ResumeThread(process.hThread) != (DWORD)-1)
-        result = wait_for_scanner(process.hProcess, cancel, pause, timeout_sec);
-      if (!stop_scanner_job(job) && result == 0)
-        result = -1;
+      if (process_interrupted(cancel, pause))
+        result = -2;
+      else if (ResumeThread(process.hThread) != (DWORD)-1)
+        result = wait_for_process(process.hProcess, cancel, pause, timeout_sec);
+      if (!stop_process_job(job)) {
+        LOG_WARN("Could not confirm external tool process tree exited");
+        result = SPAWN_FFMPEG_CLEANUP_FAILED;
+      }
     } else {
       /* The unassigned process has never executed user code. */
       TerminateProcess(process.hProcess, 1);
-      WaitForSingleObject(process.hProcess, 2000);
+      if (WaitForSingleObject(process.hProcess, 2000) != WAIT_OBJECT_0)
+        LOG_WARN("Could not confirm suspended external tool process exited");
     }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
@@ -382,11 +552,140 @@ int spawn_scanner(const char *command, const char *scanner_args,
   return result;
 }
 
+int spawn_scanner(const char *command, const char *scanner_args,
+                  const char *file_path, const _Atomic bool *cancel,
+                  const _Atomic bool *pause, int timeout_sec) {
+  if (!command || !*command || !scanner_args || !file_path || !*file_path ||
+      timeout_sec < 1 || strlen(scanner_args) >= 2048)
+    return -1;
+  if (process_interrupted(cancel, pause))
+    return -2;
+  char executable[4096], args[2048];
+  if (!spawn_find_in_path(command, executable, sizeof(executable)))
+    return -1;
+  memcpy(args, scanner_args, strlen(scanner_args) + 1);
+  char *parts[32] = {executable};
+  int count = split_scanner_args(args, parts);
+  if (count < 0)
+    return -1;
+  const char *argv[32] = {0};
+  for (int i = 0; i <= count; ++i) argv[i] = parts[i];
+  argv[count + 1] = file_path;
+  int result = run_process(argv, cancel, pause, timeout_sec);
+  return result == SPAWN_FFMPEG_CLEANUP_FAILED ? -1 : result;
+}
+
+static DWORD start_queue_command(const char *argument) {
+  char command[512], executable[4096];
+  const char *argv[32] = {0};
+  if (!argument || strlen(argument) >= sizeof(command))
+    return ERROR_INVALID_PARAMETER;
+  argument += strspn(argument, " \t");
+  if (!*argument)
+    return ERROR_INVALID_PARAMETER;
+
+  wchar_t *wide = file_wide_path(argument);
+  if (!wide)
+    return ERROR_INVALID_PARAMETER;
+  int count = 0;
+  wchar_t **parts = CommandLineToArgvW(wide, &count);
+  free(wide);
+  if (!parts)
+    return ERROR_INVALID_PARAMETER;
+
+  DWORD error = ERROR_INVALID_PARAMETER;
+  if (count > 0 && count < (int)_countof(argv) && parts[0][0]) {
+    size_t used = 0;
+    for (int i = 0; i < count; ++i) {
+      if (used == sizeof(command))
+        goto done;
+      int written = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, parts[i], -1,
+                                       command + used, (int)(sizeof(command) - used),
+                                       NULL, NULL);
+      if (!written)
+        goto done;
+      argv[i] = command + used;
+      used += (size_t)written;
+    }
+    if (!spawn_find_in_path(argv[0], executable, sizeof(executable))) {
+      error = ERROR_FILE_NOT_FOUND;
+      goto done;
+    }
+    argv[0] = executable;
+    wchar_t *exe = file_wide_path(executable);
+    wchar_t *line = windows_command_line(argv);
+    if (exe && line) {
+      PROCESS_INFORMATION process;
+      error = start_process(exe, line, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                            &process);
+      if (error == ERROR_SUCCESS) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+      }
+    }
+    free(line);
+    free(exe);
+  }
+done:
+  LocalFree(parts);
+  return error;
+}
+
+static DWORD request_power_action(bool power_off) {
+#ifdef CDM_ENABLE_TEST_FAILPOINTS
+  if (getenv("CDM_TEST_DENY_POWER_ACTIONS"))
+    return ERROR_ACCESS_DENIED;
+#endif
+  LUID shutdown_privilege;
+  if (!LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &shutdown_privilege))
+    return GetLastError();
+  HANDLE token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+    return GetLastError();
+
+  TOKEN_PRIVILEGES enabled = {1, {{shutdown_privilege, SE_PRIVILEGE_ENABLED}}};
+  TOKEN_PRIVILEGES previous = {0};
+  DWORD previous_size;
+  BOOL adjusted = AdjustTokenPrivileges(token, FALSE, &enabled, sizeof(previous),
+                                        &previous, &previous_size);
+  DWORD error = GetLastError();
+  if (!adjusted && error == ERROR_SUCCESS)
+    error = ERROR_GEN_FAILURE;
+  if (adjusted && error == ERROR_SUCCESS) {
+    SetLastError(ERROR_SUCCESS);
+    BOOL requested = power_off
+        ? ExitWindowsEx(EWX_POWEROFF, SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_FLAG_PLANNED)
+        : SetSuspendState(FALSE, FALSE, FALSE);
+    if (!requested) {
+      error = GetLastError();
+      if (error == ERROR_SUCCESS)
+        error = ERROR_GEN_FAILURE;
+    }
+  }
+  if (adjusted && previous.PrivilegeCount) {
+    BOOL restored = AdjustTokenPrivileges(token, FALSE, &previous, 0, NULL, NULL);
+    DWORD restore_error = GetLastError();
+    if (!restored && restore_error == ERROR_SUCCESS)
+      restore_error = ERROR_GEN_FAILURE;
+    if (restore_error != ERROR_SUCCESS) {
+      LOG_ERROR("Could not restore the Windows shutdown privilege (error %lu)", restore_error);
+      if (error == ERROR_SUCCESS)
+        error = restore_error;
+    }
+  }
+  CloseHandle(token);
+  return error;
+}
+
 int spawn_post_action(const char *action, const char *argument) {
-  (void)action;
-  (void)argument;
-  /* TODO(platform): use a safely quoted CreateProcess argv on Windows. */
-  return -1;
+  DWORD error = ERROR_INVALID_PARAMETER;
+  if (action && strcmp(action, "command") == 0)
+    error = start_queue_command(argument);
+  else if (action && strcmp(action, "shutdown") == 0)
+    error = request_power_action(true);
+  else if (action && strcmp(action, "sleep") == 0)
+    error = request_power_action(false);
+  return error <= INT_MAX ? (int)error : ERROR_GEN_FAILURE;
 }
 
 #else /* Linux / macOS */
@@ -677,20 +976,23 @@ int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
   return ready == 1 && marker == 'R' ? 0 : -1;
 }
 
-/* Presence is immutable after call_once; no mutable path lookup during jobs. */
 #include <spawn.h>
 #include <sys/stat.h>
 #include <signal.h>
 #include <time.h>
-#include <threads.h>
 #include <limits.h>
 #include <stdint.h>
 #include "thread.h"
 extern char **environ;
-static once_flag ffmpeg_once = ONCE_FLAG_INIT;
-static char ffmpeg_executable[1024];
 
-static void locate_ffmpeg(void) {
+static void locate_ffmpeg(const char *configured_path) {
+  if (configured_path) {
+    char resolved[PATH_MAX];
+    if (configured_path[0] == '/' && realpath(configured_path, resolved) &&
+        executable_file(resolved) && strlen(resolved) < sizeof(ffmpeg_executable))
+      strcpy(ffmpeg_executable, resolved);
+    return;
+  }
   const char *path = getenv("PATH");
   if (!path) return;
   for (const char *start = path;;) {
@@ -701,10 +1003,9 @@ static void locate_ffmpeg(void) {
     if (length < sizeof(candidate))
       n = length ? snprintf(candidate, sizeof(candidate), "%.*s/ffmpeg", (int)length, start)
                  : snprintf(candidate, sizeof(candidate), "./ffmpeg");
-    struct stat st;
     if (length < sizeof(candidate) && n >= 0 && (size_t)n < sizeof(candidate) &&
-        realpath(candidate, resolved) && strlen(resolved) < sizeof(ffmpeg_executable) &&
-        stat(resolved, &st) == 0 && S_ISREG(st.st_mode) && access(resolved, X_OK) == 0) {
+        realpath(candidate, resolved) && executable_file(resolved) &&
+        strlen(resolved) < sizeof(candidate)) {
       strcpy(ffmpeg_executable, resolved); return;
     }
     if (!end) break;
@@ -712,13 +1013,15 @@ static void locate_ffmpeg(void) {
   }
 }
 
-void spawn_media_tools_init(void) { call_once(&ffmpeg_once, locate_ffmpeg); }
-bool spawn_ffmpeg_available(void) {
-  spawn_media_tools_init(); return ffmpeg_executable[0] != '\0';
-}
-
-static bool remux_interrupted(const _Atomic bool *cancel, const _Atomic bool *pause) {
-  return (cancel && atomic_load(cancel)) || (pause && atomic_load(pause));
+void spawn_media_tools_init_with_path(const char *configured_path) {
+  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  static bool initialized;
+  pthread_mutex_lock(&mutex);
+  if (!initialized) {
+    locate_ffmpeg(configured_path);
+    initialized = true;
+  }
+  pthread_mutex_unlock(&mutex);
 }
 
 static uint64_t monotonic_ms(void) {
@@ -733,7 +1036,7 @@ int spawn_scanner(const char *command, const char *scanner_args,
   if (!command || !*command || !scanner_args || !file_path || !*file_path ||
       timeout_sec < 1)
     return -1;
-  if (remux_interrupted(cancel, pause))
+  if (process_interrupted(cancel, pause))
     return -2;
   if (strlen(scanner_args) >= 2048)
     return -1;
@@ -771,7 +1074,7 @@ int spawn_scanner(const char *command, const char *scanner_args,
       continue;
     if (got < 0)
       return -1;
-    bool interrupted = remux_interrupted(cancel, pause);
+    bool interrupted = process_interrupted(cancel, pause);
     uint64_t now = monotonic_ms();
     if (interrupted || !start || !now || now - start >= (uint64_t)timeout_sec * 1000) {
       int result = interrupted ? -2 : 124;
@@ -790,33 +1093,15 @@ int spawn_scanner(const char *command, const char *scanner_args,
   }
 }
 
-static int run_ffmpeg(const char *input, const char *audio, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause,
-                       int timeout_sec, bool transcode_audio) {
-  if (!input || !output || timeout_sec < 1 || !spawn_ffmpeg_available()) return -1;
-  if (remux_interrupted(cancel, pause)) return -2;
-  char *argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
-      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
-      "-i", (char *)input, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-f", "mp4",
-      (char *)output, NULL};
-  char *merge_argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
-      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
-      "-i", (char *)input, "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3,matroska,webm,opus",
-      "-i", (char *)audio, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-f", "mp4", (char *)output, NULL};
-  char *opus_argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
-      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
-      "-i", (char *)input, "-protocol_whitelist", "file,pipe", "-format_whitelist", "matroska,webm,opus",
-      "-i", (char *)audio, "-map", "0:v:0", "-map", "1:a:0",
-      "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-f", "mp4",
-      (char *)output, NULL};
-  char **chosen_argv = audio ? (transcode_audio ? opus_argv : merge_argv) : argv;
+static int run_process(char *const argv[], const _Atomic bool *cancel,
+                       const _Atomic bool *pause, int timeout_sec) {
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions) != 0) return -1;
   int error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
   if (!error) error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
   if (!error) error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
   pid_t pid = -1;
-  if (!error) error = posix_spawn(&pid, ffmpeg_executable, &actions, NULL, chosen_argv, environ);
+  if (!error) error = posix_spawn(&pid, argv[0], &actions, NULL, argv, environ);
   posix_spawn_file_actions_destroy(&actions);
   if (error) return -1;
   uint64_t start = monotonic_ms();
@@ -826,7 +1111,7 @@ static int run_ffmpeg(const char *input, const char *audio, const char *output,
     if (got == pid) break;
     if (got < 0 && errno == EINTR) continue;
     if (got < 0) { result = -1; break; }
-    bool interrupted = remux_interrupted(cancel, pause);
+    bool interrupted = process_interrupted(cancel, pause);
     if (interrupted || !start || monotonic_ms() - start >= (uint64_t)timeout_sec * 1000) {
       result = interrupted ? -2 : 124;
       kill(pid, SIGTERM);
@@ -845,6 +1130,49 @@ static int run_ffmpeg(const char *input, const char *audio, const char *output,
   return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 }
 
+#endif
+
+void spawn_media_tools_init(void) {
+  spawn_media_tools_init_with_path(NULL);
+}
+
+bool spawn_ffmpeg_available(void) {
+  spawn_media_tools_init();
+  return ffmpeg_executable[0] != '\0';
+}
+
+static int run_ffmpeg(const char *input, const char *audio, const char *output,
+                       const _Atomic bool *cancel, const _Atomic bool *pause,
+                       int timeout_sec, bool transcode_audio) {
+  if (!input || !*input || !output || !*output || timeout_sec < 1 ||
+      !spawn_ffmpeg_available())
+    return -1;
+  if (process_interrupted(cancel, pause))
+    return -2;
+  char *argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
+      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
+      "-i", (char *)input, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-f", "mp4",
+      (char *)output, NULL};
+  char *merge_argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
+      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
+      "-i", (char *)input, "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3,matroska,webm,opus",
+      "-i", (char *)audio, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-f", "mp4", (char *)output, NULL};
+  char *opus_argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
+      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
+      "-i", (char *)input, "-protocol_whitelist", "file,pipe", "-format_whitelist", "matroska,webm,opus",
+      "-i", (char *)audio, "-map", "0:v:0", "-map", "1:a:0",
+      "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-f", "mp4",
+      (char *)output, NULL};
+  char **chosen_argv = audio ? (transcode_audio ? opus_argv : merge_argv) : argv;
+#ifdef _WIN32
+  const char *arguments[_countof(opus_argv)] = {0};
+  for (size_t i = 0; chosen_argv[i]; ++i) arguments[i] = chosen_argv[i];
+  return run_process(arguments, cancel, pause, timeout_sec);
+#else
+  return run_process(chosen_argv, cancel, pause, timeout_sec);
+#endif
+}
+
 int spawn_ffmpeg_remux(const char *input, const char *output,
                        const _Atomic bool *cancel, const _Atomic bool *pause, int timeout_sec) {
   return run_ffmpeg(input, NULL, output, cancel, pause, timeout_sec, false);
@@ -859,5 +1187,3 @@ int spawn_ffmpeg_merge_opus(const char *video, const char *audio, const char *ou
   if (!audio || !*audio) return -1;
   return run_ffmpeg(video, audio, output, cancel, pause, timeout_sec, true);
 }
-
-#endif

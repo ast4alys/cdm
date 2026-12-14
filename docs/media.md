@@ -23,6 +23,12 @@ keeps non-secret format metadata and requests fresh playback authorization on
 demand instead of silently dropping adaptive qualities. Paused playback may
 require the user to resume and retry. Live/protected video is unsupported.
 
+On Windows, the daemon can run adaptive YouTube jobs from IPC offers. After a
+daemon restart, unfinished transfers that require browser context stay paused until
+a fresh offer supplies it. The daemon starts the tracks over and scans the
+published output, including any separate audio file, before reporting completion.
+Live browser handoff on Windows is a Phase 6 verification item.
+
 Other supported sites use the same in-player control. Direct files show
 **Original quality** (including ordinary MP4/WebM byte-range playback). HLS/DASH
 keep **Automatic quality** as the default and, when a bounded manifest probe
@@ -57,18 +63,36 @@ HLS and DASH accept bounded 1 MiB manifests and at most 4096 segments per
 track. HLS uses OpenSSL Crypto for AES-128 CBC; DASH parses XML with libxml2
 without entity or network loading. Unsupported layouts return errors.
 
-HLS keeps private `.hlsparts` assets and `.hlsstate` metadata beside the
-reserved destination. DASH uses `.dashparts` and reuses the HLS asset
-downloader per track. Resume state identifies manifest layout and saved
-validators/hashes; missing or changed validators trigger another asset download.
-Browser context is memory-only and is lost on daemon restart.
+On Linux, HLS keeps private `.hlsparts` assets and `.hlsstate` metadata beside
+the reserved destination. DASH uses `.dashparts`. On Windows, both engines use
+a private NTFS stage tied to the job and reservation. DASH shares the HLS asset
+downloader across platforms and keeps separate resume state for each track.
+The resume journal tracks manifest layout, validators and SHA-256 digests.
+Missing or changed validators and damaged assets trigger another download.
+Browser context lives in memory and is lost on daemon restart.
 
 After a complete HLS transfer, cdm tries a fixed-argument `ffmpeg -c copy`
 remux when ffmpeg was found at startup. Missing or failed ffmpeg retains the
-native output. DASH downloads video and audio separately and tries a
+native output for a plain HLS download. An explicit HLS MP4 output requires
+a successful remux. DASH downloads video and audio separately and tries a
 fixed-argument merge; when ffmpeg is unavailable or fails, it keeps both
 tracks and persists the companion audio path in `downloads.companion_path`.
-Successful publication uses a unique path and a SQLite completion checkpoint.
+On Windows, publication records the paths and identities together in SQLite.
+The scheduler reports completion after the configured scanner has accepted
+the published outputs.
+
+CDM resolves the optional FFmpeg executable when the daemon starts. To select
+a specific installation, add the absolute executable path to `config.toml`.
+For example, on Windows:
+
+```toml
+[tools]
+ffmpeg_path = 'C:\Tools\FFmpeg\bin\ffmpeg.exe'
+```
+
+Restart the daemon after changing this setting or its `PATH`. With the setting
+omitted or empty, CDM searches the daemon's `PATH`. An invalid explicit path
+makes FFmpeg unavailable.
 
 Run `cmake --build build -j` and
 `ctest --test-dir build --output-on-failure`. Focused tests include

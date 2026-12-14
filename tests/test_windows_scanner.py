@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 """Exercise native Windows scanning and the daemon completion contract."""
 
 from contextlib import closing, contextmanager
@@ -82,10 +82,11 @@ def subscribe(executable, env):
 
 
 def expect_terminal(executable, env, pipe, job, state, terminal):
-    wait_for_state(executable, env, job, state)
+    # Wait on the open subscription before querying the persisted state.
     buffer, events = bytearray(), []
     until(lambda: status_events(pipe, job, buffer, events, terminal),
           f"missing {terminal} event for job {job}")
+    wait_for_state(executable, env, job, state)
     assert events.count("Done") == (1 if terminal == "Done" else 0), events
     return events
 

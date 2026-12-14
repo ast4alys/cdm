@@ -1,4 +1,24 @@
-# Linux tray smoke checklist
+# Daemon tray
+
+## Windows
+
+The running daemon owns the notification-area icon. Its tooltip shows download
+progress and its menu provides **Pause all**, **Resume all**, and **Quit**.
+These commands work with the desktop client closed. Quit shuts down the daemon.
+
+Explorer's `TaskbarCreated` broadcast restores the icon after Explorer
+restarts. In a session without an available tray, the daemon continues to
+schedule downloads and serve IPC. Download notifications use the same icon
+and respect Windows notification policy, including quiet time.
+[Windows notification area](https://learn.microsoft.com/en-us/windows/win32/shell/notification-area) ·
+[Taskbar recreation](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar#taskbar-creation-notification)
+
+The desktop integration fixture exercises the production daemon with an
+isolated Run key and a simulated shell. Interactive qualification covers
+Explorer restart, tray actions with the GUI closed, notification suppression,
+and a noninteractive session.
+
+## Linux tray smoke checklist
 
 Backend: StatusNotifierItem over the session D-Bus, with a DBusMenu exported
 by `libdbusmenu-glib`. This avoids a GTK runtime in the daemon. The library is

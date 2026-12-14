@@ -11,13 +11,14 @@
 #include "utils/config.h"
 #include "utils/log.h"
 
+#if defined(_WIN32) && defined(CDM_WINDOWS_LIFECYCLE)
+#include "platform/update_cli_windows.h"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <process.h>
-#define execv _execv
-#else
+#ifndef _WIN32
 #include <unistd.h>
 #endif
 
@@ -31,6 +32,14 @@ static void print_version(void) {
   printf("cdm %s (%s, %s, %s)\n", CDM_VERSION, commit, date, CDM_CHANNEL);
 }
 
+#ifdef _WIN32
+static bool launch_rust_gui(void) {
+  char candidate[4096];
+  return spawn_find_gui(candidate, sizeof(candidate)) &&
+         spawn_query_ipc_protocol(candidate, 1500) == IPC_PROTOCOL_VERSION &&
+         spawn_gui_detached(candidate) == 0;
+}
+#else
 /**
  * Replace this process with the Rust/GPUI frontend.
  *
@@ -42,20 +51,16 @@ static void print_version(void) {
  *
  * Returns only when no usable cdm-gui could be executed.
  */
-#ifndef CDM_WINDOWS_LIFECYCLE
-static void exec_rust_gui(void) {
-#ifdef _WIN32
-  const char *const gui_argv[] = {"cdm-gui", NULL};
-#else
+static bool launch_rust_gui(void) {
   char *const gui_argv[] = {(char *)"cdm-gui", NULL};
-#endif
   char candidate[1024] = {0};
 
   const char *override = getenv("CDM_GUI_BINARY");
   if (override && override[0] != '\0') {
-    if (spawn_query_ipc_protocol(override, 1500) == IPC_PROTOCOL_VERSION)
+    if (override[0] == '/' &&
+        spawn_query_ipc_protocol(override, 1500) == IPC_PROTOCOL_VERSION)
       execv(override, gui_argv);
-    return;
+    return false;
   }
 
   char exe_path[1024] = {0};
@@ -76,10 +81,17 @@ static void exec_rust_gui(void) {
   if (spawn_find_in_path("cdm-gui", candidate, sizeof(candidate)) &&
       spawn_query_ipc_protocol(candidate, 1500) == IPC_PROTOCOL_VERSION)
     execv(candidate, gui_argv);
+  return false;
 }
+#endif
 
 /** Report that a matching desktop client could not be found. */
 static int gui_unavailable(void) {
+#ifdef _WIN32
+  fprintf(stderr, "cdm: could not launch a GUI speaking IPC protocol v%d. "
+          "Install cdm-gui.exe next to cdm.exe or set CDM_GUI_BINARY to its absolute path.\n",
+          IPC_PROTOCOL_VERSION);
+#else
   const char *override = getenv("CDM_GUI_BINARY");
   if (override && override[0] != '\0') {
     fprintf(stderr,
@@ -94,9 +106,10 @@ static int gui_unavailable(void) {
           "     install a matching cdm-gui next to cdm, or set "
           "CDM_GUI_BINARY.\n",
           IPC_PROTOCOL_VERSION);
+#endif
   return 1;
 }
-#else
+#ifdef CDM_WINDOWS_LIFECYCLE
 static int lifecycle_unsupported(const char *command) {
   fprintf(stderr, "cdm: %s is unsupported in the Windows lifecycle build.\n",
           command);
@@ -105,23 +118,16 @@ static int lifecycle_unsupported(const char *command) {
 
 /* Reject deferred CLI commands before config initialization or auto-start. */
 static const char *deferred_command(int argc, char **argv) {
-  if (argc < 2 || strcmp(argv[1], "gui") == 0 || strcmp(argv[1], "ui") == 0)
-    return "GUI";
+  if (argc < 2)
+    return NULL;
   const char *command = argv[1];
-  int subcommand = 2;
   if (strcmp(command, "cli") == 0 && argc >= 3) {
     command = argv[2];
-    subcommand = 3;
+    if (strcmp(command, "browser") == 0)
+      return command;
   }
-  if (strcmp(command, "browser") == 0 || strcmp(command, "update") == 0 ||
-      strcmp(command, "update-helper") == 0)
+  if (strcmp(command, "update-helper") == 0)
     return command;
-  if (argc > subcommand) {
-    const char *action = argv[subcommand];
-    if ((strcmp(command, "daemon") == 0 || strcmp(command, "--daemon") == 0) &&
-        (strcmp(action, "enable") == 0 || strcmp(action, "disable") == 0))
-      return "login autostart";
-  }
   return NULL;
 }
 #endif
@@ -212,6 +218,9 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if (argc >= 2 && strcmp(argv[1], "browser") == 0)
+    return browser_install_main(argc - 1, argv + 1);
+
 #ifdef CDM_WINDOWS_LIFECYCLE
   const char *unsupported = deferred_command(argc, argv);
   if (unsupported)
@@ -222,6 +231,11 @@ int main(int argc, char **argv) {
   LogConfig log_config = {.file = "", .stderr_copy = true};
   LogInitOptions log_options = {.role = "cli", .config = &log_config};
   (void)log_init(&log_options);
+
+#if defined(_WIN32) && defined(CDM_WINDOWS_LIFECYCLE)
+  if (argc >= 2 && strcmp(argv[1], "update") == 0)
+    return cdm_windows_update_command(argc - 1, argv + 1);
+#endif
 
   /* Lifecycle commands do not need configuration; run_daemon loads it. */
   if (argc >= 2 &&
@@ -248,27 +262,17 @@ int main(int argc, char **argv) {
 
   config_init(NULL);
 
-#ifndef CDM_WINDOWS_LIFECYCLE
-  /* No arguments → ensure daemon is running, then launch GUI. */
-  if (argc < 2) {
+  if (argc < 2 || strcmp(argv[1], "gui") == 0 || strcmp(argv[1], "ui") == 0) {
     if (ensure_daemon_running() != 0)
       return 1;
-    exec_rust_gui();
-    return gui_unavailable();
+    return launch_rust_gui() ? 0 : gui_unavailable();
   }
-#endif
 
   const char *mode = argv[1];
 #ifndef CDM_WINDOWS_LIFECYCLE
   if (strcmp(mode, "update") == 0)
     return run_cli(argc, argv);
 
-  if (strcmp(mode, "gui") == 0 || strcmp(mode, "ui") == 0) {
-    if (ensure_daemon_running() != 0)
-      return 1;
-    exec_rust_gui();
-    return gui_unavailable();
-  }
 #endif
 
   if (strcmp(mode, "cli") == 0) {
@@ -289,19 +293,15 @@ int main(int argc, char **argv) {
     return run_cli(argc, argv);
   }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
-  if (strcmp(mode, "browser") == 0)
-    return browser_install_main(argc - 1, argv + 1);
-#endif
-
   /* User-friendly usage (not a log message). */
-  fprintf(stderr, "Usage: %s [daemon [enable|disable|status|stop|restart]|gui|cli|config|log|doctor|update|version]\n", argv[0]);
+  fprintf(stderr, "Usage: %s [daemon [enable|disable|status|stop|restart]|gui|cli|config|log|doctor|browser|update|version]\n", argv[0]);
   fprintf(stderr, "  daemon  — Run in background or manage login autostart\n");
   fprintf(stderr, "  gui     — Open the Rust graphical client (default)\n");
   fprintf(stderr, "  cli     — Command-line interface\n");
   fprintf(stderr, "  config  — View or change daemon settings\n");
   fprintf(stderr, "  log     — Show log paths or tail the daemon log\n");
   fprintf(stderr, "  doctor  — Print diagnostics for support\n");
+  fprintf(stderr, "  browser — Install or uninstall native messaging registration\n");
   fprintf(stderr, "  update  — Check status or a newer release\n");
   fprintf(stderr, "  version — Print the product version (also --version)\n");
   return 1;

@@ -24,7 +24,9 @@ mod update;
 
 pub use root::RootView;
 
-use gpui_kit::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+#[cfg(test)]
+use gpui_kit::WindowBounds;
+use gpui_kit::{App, AppContext, WindowOptions, px, size};
 use std::borrow::Cow;
 
 /// Fixed width of the navigation sidebar in physical pixels. This is a pane
@@ -72,18 +74,21 @@ pub fn run() {
             actions::install_menus(cx);
             load_fonts(cx);
 
-            // Window bounds are physical platform geometry, not theme spacing.
-            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            let (bounds, minimum_size) = crate::platform::main_window_geometry(
+                cx,
+                size(px(1180.), px(760.)),
+                size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)),
+            );
             gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(bounds),
                     // Native decorations keep drag/resize behavior platform
                     // correct; only the title and the layout minimum are ours.
                     titlebar: Some(gpui_kit::TitlebarOptions {
                         title: Some("CDM".into()),
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+                    window_min_size: Some(minimum_size),
                     ..Default::default()
                 },
                 cx,

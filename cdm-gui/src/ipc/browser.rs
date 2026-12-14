@@ -2,13 +2,12 @@
 //! confirmation options use bounded JSON messages introduced in protocol v20.
 
 use std::io::Read as _;
-use std::time::Duration;
 
 use serde_json::Value;
 
 use super::{
-    AddOutcome, EventProgressV2, IpcClient, IpcError, IpcResult, MAX_FRAME_SIZE, MsgType, Result,
-    decode_header, decode_progress_v2,
+    AddOutcome, EventProgressV2, IpcClient, IpcError, IpcResult, MsgType, Result,
+    decode_progress_v2,
 };
 
 pub const BROWSER_OFFER_SIZE: usize = 4888;
@@ -465,14 +464,7 @@ impl IpcClient {
     }
 
     pub fn next_browser_event(&mut self) -> Result<BrowserEvent> {
-        let mut header_bytes = [0u8; 8];
-        self.stream.read_exact(&mut header_bytes)?;
-        let header = decode_header(&header_bytes)?;
-        if header.length > MAX_FRAME_SIZE {
-            return Err(IpcError::Protocol("browser event is oversized".into()));
-        }
-        let mut payload = vec![0u8; header.length as usize];
-        self.stream.read_exact(&mut payload)?;
+        let (header, payload) = self.read_event_frame()?;
         match header.msg_type {
             MsgType::BrowserProgressEvent if payload.len() == BROWSER_PROGRESS_SIZE => {
                 Ok(BrowserEvent::Legacy(decode_browser_progress(&payload)?))
@@ -482,10 +474,6 @@ impl IpcClient {
             }
             _ => Ok(BrowserEvent::Ignored),
         }
-    }
-
-    pub fn connect_browser_progress() -> Result<Self> {
-        Self::connect_with_timeout(Duration::from_millis(800))
     }
 }
 

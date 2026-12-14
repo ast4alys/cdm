@@ -4,7 +4,11 @@
 #include "browser_install.h"
 
 #include "../platform/file_io.h"
+#ifdef _WIN32
+#include "../platform/browser_registration_windows.h"
+#else
 #include "../platform/spawn.h"
+#endif
 #include "../vendor/cJSON.h"
 
 #include <errno.h>
@@ -12,11 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #define HOST_NAME "org.cdm.browser"
 
+#ifndef _WIN32
 static const char *manifest_dir(const char *browser) {
   if (strcmp(browser, "--chrome") == 0)
     return "/.config/google-chrome/NativeMessagingHosts";
@@ -55,15 +62,6 @@ static const char *required_profile(const char *browser) {
   return NULL;
 }
 
-static bool valid_chromium_id(const char *id) {
-  if (!id || strlen(id) != 32)
-    return false;
-  for (const char *p = id; *p; p++)
-    if (*p < 'a' || *p > 'p')
-      return false;
-  return true;
-}
-
 static bool get_manifest_path(const char *browser, char *out, size_t capacity,
                               bool create_directory) {
   const char *suffix = manifest_dir(browser);
@@ -90,65 +88,57 @@ static bool get_host_path(char *out, size_t capacity) {
   strcpy(base + 1, "cdm_native_host");
   return access(out, X_OK) == 0;
 }
+#endif
 
-static int write_manifest(const char *path, const char *host_path,
-                          const char *browser, const char *id) {
+static bool valid_chromium_id(const char *id) {
+  if (!id || strlen(id) != 32)
+    return false;
+  for (const char *p = id; *p; p++)
+    if (*p < 'a' || *p > 'p')
+      return false;
+  return true;
+}
+
+static bool write_json(FILE *file, void *context) {
+  return fputs(context, file) >= 0 && fputc('\n', file) != EOF;
+}
+
+static bool write_manifest(const char *path, const char *host_path,
+                           const char *browser, const char *id) {
+  bool firefox = strcmp(browser, "--firefox") == 0;
+  char origin[80];
+  if (!firefox)
+    snprintf(origin, sizeof(origin), "chrome-extension://%s/", id);
+
   cJSON *root = cJSON_CreateObject();
-  cJSON *allowed = cJSON_CreateArray();
-  if (!root || !allowed) {
-    cJSON_Delete(root);
-    cJSON_Delete(allowed);
-    return -1;
+  char *json = NULL;
+  if (root && cJSON_AddStringToObject(root, "name", HOST_NAME) &&
+      cJSON_AddStringToObject(root, "description", "Core Download Manager browser host") &&
+      cJSON_AddStringToObject(root, "path", host_path) &&
+      cJSON_AddStringToObject(root, "type", "stdio")) {
+    cJSON *allowed = cJSON_AddArrayToObject(root, firefox ? "allowed_extensions"
+                                                         : "allowed_origins");
+    cJSON *entry = cJSON_CreateString(firefox ? id : origin);
+    if (allowed && entry && cJSON_AddItemToArray(allowed, entry))
+      json = cJSON_Print(root);
+    else
+      cJSON_Delete(entry);
   }
-  cJSON_AddStringToObject(root, "name", HOST_NAME);
-  cJSON_AddStringToObject(root, "description", "Core Download Manager browser host");
-  cJSON_AddStringToObject(root, "path", host_path);
-  cJSON_AddStringToObject(root, "type", "stdio");
-  if (strcmp(browser, "--firefox") == 0) {
-    cJSON_AddItemToArray(allowed, cJSON_CreateString(id));
-    cJSON_AddItemToObject(root, "allowed_extensions", allowed);
-  } else {
-    char origin[80];
-    int length = snprintf(origin, sizeof(origin), "chrome-extension://%s/", id);
-    if (length < 0 || (size_t)length >= sizeof(origin)) {
-      cJSON_Delete(allowed);
-      cJSON_Delete(root);
-      return -1;
-    }
-    cJSON_AddItemToArray(allowed, cJSON_CreateString(origin));
-    cJSON_AddItemToObject(root, "allowed_origins", allowed);
-  }
-  char *json = cJSON_Print(root);
   cJSON_Delete(root);
-  if (!json)
-    return -1;
-  char temporary[1200];
-  int length = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
-  if (length < 0 || (size_t)length >= sizeof(temporary)) {
-    cJSON_free(json);
-    return -1;
-  }
-  int fd = mkstemp(temporary);
-  if (fd < 0) {
-    cJSON_free(json);
-    return -1;
-  }
-  FILE *file = fdopen(fd, "w");
-  bool ok = file && fputs(json, file) >= 0 && fputc('\n', file) != EOF &&
-            fflush(file) == 0 && fsync(fd) == 0;
-  if (file)
-    ok = fclose(file) == 0 && ok;
-  else
-    close(fd);
-  if (ok)
-    ok = rename(temporary, path) == 0;
-  if (!ok)
-    unlink(temporary);
+  bool ok = json && file_write_replace_stream(path, write_json, json);
   cJSON_free(json);
-  return ok ? 0 : -1;
+  return ok;
 }
 
 static bool is_our_manifest(const char *path) {
+#ifdef _WIN32
+  char *contents = file_read_bounded(path, 32768);
+  if (!contents)
+    return false;
+  bool ours = browser_registration_windows_owns_manifest(contents, NULL);
+  free(contents);
+  return ours;
+#else
   FILE *file = fopen(path, "r");
   if (!file)
     return false;
@@ -169,11 +159,21 @@ static bool is_our_manifest(const char *path) {
   }
   cJSON_Delete(root);
   return ours;
+#endif
 }
 
 int browser_install_main(int argc, char **argv) {
+#ifdef _WIN32
+  if (argc < 3)
+    goto usage;
+  if (!browser_registration_windows_supported(argv[2])) {
+    fprintf(stderr, "Windows browser registration is unavailable for %s.\n", argv[2]);
+    goto usage;
+  }
+#else
   if (argc < 3 || !manifest_dir(argv[2]))
     goto usage;
+#endif
   bool install = strcmp(argv[1], "install") == 0;
   bool uninstall = strcmp(argv[1], "uninstall") == 0;
   if (!install && !uninstall)
@@ -195,6 +195,10 @@ int browser_install_main(int argc, char **argv) {
   } else if (argc != 3) {
     goto usage;
   }
+#ifdef _WIN32
+  return browser_registration_windows_apply(argv[2], id, write_manifest,
+                                            is_our_manifest);
+#else
   const char *profile = required_profile(argv[2]);
   if (install && profile) {
     const char *home = getenv("HOME");
@@ -223,7 +227,7 @@ int browser_install_main(int argc, char **argv) {
       fprintf(stderr, "cdm_native_host must be executable beside cdm.\n");
       return 1;
     }
-    if (write_manifest(manifest, host_path, argv[2], id) != 0) {
+    if (!write_manifest(manifest, host_path, argv[2], id)) {
       fprintf(stderr, "Could not write %s: %s\n", manifest, strerror(errno));
       return 1;
     }
@@ -245,9 +249,15 @@ int browser_install_main(int argc, char **argv) {
   }
   printf("Removed %s\n", manifest);
   return 0;
+#endif
 usage:
   fprintf(stderr,
+#ifdef _WIN32
+          "Usage: cdm browser install [--chrome|--chromium|--firefox|--edge] --id ID\n"
+          "       cdm browser uninstall [--chrome|--chromium|--firefox|--edge]\n");
+#else
           "Usage: cdm browser install [--chrome|--chromium|--firefox|--edge|--brave|--opera|--vivaldi] --id ID\n"
           "       cdm browser uninstall [--chrome|--chromium|--firefox|--edge|--brave|--opera|--vivaldi]\n");
+#endif
   return 1;
 }

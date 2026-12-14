@@ -124,18 +124,26 @@ HlsResult hls_catalog_json(const HlsPlaylist *playlist, char *output,
  * not implemented. Empty selects the automatic highest-bandwidth variant.
  */
 struct Download;
-/* Linux VOD engine; same return convention as engine_run_download. */
+/* VOD engine; same return convention as engine_run_download. */
 int hls_run_download(struct Download *download);
 /* Shared manifest/asset transfer for DASH: no queue/DB completion or remux.
  * Uses parent's cancellation/context/progress and retains track resume state
  * until the caller durably publishes all outputs. Caller owns playlist.
  * last_track starts the finishing phase when downloads for this track end. */
+#ifdef _WIN32
+struct MediaStage;
+int hls_run_asset_playlist(struct Download *download, struct MediaStage *stage,
+                           const char *destination,
+#else
 int hls_run_asset_playlist(struct Download *download, const char *destination,
+#endif
                            const HlsPlaylist *playlist, const char *fingerprint,
                            uint64_t *bytes, bool last_track);
 int hls_fetch_manifest(struct Download *download, unsigned char *buffer,
                        size_t capacity, size_t *length, char *base,
                        char *fingerprint);
+#ifndef _WIN32
 /* Non-active download only; refuses a locked or unowned staging directory. */
 void hls_discard_state(const char *destination);
+#endif
 #endif

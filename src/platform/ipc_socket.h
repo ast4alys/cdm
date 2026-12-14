@@ -135,6 +135,8 @@ void ipc_server_stop(void);
 /* Client operations. */
 IpcConnection ipc_client_connect(void);
 void ipc_client_disconnect(IpcConnection sock);
+/* Nonblocking stream read: bytes received, 0 if idle, -1 if closed or failed. */
+int ipc_client_try_read(IpcConnection sock, void *buf, size_t len);
 IpcConnection ipc_client_connect_timeout(int timeout_ms);
 /* Negotiates v2 on the v1 framing; reconnects in v1 mode for old daemons.
  * timeout_ms < 0 restores blocking I/O after a bounded HELLO exchange. */

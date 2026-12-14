@@ -7,6 +7,7 @@
 #include "../core/download_record.h"
 #include "../core/queue_manager.h"
 #include "../platform/ipc_socket.h" // for IpcDownloadDetails
+#include "../platform/media_storage.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -77,6 +78,30 @@ int db_insert_reserved_download_auto(uint32_t id, const char *url,
                                      const char *dest_path,
                                      const RequestOptions *opts);
 #ifdef _WIN32
+typedef struct {
+  char path[IPC_MAX_PATH_LEN], companion[IPC_MAX_PATH_LEN];
+  char scan_error[256]; // populated by publication recovery
+  FileIdentity primary_identity, companion_identity;
+  uint64_t size;
+  bool has_primary_identity, has_companion_identity;
+} DbOwnedMedia;
+
+typedef struct {
+  char reservation[IPC_MAX_PATH_LEN];
+  FileIdentity reservation_identity;
+  char primary_name[MEDIA_STAGE_NAME_MAX], companion_name[MEDIA_STAGE_NAME_MAX];
+  DbOwnedMedia output;
+} DbMediaPublication;
+
+int db_get_owned_media(uint32_t id, DbOwnedMedia *out);
+/* Write the intent before changing any public name. */
+int db_save_media_publication(uint32_t id, const DbMediaPublication *publication);
+/* 1 found, 0 absent, -1 database or invalid stored values. */
+int db_load_media_publication(uint32_t id, DbMediaPublication *publication);
+int db_delete_media_publication(uint32_t id);
+int db_complete_media_outputs_owned(uint32_t id, const DbOwnedMedia *output);
+int db_record_media_scan_failure(uint32_t id, const char *error);
+
 int db_insert_owned_download(uint32_t id, const char *url, const char *path,
                              const RequestOptions *opts, bool auto_filename,
                              const FileIdentity *identity);

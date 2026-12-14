@@ -1,10 +1,4 @@
 //! Endpoint placeholder for targets without a local transport yet.
-//!
-//! Windows will gain a same-user named-pipe or loopback implementation here.
-//! Until it does, connecting fails with an explicit `Unsupported` error so the
-//! UI shows the offline state instead of pretending the daemon is present.
-//! Keeping the stub in this module means the protocol codecs and UI compile
-//! unchanged on a future Windows build.
 
 use std::io;
 use std::path::{Path, PathBuf};

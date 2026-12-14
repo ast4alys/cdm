@@ -31,6 +31,27 @@ def decode_frames(data: bytes) -> list[dict]:
     return messages
 
 
+def check_frame_boundaries(host, env):
+    request_id = "résumé ☃\r\nwith a newline"
+    payload = json.dumps({"type": "unsupported", "request_id": request_id},
+                         ensure_ascii=False, indent=2).replace("\n", "\r\n").encode()
+    # Put Ctrl-Z in the binary length prefix, where a text stream treats it as EOF.
+    payload += b" " * ((0x1A - len(payload)) % 256)
+    result = subprocess.run([host], input=frame(payload), env=env,
+                            capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    messages = decode_frames(result.stdout)
+    assert len(messages) == 1 and messages[0]["type"] == "error", messages
+    assert messages[0]["request_id"] == request_id, messages
+
+    for malformed in (struct.pack("=I", 0), b"\x02\x00", frame(b"{}")[:-1],
+                      struct.pack("=I", 1024 * 1024 + 1)):
+        result = subprocess.run([host], input=malformed, env=env,
+                                capture_output=True, timeout=5)
+        assert result.returncode != 0, malformed
+        assert result.stdout == b"", "diagnostics leaked to protocol stdout"
+
+
 def main(host: str) -> None:
     input_bytes = frame(b"{bad json") + frame(
         json.dumps({"type": "unsupported", "request_id": "second"}).encode()
@@ -52,12 +73,7 @@ def main(host: str) -> None:
         assert (Path(root) / ".local" / "state" / "cdm" /
                 "native-host.log").exists(), "native host did not create its log"
 
-    result = subprocess.run(
-        [host], input=struct.pack("=I", 1024 * 1024 + 1),
-        capture_output=True, timeout=5
-    )
-    assert result.returncode != 0
-    assert result.stdout == b"", "diagnostics leaked to protocol stdout"
+        check_frame_boundaries(host, default_env)
 
     base = {"type": "download_offer", "request_id": "context-1",
             "url": "https://example.invalid/file", "filename": "file"}

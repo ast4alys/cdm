@@ -4,8 +4,7 @@
 //! daemon's JSON view into editable fields and validates edits before sending
 //! them back with `MSG_CONFIG_SET_V1`.
 
-use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -226,6 +225,12 @@ impl UiSettings {
     /// Groups the dialog does not edit (post actions, security) are omitted;
     /// the daemon preserves their stored values.
     pub fn to_request_config(&self) -> Result<Value, String> {
+        let config = self.request_config()?;
+        crate::platform::validate_download_directory(Path::new(&self.default_directory))?;
+        Ok(config)
+    }
+
+    fn request_config(&self) -> Result<Value, String> {
         let values = self.validate()?;
         let mut proxy = json!({
             "mode": self.proxy_mode,
@@ -273,7 +278,6 @@ impl UiSettings {
         if self.default_directory.trim().is_empty() {
             return Err("Choose a default download directory.".to_string());
         }
-        validate_download_directory(&self.default_directory)?;
         if i64::from(self.proxy_mode) < schema::PROXY_MODE.min
             || i64::from(self.proxy_mode) > schema::PROXY_MODE.max
         {
@@ -417,11 +421,16 @@ struct ValidatedSettings {
 pub fn parse_config_response(response: &Value) -> Result<(u64, UiSettings), String> {
     let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if !ok {
-        return Err(response
+        let message = response
             .get("error")
             .and_then(Value::as_str)
-            .unwrap_or("The daemon rejected the settings.")
-            .to_string());
+            .unwrap_or("The daemon rejected the settings.");
+        if message == "Configuration values are out of range" {
+            return Err(
+                "The daemon rejected these settings. Check that the download directory is allowed and review the changed values.".into(),
+            );
+        }
+        return Err(message.to_string());
     }
     let version = response
         .get("version")
@@ -494,28 +503,6 @@ fn parse_range(text: &str, min: i64, max: i64) -> Option<i64> {
     (min..=max).contains(&value).then_some(value)
 }
 
-fn validate_download_directory(directory: &str) -> Result<(), String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME is not set; cannot validate the download directory.".to_string())?;
-    let home = fs::canonicalize(&home)
-        .map_err(|error| format!("Could not resolve the home directory: {error}"))?;
-    let path = PathBuf::from(directory);
-    if !path.is_absolute() {
-        return Err("The default download directory must be an absolute path.".to_string());
-    }
-    fs::create_dir_all(&path)
-        .map_err(|error| format!("Could not create download directory: {error}"))?;
-    let resolved = fs::canonicalize(&path)
-        .map_err(|error| format!("Could not resolve download directory: {error}"))?;
-    if !resolved.starts_with(&home) {
-        return Err(
-            "The default download directory must be inside your home directory.".to_string(),
-        );
-    }
-    Ok(())
-}
-
 fn valid_proxy_url(url: &str) -> bool {
     let Some((scheme, remainder)) = url.split_once("://") else {
         return false;
@@ -583,6 +570,7 @@ fn valid_dot_identifiers(text: &str, reject_numeric_leading_zero: bool) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::test_download_directory;
 
     #[test]
     fn proxy_url_requires_scheme_and_host() {
@@ -647,12 +635,11 @@ mod tests {
 
     #[test]
     fn request_omits_password_when_field_is_empty() {
-        let home = std::env::var("HOME").unwrap();
         let settings = UiSettings {
-            default_directory: home,
+            default_directory: test_download_directory().into(),
             ..UiSettings::default()
         };
-        let config = settings.to_request_config().unwrap();
+        let config = settings.request_config().unwrap();
         assert!(config["proxy"].get("password").is_none());
         assert!(config.get("post_actions").is_none());
     }
@@ -660,22 +647,27 @@ mod tests {
     #[test]
     fn request_includes_new_password() {
         let settings = UiSettings {
-            default_directory: std::env::var("HOME").unwrap(),
+            default_directory: test_download_directory().into(),
             proxy_password: "secret".to_string(),
             ..UiSettings::default()
         };
-        let config = settings.to_request_config().unwrap();
+        let config = settings.request_config().unwrap();
         assert_eq!(config["proxy"]["password"], "secret");
     }
 
     #[test]
     fn request_rejects_out_of_range_numbers() {
         let settings = UiSettings {
-            default_directory: std::env::var("HOME").unwrap(),
+            default_directory: test_download_directory().into(),
             max_concurrent: "0".to_string(),
             ..UiSettings::default()
         };
-        assert!(settings.to_request_config().is_err());
+        assert!(
+            settings
+                .request_config()
+                .unwrap_err()
+                .contains("Maximum concurrent downloads")
+        );
     }
 
     #[test]
@@ -727,7 +719,10 @@ mod tests {
                 .expect("golden config JSON");
         assert_eq!(golden["config_version"], json!(schema::SCHEMA_VERSION));
 
-        let settings = UiSettings::from_config(&golden);
+        let settings = UiSettings {
+            default_directory: test_download_directory().into(),
+            ..UiSettings::from_config(&golden)
+        };
         assert_eq!(settings.max_concurrent, "6");
         assert_eq!(settings.max_connections, "4");
         assert_eq!(settings.user_agent, "cdm-schema-test/1.0");
@@ -753,7 +748,7 @@ mod tests {
         );
         assert_eq!(settings.update_pinned_version, "0.3.1-rc1");
 
-        let request = settings.to_request_config().expect("round-trip request");
+        let request = settings.request_config().expect("round-trip request");
         for group in [
             "downloads",
             "retry",

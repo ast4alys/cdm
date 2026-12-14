@@ -1,8 +1,13 @@
 # AGENTS.md
 
-`cdm` is a Linux-only C11 download manager (macOS/Windows are roadmap, not implemented). One `cdm` binary dispatches `daemon`, `cli`, `gui`/`ui`, and `browser install` from `src/main.c`. The separate Rust/GPUI client `cdm-gui` provides the desktop and browser offer windows. `cdm_native_host` handles browser messaging and launches `cdm-gui --offer <id>`.
+`cdm` is a C11 download manager released for Linux, with a Windows 11 x64 port under qualification. macOS remains on the roadmap. One `cdm` binary dispatches `daemon`, `cli`, `gui`/`ui`, and `browser install` from `src/main.c`. The separate Rust/GPUI client `cdm-gui` provides the desktop and browser offer windows. `cdm_native_host` handles browser messaging and launches `cdm-gui --offer <id>`.
 
 ## Build and verify
+
+Use the build commands below on Linux. On Windows, follow the
+[Windows contributor guide](packaging/windows/README.md) for native toolchain
+setup, clean builds and packaging. Use the [Windows VM test guide](docs/windows-testing.md)
+for installer and browser qualification.
 
 ```sh
 cmake -S . -B build -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
@@ -40,7 +45,7 @@ ctest --test-dir build --output-on-failure
 ## Runtime state
 
 - Config and DB: `~/.local/share/cdm/config.toml` and `~/.local/share/cdm/downloads.db`.
-- IPC socket: `$XDG_RUNTIME_DIR/cdm.sock`, falling back to `~/.local/share/cdm/ipc.sock`.
+- Linux IPC socket: `$XDG_RUNTIME_DIR/cdm.sock`, falling back to `~/.local/share/cdm/ipc.sock`. Windows uses a same-user named pipe. Use `cdm doctor` to report the resolved endpoint and state paths.
 - `DOWNLOADMGR_ROOT` is a safety boundary for allowed download/import paths (defaults to `$HOME`), not the config/DB location; tests set it alongside `HOME`. Missing or malformed config silently falls back to defaults.
 
 ## Release and CI
@@ -48,6 +53,7 @@ ctest --test-dir build --output-on-failure
 - Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora/Flatpak packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
 - CPack derives package versions from `.release.toml`. Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before building DEB/RPM, and build on the target distro for correct library deps.
 - Release workflow only publishes tags matching the resolved `.release.toml` version from a commit on `main`. It generates GitHub release notes from the commit range between release tags. Version bumps continue to maintain the curated `CHANGELOG.md`.
+- Windows publication uses one signed per-user Burn setup EXE and requires a qualification record for its SHA-256. See [Windows packaging](packaging/windows/README.md).
 - The CI metadata job fails on a dirty working tree or stray `*.deb`, `*.rpm`, `SHA256SUMS*`, `*.orig`, `*.rej`, `*.tmp`, `*.swp`, or `cosign.key`. Clean these before finishing.
 
 ## Docs

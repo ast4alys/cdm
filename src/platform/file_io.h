@@ -71,6 +71,14 @@ FileHandle file_open_rw(const char *path);
  * @return 0 on success, -1 on partial write or error.
  */
 int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset);
+bool file_handle_size(FileHandle file, uint64_t *size);
+bool file_handle_resize(FileHandle file, uint64_t size);
+
+/* Private scratch beside a download destination, or in the temp directory
+ * when destination is NULL. Closing the stream removes its backing file. */
+FILE *file_open_scratch(const char *destination);
+const void *file_map_readonly(FILE *file, size_t size);
+void file_unmap_readonly(const void *data, size_t size);
 
 /**
  * Create a new file and pre‑allocate it to `total_size` bytes.
@@ -100,7 +108,7 @@ uint64_t file_get_size(const char *path);
 /** Close a file handle. */
 void file_close(FileHandle fd);
 
-/** Remove a file at a UTF-8 path. Returns 0 on success, -1 on failure. */
+/** Remove a UTF-8 file path. Returns 0 on success, or -1 and sets errno. */
 int file_remove(const char *path);
 
 /** Open a UTF-8 path using stdio. */

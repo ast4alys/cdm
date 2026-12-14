@@ -73,9 +73,13 @@ The production CLI paused a 16 MiB segmented transfer, stopped and restarted the
 
 ## Phase 5 — Native media and external tools
 
-- [ ] Replace private staging, locks, restart journals and final publication in `src/engine/{hls,dash,youtube_download,youtube_transfer}.c` using the phase 2 primitives. Preserve `youtube_sabr.c` decoding and the current browser-context recovery semantics.
-- [ ] Finish `spawn.c` ffmpeg probe, remux, merging and queue post-actions. Use the configured executable and shell-free argument vector. Map supported desktop/power actions to their Windows equivalents and surface denial. Preserve existing missing-tool behavior and cleanup after pause, cancel and timeout.
-- [ ] Adapt the HLS/DASH localhost drivers and YouTube/SABR fixtures for Windows. Exercise simultaneous jobs, restart with partial staging, missing ffmpeg, audio/video companions and scanner rejection. Test the existing disabled-site-grab result for legacy rows.
+- [x] Replace private staging, locks, restart journals and final publication in `src/engine/{hls,dash,youtube_download,youtube_transfer}.c` using the phase 2 primitives. Preserve `youtube_sabr.c` decoding and the current browser-context recovery semantics.
+- [x] Finish `spawn.c` ffmpeg probe, remux, merging and queue post-actions. Use the configured executable and shell-free argument vector. Map supported desktop/power actions to their Windows equivalents and surface denial. Preserve existing missing-tool behavior and cleanup after pause, cancel and timeout.
+- [x] Adapt the HLS/DASH localhost drivers and YouTube/SABR fixtures for Windows. Exercise simultaneous jobs, restart with partial staging, missing ffmpeg, audio/video companions and scanner rejection. Test the existing disabled-site-grab result for legacy rows.
+
+**Windows verification.** All 20 lifecycle CTest checks passed on Windows 11 26H2 x64 (26300.10251) with clang-cl 23.1.7. Loopback fixtures verified an HLS audio remux and a DASH audio/video merge with FFmpeg and ffprobe 9.1. With FFmpeg unavailable, HLS and DASH retained the original bytes. The queue fixture verified one command per completed cycle, literal arguments, and diagnostics for mocked sleep and shutdown denials.
+
+**Open qualification.** The full Linux regression and live sleep and power-off in a disposable Windows VM remain open.
 
 **Exit.** Native fixtures reproduce the Linux output and recovery behavior. No canceled job leaves a helper running or overwrites another job’s output.
 
@@ -89,15 +93,50 @@ The desktop work can begin after phase 3. Full media-offer acceptance needs phas
 
 **Exit — desktop beta.** On an interactive desktop, open the app from its installed path, add and reveal a download, and use tray pause/resume/quit. From each supported browser run capture → offer → confirm/dismiss → progress. Verify host disconnect, expired offers, mismatched GUI protocol, and GUI launch without a ready signal. Check headless GPUI interactions and manually check DPI, keyboard shortcuts and theme.
 
+**Task 7 implementation.** The [desktop staging preset](../../../packaging/windows/README.md#clean-desktop-build-and-tests) is available. The native-host test uses the real staged GUI for the expired-offer case when the Rust target is enabled. Native-host and desktop fixtures share the daemon resource lock. The browser registration fixture uses an isolated registry subtree.
+
+| Qualification area | Result |
+| --- | --- |
+| Build configuration | CMake generated the desktop and lifecycle configurations on Windows 11 26H2 x64 (26300.10251) with clang-cl 23.1.7, using the worktree based on `75901d8` and cached vcpkg dependencies. CTest listed 23 tests in each configuration. The desktop native-host test includes the staged GUI argument. |
+| Staged programs, protocol and fixture results | Pending the full Windows port. |
+| Rust and GPUI checks on Windows and Linux | Pending the full Windows port. |
+| Standard-user desktop, login, tray and Explorer restart | Pending interactive qualification. |
+| Chrome, Firefox, Chromium and Edge | Pending real browser qualification. Record the browser and extension versions, extension ID, registry view and key, and the result for each browser. |
+| Phase 5 carryover | Full Linux regression and live sleep and power-off in a disposable Windows VM remain open. |
+
+The desktop beta gate remains open until the deferred checks pass.
+
 ## Phase 7 — Installation, updates and release qualification
 
-- [ ] Stage `cdm.exe`, `cdm_native_host.exe`, `cdm-gui.exe`, dependency DLLs, extension assets and licenses. Exercise `packaging/windows/{cdm.wxs,build-msi.ps1,winget/}` on a clean standard-user machine outside the build environment. Derive a monotonically ordered MSI version in `scripts/version.py` with RC-to-RC, RC-to-stable and patch upgrade tests. Verify MSI product identity and hashes against the generated winget manifests.
-- [ ] Test the documented MSI install-source marker and management policy. Check signed-manifest discovery, verified download behavior and refusal to self-replace managed or unknown installs. Sign staged executables before the MSI, verify signatures, upgrade with the daemon running, and uninstall only owned integrations. Preserve downloads, DB and user config across upgrade.
-- [ ] Qualify portable ZIP as a separate channel. Port `src/update/{checker,state,apply,helper}.c`, complete safe ZIP staging and reconcile portable state placement with versioned executable directories. Review the ANSI calls and directory-link fallback in `src/platform/update_windows.c`. Require a recoverable activation mechanism for a standard user with Developer Mode off. Test bad signature, interrupted swap, open files, relaunch and rollback before emitting ZIP assets.
-- [ ] Wire qualified artifacts only into `.github/workflows/{package-checks,release}.yml`, `scripts/gen-update-manifest.py` and release signing/checksum jobs. Update README, download site, browser setup and release checklist with the verified OS, architecture, channels and limitations. Run native ARM64 gates before publishing its winget entry or feed assets.
+The public channel is one offline x64 setup EXE. The bundled MSI remains
+internal. Winget, portable ZIP, ARM64, and in-app installation are deferred.
 
-**Exit — supported release.** Archive results for clean install, running upgrade, RC-to-stable, uninstall, real browser handoff and a second user. Verify Authenticode on the MSI and all three executables, validate winget metadata, and install the exact signed artifact on a clean machine. Publish the MSI when its gates pass. Publish portable ZIP only after independent update and rollback acceptance.
+- [x] Stage the desktop payload and build a per-user Burn setup using the
+  release-derived MSI version. Check RC-to-RC, RC-to-stable and patch ordering.
+- [x] Wire managed update discovery to the signed feed and record the MSI
+  source beside the installed program. Keep installer upgrades manual.
+- [x] Add the unsigned package CI build and inspect the extracted Burn
+  manifest, single embedded MSI, and internal cabinet. Record the build
+  commit and package versions.
+- [x] Wire the Authenticode signing job and SHA-256 qualification gate. Add
+  the qualified setup to release checksums, the signed feed, and the download
+  page. Retain the existing release tag validation and Linux package jobs.
+- [ ] Produce and archive the signed candidate. Run the interactive clean
+  offline install, running upgrade and recovery, RC ordering, uninstall,
+  second-user and altered-package checks on the candidate.
+- [ ] Close the remaining Phase 6 desktop, browser and Linux gates and the
+  Phase 5 live power tests, then publish the candidate with reviewed evidence.
 
-## First implementation increment
+Use the [Windows VM test guide](../../windows-testing.md) for the exact
+acceptance steps and qualification record. The earlier offline, rollback,
+and update fixture runs remain useful evidence for development builds.
 
-Run the Phase 1 presets from a fresh checkout on the Windows machine, starting with the native CTest target and then the locked GPUI probe. Its result should identify the first real compiler or dependency failure and establish a repeatable Windows test command before the daemon extraction begins.
+**Development verification, 2026-12-14.** The Windows 11 Pro 26H2 VM
+(26300.10251) built the desktop and reported protocol 21. All 25 native
+CTest cases passed across the first run and the registry-fixture rerun with
+scratch HKCU access. Rust formatting and Clippy passed, along with 177 unit
+tests, four headless interaction tests, and the three staged-daemon tests
+for endpoint identity, listener reconnect, and destination validation. The unsigned `0.4.2-rc1` setup
+built from the working tree contained one embedded MSI (`0.4.513`) with an
+internal cabinet. Its SHA-256 was
+`f47ca74d30515e717fd83507dd79b6431cabb96f8cd8eca5f39576c7a1795d6f`.

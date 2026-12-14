@@ -30,6 +30,12 @@ on:
         required: false
         default: false
         type: boolean
+      candidate_run:
+        description: 'Successful signed candidate run ID. Leave empty to build a candidate.'
+        type: string
+      qualification:
+        description: 'Qualification JSON for that candidate. Required to publish.'
+        type: string
 
 permissions:
   contents: read
@@ -50,6 +56,7 @@ jobs:
       channel: ${{ steps.meta.outputs.channel }}
       publish: ${{ steps.meta.outputs.publish }}
       update_public_key: ${{ steps.update-key.outputs.hex }}
+      candidate_run: ${{ steps.meta.outputs.candidate_run }}
     env:
       RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
       RELEASE_ALLOWED_SIGNERS: ${{ secrets.RELEASE_ALLOWED_SIGNERS }}
@@ -86,6 +93,8 @@ jobs:
           INPUT_ROLLOUT: ${{ inputs.rollout || '100' }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          QUALIFICATION: ${{ inputs.qualification }}
         run: |
           set -euo pipefail
           metadata="$(python3 scripts/version.py show)"
@@ -112,12 +121,19 @@ jobs:
             echo "::error::Rollout must be an integer from 0 to 100."
             exit 1
           fi
+          if [[ -n "$CANDIDATE_RUN" && ! "$CANDIDATE_RUN" =~ ^[1-9][0-9]*$ ]] ||
+             [[ -n "$CANDIDATE_RUN" && -z "$QUALIFICATION" ]] ||
+             [[ -z "$CANDIDATE_RUN" && -n "$QUALIFICATION" ]]; then
+            echo "::error::Supply both a numeric candidate run ID and the qualification JSON to publish."
+            exit 1
+          fi
 
           {
               printf 'channel=%s\n' "$channel"
               printf 'version=%s\n' "$version"
               printf 'release_tag=%s\n' "$release_tag"
               printf 'publish=%s\n' "$publish"
+              printf 'candidate_run=%s\n' "$CANDIDATE_RUN"
           } >> "$GITHUB_OUTPUT"
           echo "Resolved $channel release $version (tag $release_tag, publish=$publish)"
 
@@ -187,10 +203,133 @@ jobs:
         if: steps.meta.outputs.publish != 'true'
         run: echo "Release publishing is disabled. Skipping package and publish jobs."
 
+      - name: Require the update verification key for Windows packaging
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          KEY: ${{ steps.update-key.outputs.hex }}
+        run: |
+          if [[ ! "$KEY" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Configure UPDATE_SIGNING_KEY before creating or publishing a Windows candidate."
+            exit 1
+          fi
+
+  build-windows:
+    needs: validate
+    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run == ''
+    uses: ./.github/workflows/package-checks.yml
+    with:
+      target: windows
+      upload: true
+      update-public-key: ${{ needs.validate.outputs.update_public_key }}
+
+  check-linux-candidate:
+    name: Run Linux release regression
+    needs: validate
+    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run == ''
+    uses: ./.github/workflows/ci.yml
+
+  sign-windows:
+    name: Sign Windows release candidate
+    needs: [validate, build-windows]
+    runs-on: [self-hosted, windows, x64, cdm-windows-signing]
+    environment: windows-signing
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-signing-input
+          path: build-windows-signing/input
+      - name: Sign and verify setup
+        shell: pwsh
+        env:
+          CDM_SIGNING_THUMBPRINT: ${{ secrets.CDM_WINDOWS_SIGNING_THUMBPRINT }}
+          CDM_TIMESTAMP_URL: ${{ vars.CDM_WINDOWS_TIMESTAMP_URL }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./packaging/windows/enter-build-shell.ps1
+          $metadata = Get-Content -Raw build-windows-signing/input/build.json | ConvertFrom-Json
+          if ($metadata.commit -ne (git rev-parse HEAD) -or $metadata.version -ne $env:RELEASE_VERSION) {
+              throw 'Signing input does not match the validated release.'
+          }
+          & ./packaging/windows/sign-setup.ps1 -SourceDir build-windows-signing/input/stage -Out build-windows-signing/output
+          $candidate = New-Item -ItemType Directory build-windows-signing/candidate
+          $setup = Get-Item "build-windows-signing/output/cdm-$env:RELEASE_VERSION-windows-x86_64-setup.exe"
+          $signature = Get-AuthenticodeSignature -LiteralPath $setup.FullName
+          $digest = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          @{
+              version = $metadata.version
+              msi_version = $metadata.msi_version
+              commit = $metadata.commit
+              file = $setup.Name
+              sha256 = $digest
+              publisher = $signature.SignerCertificate.Subject
+              thumbprint = $signature.SignerCertificate.Thumbprint
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $candidate.FullName 'candidate.json')
+          Copy-Item -LiteralPath $setup.FullName, 'build-windows-signing/input/build.json' -Destination $candidate.FullName
+          "Candidate SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-signed-candidate
+          path: build-windows-signing/candidate/
+          if-no-files-found: error
+          retention-days: 90
+
+  qualify-windows:
+    name: Verify Windows qualification record
+    needs: validate
+    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run != ''
+    runs-on: ubuntu-24.04
+    environment: windows-qualification
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify origin of the signed candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ needs.validate.outputs.candidate_run }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" |
+            jq -e --arg commit "$(git rev-parse HEAD)" --arg repo "$GITHUB_REPOSITORY" '
+              .path == ".github/workflows/release.yml" and .conclusion == "success" and
+              .head_sha == $commit and .head_repository.full_name == $repo
+            ' >/dev/null
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-signed-candidate
+          run-id: ${{ needs.validate.outputs.candidate_run }}
+          github-token: ${{ github.token }}
+          path: windows-candidate
+      - name: Check and archive qualification
+        env:
+          QUALIFICATION: ${{ inputs.qualification }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$QUALIFICATION" > qualification.json
+          python3 -B scripts/verify-windows-release.py --candidate windows-candidate \
+            --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" --record qualification.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-qualified-candidate
+          path: |
+            windows-candidate/
+            qualification.json
+          if-no-files-found: error
+          retention-days: 90
+
   build-ubuntu:
     name: Build DEB, portable tarball, and AppImage
     needs: validate
-    if: needs.validate.outputs.publish == 'true'
+    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -298,7 +437,7 @@ jobs:
   build-distribution-packages:
     name: Build distribution packages
     needs: validate
-    if: needs.validate.outputs.publish == 'true'
+    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run != ''
     uses: ./.github/workflows/package-checks.yml
     with:
       upload: true
@@ -310,6 +449,7 @@ jobs:
       - validate
       - build-ubuntu
       - build-distribution-packages
+      - qualify-windows
     if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -348,6 +488,18 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-qualified-candidate
+          path: windows-release
+      - name: Add the qualified Windows setup
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
+            --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
+            --record windows-release/qualification.json --copy-to dist
+
       - name: Copy installer
         run: cp install.sh dist/install.sh
 
@@ -357,9 +509,9 @@ jobs:
           set -euo pipefail
           cd dist
           shopt -s nullglob
-          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage install.sh)
-          if [[ "${#assets[@]}" -lt 6 ]]; then
-            echo "::error::Expected DEB, RPM, Arch, tarball, AppImage, and install.sh, found ${#assets[@]}."
+          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage cdm-*-windows-x86_64-setup.exe install.sh)
+          if [[ "${#assets[@]}" -lt 7 ]]; then
+            echo "::error::Expected Linux packages, Windows setup, and install.sh, found ${#assets[@]}."
             printf '  %s\n' "${assets[@]}"
             exit 1
           fi
@@ -424,6 +576,19 @@ jobs:
           done
           rm -f update-signing-key.pem
 
+      - name: Verify the signed feed uses the qualified setup
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test -s "dist/update-$RELEASE_CHANNEL.json.sig"
+          python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
+            --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
+            --record windows-release/qualification.json --public-dir dist \
+            --feed "dist/update-$RELEASE_CHANNEL.json" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
+
       - name: Preserve update feeds on the latest release
         id: feeds
         shell: bash
@@ -453,7 +618,8 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum update-*.json cdm-sbom.cdx.json >> SHA256SUMS.txt
+          shopt -s nullglob
+          sha256sum update-*.json update-*.json.sig cdm-sbom.cdx.json >> SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
       - name: Generate release notes from commits
@@ -495,6 +661,7 @@ jobs:
             dist/cdm-*.pkg.tar.zst
             dist/cdm-*.tar.gz
             dist/cdm-*.AppImage
+            dist/cdm-*-windows-x86_64-setup.exe
             dist/update-${{ needs.validate.outputs.channel }}*.json
             dist/cdm-sbom.cdx.json
             dist/install.sh
@@ -506,13 +673,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           NOTES_FILE: ${{ github.workspace }}/release-notes.md
           MAKE_LATEST: ${{ steps.feeds.outputs.latest }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage \
-            update-*.json cdm-sbom.cdx.json SHA256SUMS.txt install.sh)
+          setup="cdm-$RELEASE_VERSION-windows-x86_64-setup.exe"
+          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage "$setup" \
+            update-*.json update-*.json.sig cdm-sbom.cdx.json SHA256SUMS.txt install.sh)
           if [[ -f SHA256SUMS.txt.sig ]]; then
             assets+=(SHA256SUMS.txt.sig)
           fi
@@ -520,6 +689,19 @@ jobs:
           printf 'Assets:\n'
           printf '  %s\n' "${assets[@]}"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            existing="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+            while IFS= read -r asset; do
+              case "${asset,,}" in
+                *.exe|*.msi|*-windows-*.zip)
+                  if [[ "$asset" != "$setup" ]]; then
+                    echo "::error::The release already contains a second Windows installer: $asset"
+                    exit 1
+                  fi
+                  gh release download "$RELEASE_TAG" --pattern "$setup" -O "$RUNNER_TEMP/public-setup.exe"
+                  cmp "$setup" "$RUNNER_TEMP/public-setup.exe"
+                  ;;
+              esac
+            done <<< "$existing"
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
             gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" --latest="$MAKE_LATEST"
           else

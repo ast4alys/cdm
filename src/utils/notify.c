@@ -53,7 +53,20 @@ void dm_notify_send(const char *title, const char *body,
   g_object_unref(n);
 }
 
-#else /* Windows / macOS – not yet implemented */
+#elif defined(_WIN32)
+
+#include "../platform/tray.h"
+
+void dm_notify_init(void) {}
+
+void dm_notify_shutdown(void) {}
+
+void dm_notify_send(const char *title, const char *body,
+                    DmNotifyUrgency urgency) {
+  (void)tray_notify(title, body, urgency == DM_NOTIFY_ERROR);
+}
+
+#else
 
 static bool g_warned_once = false;
 

@@ -599,13 +599,11 @@ impl Category {
     }
 }
 
-/// Default destination folder when the daemon has none configured:
-/// `$HOME/Downloads`, matching `config_get_default_download_dir()`.
+/// Platform default when the daemon has no configured download directory.
 pub fn default_download_folder() -> String {
-    std::env::var_os("HOME")
-        .map(|home| std::path::PathBuf::from(home).join("Downloads"))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Downloads".to_string())
+    crate::platform::default_download_directory()
+        .to_string_lossy()
+        .into_owned()
 }
 
 // ---------------------------------------------------------------------------

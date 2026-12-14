@@ -37,6 +37,7 @@ char *file_read_bounded(const char *path, size_t limit) {
 #include <fcntl.h>
 #include <libgen.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -143,6 +144,54 @@ int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset) {
     return -1;
   }
   return ((size_t)written == n) ? 0 : -1;
+}
+
+bool file_handle_size(FileHandle file, uint64_t *size) {
+  struct stat st;
+  if (fstat(file, &st) != 0 || st.st_size < 0)
+    return false;
+  *size = (uint64_t)st.st_size;
+  return true;
+}
+
+bool file_handle_resize(FileHandle file, uint64_t size) {
+  off_t length = (off_t)size;
+  return length >= 0 && (uint64_t)length == size && ftruncate(file, length) == 0;
+}
+
+FILE *file_open_scratch(const char *destination) {
+  FILE *file;
+  if (destination) {
+    char path[1100];
+    int count = snprintf(path, sizeof(path), "%s.cdm-response-XXXXXX", destination);
+    if (count < 0 || (size_t)count >= sizeof(path))
+      return NULL;
+    int fd = mkstemp(path);
+    if (fd < 0)
+      return NULL;
+    file = unlink(path) == 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != -1
+        ? fdopen(fd, "w+b") : NULL;
+    if (!file)
+      close(fd);
+  } else {
+    file = tmpfile();
+    if (file && fcntl(fileno(file), F_SETFD, FD_CLOEXEC) == -1) {
+      fclose(file);
+      return NULL;
+    }
+  }
+  return file;
+}
+
+const void *file_map_readonly(FILE *file, size_t size) {
+  if (fflush(file) != 0)
+    return NULL;
+  void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fileno(file), 0);
+  return data == MAP_FAILED ? NULL : data;
+}
+
+void file_unmap_readonly(const void *data, size_t size) {
+  munmap((void *)data, size);
 }
 
 uint64_t file_get_size(const char *path) {
@@ -310,11 +359,28 @@ wchar_t *file_wide_path(const char *path) {
 
 int file_remove(const char *path) {
   wchar_t *wide = file_wide_path(path);
-  if (!wide)
+  if (!wide) {
+    errno = EINVAL;
     return -1;
-  bool ok = DeleteFileW(wide) != 0;
+  }
+  DWORD error = DeleteFileW(wide) ? ERROR_SUCCESS : GetLastError();
   free(wide);
-  return ok ? 0 : -1;
+  if (error == ERROR_SUCCESS)
+    return 0;
+  switch (error) {
+  case ERROR_FILE_NOT_FOUND:
+  case ERROR_PATH_NOT_FOUND:
+    errno = ENOENT;
+    break;
+  case ERROR_ACCESS_DENIED:
+  case ERROR_SHARING_VIOLATION:
+    errno = EACCES;
+    break;
+  default:
+    errno = EIO;
+    break;
+  }
+  return -1;
 }
 
 FILE *file_fopen(const char *path, const char *mode) {

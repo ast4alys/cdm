@@ -4,6 +4,7 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 import hashlib
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
@@ -70,6 +71,53 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
 
+
+class MediaOrigin(BaseHTTPRequestHandler):
+    def respond(self, head):
+        path = self.path.split("?", 1)[0]
+        prefix, name = path.rsplit("/", 1)
+        if name.lower().endswith(".m3u8"):
+            data = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n"
+                    b"#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n")
+        elif name.lower().endswith(".mpd"):
+            data = (b'<MPD><Period><AdaptationSet contentType="video">'
+                    b'<Representation bandwidth="100"><SegmentList>'
+                    b'<SegmentURL media="video.mp4"/>'
+                    b'</SegmentList></Representation></AdaptationSet>'
+                    b'<AdaptationSet contentType="audio"><Representation bandwidth="20">'
+                    b'<SegmentList><SegmentURL media="audio.m4a"/></SegmentList>'
+                    b'</Representation></AdaptationSet></Period></MPD>')
+        else:
+            data = f"{prefix}/{name}".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("ETag", '"' + hashlib.sha256(data).hexdigest() + '"')
+        self.end_headers()
+        if head:
+            return
+        with self.server.count_mutex:
+            self.server.counts[path] = self.server.counts.get(path, 0) + 1
+        if name == "b.ts" and prefix != "/offer":
+            if prefix in {"/pause", "/cancel", "/first"}:
+                self.server.first_request.set()
+            else:
+                self.server.second_request.set()
+            if not self.server.release.wait(12):
+                return
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def do_HEAD(self):
+        self.respond(True)
+
+    def do_GET(self):
+        self.respond(False)
+
+    def log_message(self, *_args):
+        pass
+
 def until(predicate, description, timeout=10):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -99,10 +147,11 @@ def wait_for_state(executable, env, download_id, state, timeout=10):
           f"job {download_id} did not reach {state}", timeout)
 
 
-def update_default_queue(executable, env, start=b"", stop=b"", action=b"none"):
+def update_default_queue(executable, env, start=b"", stop=b"", action=b"none", maximum=1,
+                         action_arg=b""):
     # Queue and MsgHeader from download_record.h and ipc_protocol.h (Win64 ABI).
-    queue = struct.pack("<I128sii6s6s16s512sq", 1, b"Default", 0, 1,
-                        start, stop, action, b"", 0)
+    queue = struct.pack("<I128sii6s6s16s512sq", 1, b"Default", 0, maximum,
+                        start, stop, action, action_arg, 0)
     frame = struct.pack("<II", len(queue), 47) + queue  # MSG_QUEUE_UPDATE
     pipe = socket_path(command(executable, env, "doctor").stdout)
     assert wait_named_pipe(pipe, 3000), f"queue IPC pipe unavailable: {pipe}"
@@ -111,12 +160,54 @@ def update_default_queue(executable, env, start=b"", stop=b"", action=b"none"):
         return connection.read(1)
 
 
+def remove_download(executable, env, download_id, delete_file):
+    frame = struct.pack("<IIIB", 5, 44, int(download_id), delete_file)  # MSG_REMOVE_DOWNLOAD
+    pipe = socket_path(command(executable, env, "doctor").stdout)
+    assert wait_named_pipe(pipe, 3000), f"remove IPC pipe unavailable: {pipe}"
+
+    def remove_after_worker_exits():
+        with open(pipe, "r+b", buffering=0) as connection:
+            assert connection.write(frame) == len(frame)
+            result = connection.read(1)
+        assert result, "daemon closed the pipe without a remove result"
+        return result if result != b"\x02" else None
+
+    # DONE can be visible while the scheduler still owns the worker.
+    return until(remove_after_worker_exits, f"remove rejected for completed job {download_id}")
+
+
+def check_remove_download(executable, env, origin, destinations):
+    for name, delete_file, missing in (
+        ("delete-file.bin", True, False),
+        ("already-missing.bin", True, True),
+        ("keep-file.bin", False, False),
+    ):
+        job = add(executable, env, f"{origin}/{name}", destinations)
+        wait_for_state(executable, env, job, "DONE")
+        path = destinations / name
+        assert path.read_bytes() == BODY
+        if missing:
+            path.unlink()
+        elif delete_file:
+            # A file opened without delete sharing must leave the row intact.
+            with path.open("rb") as locked:
+                assert remove_download(executable, env, job, True) == b"\x03"
+                assert locked.read() == BODY
+            assert any(row[0] == job for row in list_rows(executable, env, "DONE"))
+        result = remove_download(executable, env, job, delete_file)
+        assert result == b"\0", (name, result)
+        assert all(row[0] != job for row in list_rows(executable, env))
+        if delete_file:
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == BODY
+
+
 def check_scheduler(executable, env, server, origin, destinations):
     later = datetime.now() + timedelta(minutes=5)
     start = later.strftime("%H:%M").encode("ascii")
     stop = (later + timedelta(minutes=1)).strftime("%H:%M").encode("ascii")
     assert update_default_queue(executable, env, start, stop) == b"\0"
-    assert update_default_queue(executable, env, action=b"command") == b"\x02"
     replaced = add(executable, env, origin + "/replaced.bin", destinations)
     replacement = destinations / "replaced.bin"
     replacement.rename(destinations / "original-reservation.bin")
@@ -175,9 +266,9 @@ def check_bandwidth(executable, env, origin, destinations):
 def check_legacy_jobs(executable, env, root, destinations, origin):
     database = Path(env["CDM_DATA_HOME"]) / "downloads.db"
     fixtures = (
-        (80, "legacy-hls", 1, 0, "Unsupported media manifest"),
-        (81, "legacy-dash", 2, 0, "Unsupported media manifest"),
-        (82, "legacy-video", 3, 0, "Unsupported media manifest"),
+        (80, "legacy-hls", 1, 0, "Cannot verify ownership of the partial file"),
+        (81, "legacy-dash", 2, 0, "Cannot verify ownership of the partial file"),
+        (82, "legacy-video", 3, 0, "Cannot verify ownership of the partial file"),
         (83, "legacy-site", 0, 1, "External site downloads are no longer supported"),
     )
     # Seed old rows while the daemon is stopped. Only the daemon runs them.
@@ -195,7 +286,8 @@ def check_legacy_jobs(executable, env, root, destinations, origin):
             assert not (destinations / name).exists()
     with closing(sqlite3.connect(database)) as db:
         rows = db.execute("SELECT id, last_error FROM downloads WHERE id >= 80 ORDER BY id")
-        assert rows.fetchall() == [(row[0], row[-1]) for row in fixtures]
+        actual = rows.fetchall()
+        assert actual == [(row[0], row[-1]) for row in fixtures], actual
 
 
 def main():
@@ -211,6 +303,8 @@ def main():
         with http_origin(Origin) as (server, origin):
             check_http_jobs(executable, env, root, destinations, server, origin, sentinel)
             check_legacy_jobs(executable, env, root, destinations, origin)
+        with http_origin(MediaOrigin) as (server, origin):
+            check_media_admission(executable, env, root, destinations, server, origin)
 
 
 def check_http_jobs(executable, env, root, destinations, server, origin, sentinel):
@@ -220,6 +314,7 @@ def check_http_jobs(executable, env, root, destinations, server, origin, sentine
         wait_for_state(executable, env, download_id, "DONE")
         assert sentinel.read_bytes() == b"keep me"
         assert (destinations / "sample(1).bin").read_bytes() == BODY
+        check_remove_download(executable, env, origin, destinations)
         batch = root / "batch \u6d4b.txt"
         batch.write_text(origin + "/named.bin\n", encoding="utf-8")
         result = command(executable, env, "cli", "add", "--file", str(batch),
@@ -230,8 +325,6 @@ def check_http_jobs(executable, env, root, destinations, server, origin, sentine
               "server-selected filename did not complete")
         assert (destinations / "renamed.bin").read_bytes() == BODY
         assert not (destinations / "named.bin").exists()
-        command(executable, env, "cli", "add", origin + "/deferred.m3u8",
-                str(destinations), success=False)
         check_scheduler(executable, env, server, origin, destinations)
         check_pause_resume(executable, env, server, origin, destinations)
         retry = add(executable, env, origin + "/retry.bin", destinations)
@@ -240,6 +333,90 @@ def check_http_jobs(executable, env, root, destinations, server, origin, sentine
         assert (destinations / "retry.bin").read_bytes() == BODY
         check_bandwidth(executable, env, origin, destinations)
         assert f"Daemon: running (pid {daemon.pid})" in status(executable, env)
+
+
+def media_digest(prefix):
+    return hashlib.sha256(f"/{prefix}/a.ts/{prefix}/b.ts".encode()).hexdigest()
+
+
+def check_media_admission(executable, env, root, destinations, server, origin):
+    server.counts = {}
+    server.count_mutex = threading.Lock()
+    env = {**env, "PATH": str(root / "missing-tool")}
+    with running_daemon(executable, env, root / "adaptive-daemon.txt"):
+        command(executable, env, "config", "set", "downloads.max_connections_per_download", "1")
+        assert update_default_queue(executable, env, maximum=2) == b"\0"
+        first = add(executable, env, origin + "/first/same.M3U8?fixture=1",
+                    destinations, "--sha256", media_digest("first"))
+        second = add(executable, env, origin + "/second/same.M3U8",
+                     destinations, "--sha256", media_digest("second"))
+        assert first != second
+        assert server.first_request.wait(5) and server.second_request.wait(5)
+        assert {first, second} <= {row[0] for row in list_rows(executable, env, "ACTIVE")}
+        server.release.set()
+        wait_for_state(executable, env, first, "DONE")
+        wait_for_state(executable, env, second, "DONE")
+        assert hashlib.sha256((destinations / "same.M3U8").read_bytes()).hexdigest() == media_digest("first")
+        assert hashlib.sha256((destinations / "same(1).M3U8").read_bytes()).hexdigest() == media_digest("second")
+
+        for action, state in (("pause", "PAUSED"), ("cancel", "CANCELED")):
+            server.first_request.clear()
+            server.release.clear()
+            job = add(executable, env, f"{origin}/{action}/{action}.m3u8",
+                      destinations, "--sha256", media_digest(action))
+            assert server.first_request.wait(5), f"{action} fixture never started segment GET"
+            command(executable, env, "cli", action, job)
+            wait_for_state(executable, env, job, state)
+            if action == "pause":
+                assert any(destinations.glob(f".cdm-media-{job}-*/hls.hlsstate"))
+                server.release.set()
+                command(executable, env, "cli", "resume", job)
+                wait_for_state(executable, env, job, "DONE")
+                assert server.counts["/pause/a.ts"] == 1
+                assert server.counts["/pause/b.ts"] == 2
+                assert hashlib.sha256((destinations / "pause.m3u8").read_bytes()).hexdigest() == media_digest(action)
+            else:
+                assert not (destinations / "cancel.m3u8").exists()
+            assert not any(destinations.glob(f".cdm-media-{job}-*"))
+
+        # The v3 adaptive offer and confirmation use the same owned reservation path.
+        pipe = socket_path(command(executable, env, "doctor").stdout)
+        offer = {"kind": "hls", "request_id": "adaptive-fixture",
+                 "url": origin + "/offer/master.m3u8", "filename": "offer.ts",
+                 "cookie": "fixture=1"}
+        with open(pipe, "r+b", buffering=0) as connection:
+            payload = json.dumps(offer).encode()
+            connection.write(struct.pack("<II", len(payload), 80) + payload)
+            offer_id = struct.unpack("<I", connection.read(4))[0]
+            assert offer_id
+        with open(pipe, "r+b", buffering=0) as connection:
+            payload = json.dumps({"offer_id": offer_id,
+                                  "dest_path": str(destinations / "offer.ts")}).encode()
+            connection.write(struct.pack("<II", len(payload), 81) + payload)
+            result, job = struct.unpack("<II", connection.read(8))
+            assert result == 0 and job
+        wait_for_state(executable, env, str(job), "DONE")
+        database = Path(env["CDM_DATA_HOME"]) / "downloads.db"
+        with closing(sqlite3.connect(database)) as db:
+            path, kind, cookie = db.execute(
+                "SELECT dest_path, media_kind, cookie FROM downloads WHERE id=?", (job,)
+            ).fetchone()
+        assert kind == 1 and cookie == ""
+        assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == media_digest("offer")
+
+        dash = add(executable, env, origin + "/dash/stream.MPD", destinations)
+        wait_for_state(executable, env, dash, "DONE")
+        with closing(sqlite3.connect(database)) as db:
+            primary, companion, kind = db.execute(
+                "SELECT dest_path, companion_path, media_kind FROM downloads WHERE id=?",
+                (dash,),
+            ).fetchone()
+        assert kind == 2
+        assert Path(primary).read_bytes() == b"/dash/video.mp4"
+        assert Path(companion).read_bytes() == b"/dash/audio.m4a"
+        assert remove_download(executable, env, dash, True) == b"\0"
+        assert not Path(primary).exists() and not Path(companion).exists()
+        assert all(row[0] != dash for row in list_rows(executable, env))
 
 
 if __name__ == "__main__":

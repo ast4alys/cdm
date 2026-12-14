@@ -77,6 +77,8 @@ set(FETCHCONTENT_QUIET OFF)
 include(FetchContent)
 
 option(DOWNLOADMGR_FOUNDATION_ONLY "Build portable components and their tests" ${WIN32})
+set(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX "" CACHE STRING
+    "Ed25519 public key (64 hex chars) used to verify update signatures")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT DOWNLOADMGR_FOUNDATION_ONLY)
     # Run before any install rule, including the Rust GUI install.
@@ -249,6 +251,7 @@ set(UPDATE_SOURCES
     src/update/policy.c
     src/update/state.c
     src/update/apply.c
+    src/update/signature.c
     src/update/service.c
     src/update/helper.c
 )
@@ -267,8 +270,6 @@ downloadmgr_enable_sanitizer(downloadmgr_core)
 
 # Optional Ed25519 public key (64 hex characters) for signed update manifests.
 # Release builds set this so `cdm update download` can verify asset signatures.
-set(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX "" CACHE STRING
-    "Ed25519 public key (64 hex chars) used to verify update signatures")
 if(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX)
     target_compile_definitions(downloadmgr_core PRIVATE
         CDM_UPDATE_PUBLIC_KEY_HEX="${DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX}")

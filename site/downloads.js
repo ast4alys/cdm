@@ -17,7 +17,12 @@ function detectPlatform(browser, hints) {
   if (hints?.mobile || browser.userAgentData?.mobile || /android|iphone|ipad|ipod|windows phone/.test(identity) ||
       (platform === 'macintel' && browser.maxTouchPoints > 1)) return { os: 'mobile' };
   if (/cros|chrome\s?os/.test(identity)) return { os: 'ChromeOS' };
-  if (/windows|^win/.test(identity)) return { os: 'Windows' };
+  if (/windows|^win/.test(identity)) {
+    const nonX64 = /\b(?:aarch64|arm\w*)\b/.test(identity) ||
+      (hints?.architecture && hints.architecture !== 'x86') ||
+      (hints?.bitness && hints.bitness !== '64');
+    return { os: 'Windows', nonX64 };
+  }
   if (/mac os|macos|^mac/.test(identity)) return { os: 'macOS' };
   if (!identity.includes('linux')) return { os: 'unknown' };
 
@@ -55,61 +60,70 @@ function readRelease(release) {
   const assets = Object.fromEntries(Object.entries(packages).map(([format, pkg]) => [format,
     assetFor(release, (name) => pkg.pattern.test(name)),
   ]));
-  if (!Object.values(assets).some(Boolean)) return null;
+  const setup = assetFor(release, (name) => name === `cdm-${release.tag_name.slice(1)}-windows-x86_64-setup.exe`);
+  if (!setup && !Object.values(assets).some(Boolean)) return null;
   return {
     tag: release.tag_name,
     url: `${releasesUrl}/tag/${release.tag_name}`,
     assets,
+    setup,
     checksums: assetFor(release, (name) => name === 'SHA256SUMS.txt'),
   };
 }
 
-function firstUsableRelease(entries) {
-  if (!Array.isArray(entries)) return null;
-  for (const entry of entries) {
-    const release = readRelease(entry);
-    if (release) return release;
-  }
-  return null;
-}
-
-async function loadLiveRelease() {
-  try {
-    const signal = AbortSignal.timeout(4500);
-    const latest = await fetch(`${apiUrl}/latest`, { signal });
-    if (latest.ok) {
-      const release = readRelease(await latest.json());
-      if (release) return release;
-    } else if (latest.status !== 404) {
-      return null;
-    }
-    // GitHub's latest endpoint can omit releases marked as prereleases.
-    const recent = await fetch(`${apiUrl}?per_page=10`, { signal });
-    return recent.ok ? firstUsableRelease(await recent.json()) : null;
-  } catch {
-    return null;
-  }
+function selectReleases(entries) {
+  const releases = Array.isArray(entries) ? entries.map(readRelease).filter(Boolean) : [];
+  return {
+    linux: releases.find((release) => Object.values(release.assets).some(Boolean)),
+    windows: releases.find((release) => release.setup),
+  };
 }
 
 async function loadRelease() {
-  const live = await loadLiveRelease();
-  if (live) return live;
+  let live = {};
+  try {
+    const signal = AbortSignal.timeout(4500);
+    const latest = await fetch(`${apiUrl}/latest`, { signal });
+    if (latest.ok) live = selectReleases([await latest.json()]);
+    if (!(live.linux && live.windows) && (latest.ok || latest.status === 404)) {
+      const recent = await fetch(`${apiUrl}?per_page=10`, { signal });
+      if (recent.ok) {
+        const candidates = selectReleases(await recent.json());
+        live.linux ??= candidates.linux;
+        live.windows ??= candidates.windows;
+      }
+    }
+  } catch { /* The snapshot can supply details when the API is unavailable. */ }
+  if (live.linux && live.windows) return live;
   try {
     const snapshot = await fetch(new URL('release.json', import.meta.url), { signal: AbortSignal.timeout(2500) });
-    return snapshot.ok ? firstUsableRelease(await snapshot.json()) : null;
-  } catch {
-    return null;
-  }
+    if (snapshot.ok) {
+      const candidates = selectReleases(await snapshot.json());
+      live.linux ??= candidates.linux;
+      live.windows ??= candidates.windows;
+    }
+  } catch { /* Keep any release already returned by the API. */ }
+  return live;
 }
 
-function renderPrimary(platform, release) {
+function renderPrimary(platform, { linux, windows }) {
   const link = document.querySelector('#primary-download');
   const label = document.querySelector('#primary-label');
   const note = document.querySelector('#platform-note');
   const icon = link.querySelector('.download-icon');
   link.href = '#downloads';
   icon.textContent = '↘';
-  if (platform.os === 'Windows' || platform.os === 'macOS') {
+  if (platform.os === 'Windows') {
+    label.textContent = 'Browse Windows setup';
+    note.textContent = 'Windows 11 · x64';
+    if (!platform.nonX64 && windows) {
+      link.href = windows.setup.browser_download_url;
+      label.textContent = 'Download Windows x64 setup';
+      icon.textContent = '↓';
+    }
+    return;
+  }
+  if (platform.os === 'macOS') {
     link.href = '#roadmap';
     label.textContent = `${platform.os} roadmap`;
     note.textContent = `Linux available · ${platform.os} planned`;
@@ -122,16 +136,16 @@ function renderPrimary(platform, release) {
   }
   label.textContent = 'Download for Linux';
   note.textContent = 'Linux · x86-64';
-  if (!release) return;
+  if (!linux) return;
 
-  const format = [platform.format, 'appimage', 'tar'].find((entry) => release.assets[entry]);
+  const format = [platform.format, 'appimage', 'tar'].find((entry) => linux.assets[entry]);
   if (!format) return;
-  link.href = release.assets[format].browser_download_url;
+  link.href = linux.assets[format].browser_download_url;
   label.textContent = `Download ${packages[format].label}`;
   icon.textContent = '↓';
 }
 
-function renderRelease(release) {
+function renderRelease(release, linux) {
   const status = document.querySelector('#release-status');
   if (!release) {
     status.textContent = 'Live release details are unavailable. Open GitHub Releases to find the packages.';
@@ -148,10 +162,10 @@ function renderRelease(release) {
 
   for (const row of document.querySelectorAll('[data-package]')) {
     const format = row.dataset.package;
-    const asset = release.assets[format];
+    const asset = linux?.assets[format];
     const link = row.querySelector('a');
     if (!asset) {
-      link.href = release.url;
+      link.href = linux?.url ?? releasesUrl;
       row.querySelector('small').textContent = 'Unavailable in this release';
       continue;
     }
@@ -163,7 +177,20 @@ function renderRelease(release) {
   }
 }
 
-renderPrimary(detectPlatform(navigator), null);
-const [platform, release] = await Promise.all([clientPlatform(), loadRelease()]);
-renderRelease(release);
-renderPrimary(platform, release);
+function renderWindows(release) {
+  if (!release) return;
+  const link = document.querySelector('#windows-setup');
+  link.href = release.setup.browser_download_url;
+  link.textContent = 'Download ↓';
+  link.setAttribute('aria-label', 'Download Windows 11 x64 setup');
+  document.querySelector('#windows-status').textContent = release.tag;
+}
+
+renderPrimary(detectPlatform(navigator), {});
+const [platform, releases] = await Promise.all([clientPlatform(), loadRelease()]);
+const activeRelease = platform.os === 'Windows'
+  ? releases.windows ?? releases.linux
+  : releases.linux ?? releases.windows;
+renderRelease(activeRelease, releases.linux);
+renderWindows(releases.windows);
+renderPrimary(platform, releases);

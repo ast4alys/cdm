@@ -80,6 +80,9 @@ static const char k_multi_platform[] =
     "{\"os\":\"windows\",\"arch\":\"x86_64\",\"format\":\"zip\","
     "\"url\":\"https://example.test/cdm.zip\",\"size\":10,"
     "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
+    "{\"os\":\"windows\",\"arch\":\"x86_64\",\"format\":\"setup\","
+    "\"url\":\"https://example.test/cdm-0.4.0-windows-x86_64-setup.exe\",\"size\":10,"
+    "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
     "{\"os\":\"macos\",\"arch\":\"universal\",\"format\":\"dmg\","
     "\"url\":\"https://example.test/cdm.dmg\",\"size\":10,"
     "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
@@ -102,6 +105,12 @@ Test(update_manifest, selects_asset_by_format_and_universal_arch) {
   cr_assert_str_eq(cdm_update_manifest_select_asset(
                        &manifest, "windows", "x86_64", windows_formats)->format,
                    "zip");
+  static const char *const managed_windows_formats[] = {"setup", NULL};
+  cr_assert_str_eq(cdm_update_manifest_select_asset(
+                       &manifest, "windows", "x86_64", managed_windows_formats)->format,
+                   "setup");
+  cr_assert_null(cdm_update_manifest_select_asset(
+      &manifest, "windows", "aarch64", managed_windows_formats));
 
   /* No native macOS build in the feed: use the universal asset. */
   static const char *const macos_formats[] = {"zip", "dmg", NULL};
