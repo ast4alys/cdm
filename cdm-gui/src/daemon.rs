@@ -591,9 +591,7 @@ mod windows_tests {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
-    #[cfg(windows)]
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn special_statuses_become_semantic_events() {
