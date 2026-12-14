@@ -81,6 +81,16 @@ static int download_thread_fn(void *arg) {
   bool paused = atomic_load(&dl->pause_requested);
 
   if (rc == 0) {
+#ifdef _WIN32
+    if (db_update_status(dl->id, "DONE") != 0) {
+      queue_manager_update_status(dl->id, DOWNLOAD_ERROR);
+      ipc_broadcast_status(dl->id, "Error", dl->progress);
+      LOG_ERROR("Could not persist completion of download %u", dl->id);
+      return -1;
+    }
+    if (dl->last_error[0])
+      queue_manager_set_site_error(dl->id, "");
+#endif
     dm_mutex_t *mutex = queue_manager_get_mutex();
     dm_mutex_lock(mutex);
     dl->chunk_count = 0;
@@ -89,7 +99,9 @@ static int download_thread_fn(void *arg) {
     db_delete_chunks(dl->id);
     dm_mutex_unlock(mutex);
     queue_manager_update_status(dl->id, DOWNLOAD_DONE);
+#ifndef _WIN32
     db_update_status(dl->id, "DONE");
+#endif
     ipc_broadcast_status(dl->id, "Done", 1.0f);
     LOG_INFO("Download %u completed", dl->id);
     dm_notify_send(tr("notify.download_complete"), basename_of(dl->dest_path),
@@ -465,6 +477,8 @@ void scheduler_report_progress(void) {
   }
 
   /* Persist per‑chunk progress so a crash loses at most one tick. */
+#ifndef _WIN32
+  /* Windows records progress after the worker has flushed the output. */
   ChunkProgressSnapshot chunk_snaps[64];
   int cn = queue_manager_snapshot_chunk_progress(chunk_snaps, 64);
   for (int i = 0; i < cn; i++) {
@@ -472,5 +486,6 @@ void scheduler_report_progress(void) {
                              chunk_snaps[i].range_start,
                              chunk_snaps[i].bytes_done);
   }
+#endif
   tray_set_progress(tray_received, unknown_total ? 0 : tray_total);
 }

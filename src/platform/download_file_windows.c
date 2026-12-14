@@ -285,10 +285,15 @@ static bool delete_open_file(HANDLE file) {
 }
 
 static bool set_length(HANDLE file, uint64_t size) {
-  if (!size)
-    return true;
+#ifdef CDM_ENABLE_TEST_FAILPOINTS
+  if (size && getenv("CDM_TEST_DISK_FULL_ALLOCATE")) {
+    SetLastError(ERROR_DISK_FULL);
+    return false;
+  }
+#endif
   DWORD ignored;
-  if (!DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &ignored, NULL))
+  if (size && !DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0,
+                              &ignored, NULL))
     return false;
   FILE_END_OF_FILE_INFO end = {.EndOfFile.QuadPart = (LONGLONG)size};
   return SetFileInformationByHandle(file, FileEndOfFileInfo, &end, sizeof(end)) != 0;
@@ -309,7 +314,7 @@ int file_download_reserve(const char *target, uint64_t size, FileIdentity *ident
   int result = -1;
   if (file != INVALID_HANDLE_VALUE) {
     if (regular_object(file, false) &&
-        (!identity || read_identity(file, identity)) && set_length(file, size)) {
+        (!identity || read_identity(file, identity)) && (!size || set_length(file, size))) {
       result = 0;
     } else {
       DWORD error = GetLastError();
@@ -330,7 +335,7 @@ int file_preallocate(const char *path, uint64_t size) {
 }
 
 static int resize_reservation(const char *target, uint64_t size,
-                              const FileIdentity *identity) {
+                              const FileIdentity *identity, bool reset) {
   if (size > INT64_MAX) {
     SetLastError(ERROR_ARITHMETIC_OVERFLOW);
     return -1;
@@ -344,9 +349,10 @@ static int resize_reservation(const char *target, uint64_t size,
   if (file != INVALID_HANDLE_VALUE) {
     LARGE_INTEGER existing;
     if (GetFileSizeEx(file, &existing)) {
-      if (existing.QuadPart != 0)
+      if (existing.QuadPart != 0 && !reset)
         SetLastError(ERROR_FILE_EXISTS);
-      else if (set_length(file, size))
+      else if ((!existing.QuadPart || set_length(file, 0)) &&
+               (!size || set_length(file, size)))
         result = 0;
     }
     close_file(file);
@@ -356,7 +362,7 @@ static int resize_reservation(const char *target, uint64_t size,
 }
 
 int file_preallocate_reserved(const char *path, uint64_t size) {
-  return resize_reservation(path, size, NULL);
+  return resize_reservation(path, size, NULL, false);
 }
 
 int file_download_resize_owned(const char *path, uint64_t size,
@@ -365,7 +371,16 @@ int file_download_resize_owned(const char *path, uint64_t size,
     SetLastError(ERROR_INVALID_PARAMETER);
     return -1;
   }
-  return resize_reservation(path, size, identity);
+  return resize_reservation(path, size, identity, false);
+}
+
+int file_download_reset_owned(const char *path, uint64_t size,
+                              const FileIdentity *identity) {
+  if (!identity) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return -1;
+  }
+  return resize_reservation(path, size, identity, true);
 }
 
 int file_download_remove_owned(const char *target, const FileIdentity *identity) {
@@ -452,6 +467,12 @@ int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offse
     SetLastError(ERROR_ARITHMETIC_OVERFLOW);
     return -1;
   }
+#ifdef CDM_ENABLE_TEST_FAILPOINTS
+  if (offset >= 64 * 1024 && getenv("CDM_TEST_DISK_FULL_WRITE")) {
+    SetLastError(ERROR_DISK_FULL);
+    return -1;
+  }
+#endif
   OVERLAPPED operation = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
   operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
   if (!operation.hEvent)
@@ -466,7 +487,25 @@ int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offse
   return ok && written == size ? 0 : -1;
 }
 
-bool file_download_size(const char *target, uint64_t *size) {
+bool file_download_flush(FileHandle file) {
+  return FlushFileBuffers(file->handle) != 0;
+}
+
+bool file_download_handle_size(FileHandle file, uint64_t *size) {
+  LARGE_INTEGER length;
+  if (!GetFileSizeEx(file->handle, &length))
+    return false;
+  *size = (uint64_t)length.QuadPart;
+  return true;
+}
+
+bool file_download_disk_full(void) {
+  DWORD error = GetLastError();
+  return error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL;
+}
+
+bool file_download_size_owned(const char *target, const FileIdentity *identity,
+                              uint64_t *size) {
   if (!size) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return false;
@@ -475,7 +514,7 @@ bool file_download_size(const char *target, uint64_t *size) {
   if (!open_download_path(&path, target))
     return false;
   HANDLE file = open_output(&path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL);
+                            FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, identity);
   bool ok = false;
   if (file != INVALID_HANDLE_VALUE) {
     LARGE_INTEGER length;
@@ -486,6 +525,10 @@ bool file_download_size(const char *target, uint64_t *size) {
   }
   close_path(&path);
   return ok;
+}
+
+bool file_download_size(const char *target, uint64_t *size) {
+  return file_download_size_owned(target, NULL, size);
 }
 
 uint64_t file_get_size(const char *path) {

@@ -31,10 +31,17 @@ FILE *file_download_read_owned(const char *path, const FileIdentity *identity,
                               uint64_t *size);
 int file_download_resize_owned(const char *path, uint64_t size,
                                const FileIdentity *identity);
+int file_download_reset_owned(const char *path, uint64_t size,
+                              const FileIdentity *identity);
 int file_download_remove_owned(const char *path, const FileIdentity *identity);
+bool file_download_flush(FileHandle file);
+bool file_download_handle_size(FileHandle file, uint64_t *size);
+bool file_download_disk_full(void);
 
 /* On failure, GetLastError distinguishes missing paths from open errors. */
 bool file_download_size(const char *path, uint64_t *size);
+bool file_download_size_owned(const char *path, const FileIdentity *identity,
+                              uint64_t *size);
 #else
 typedef int FileHandle;
 #define INVALID_FILE_HANDLE (-1)

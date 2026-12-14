@@ -59,7 +59,7 @@ def running_daemon(executable, env, transcript):
 def check_db(path, expected_rows):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
-        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        assert db.execute("PRAGMA user_version").fetchone() == (14,)
         rows = db.execute("SELECT id, url, status FROM downloads ORDER BY id").fetchall()
         assert rows == expected_rows, rows
         if expected_rows:

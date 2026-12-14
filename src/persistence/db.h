@@ -73,6 +73,13 @@ int db_insert_reserved_download(uint32_t id, const char *url,
 int db_insert_reserved_download_auto(uint32_t id, const char *url,
                                      const char *dest_path,
                                      const RequestOptions *opts);
+#ifdef _WIN32
+int db_insert_owned_download(uint32_t id, const char *url, const char *path,
+                             const RequestOptions *opts, bool auto_filename,
+                             const FileIdentity *identity);
+int db_set_owned_output(uint32_t id, const char *path,
+                        const FileIdentity *identity);
+#endif
 /* 0 = deleted, 1 = refused by status, 2 = not found, -1 = database or file error.
  * Only DONE downloads may delete files. A missing file allows history removal. */
 int db_delete_download(uint32_t id, int delete_file);

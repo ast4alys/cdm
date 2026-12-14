@@ -947,11 +947,14 @@ static uint32_t reserve_download(const char *url, const char *dest,
       download->reserved_file = true;
 #ifdef _WIN32
       download->has_file_identity = true;
-#endif
+      int saved = db_insert_owned_download(id, url, unique_dest, opts, auto_filename,
+                                          &download->file_identity);
+#else
       int saved = auto_filename
                       ? db_insert_reserved_download_auto(id, url, unique_dest,
                                                          opts)
                       : db_insert_reserved_download(id, url, unique_dest, opts);
+#endif
       if (saved == 0)
         break;
 #ifdef _WIN32

@@ -7,6 +7,7 @@
 #include "../persistence/db.h"
 #include "../platform/curl_client.h"
 #include "../platform/file_io.h"
+#include "../platform/diskspace.h"
 #include "../platform/paths.h"
 #include "../platform/thread.h"
 #include "../platform/spawn.h"
@@ -24,6 +25,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <unistd.h>
@@ -168,7 +170,13 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
   bool moved = strcmp(old_path, resolved) != 0;
   dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
   dm_mutex_lock(mutex);
+#ifdef _WIN32
+  int persisted = moved && d->reserved_file
+                      ? db_set_owned_output(d->id, resolved, &new_identity)
+                      : db_update_resolved_destination(d->id, resolved);
+#else
   int persisted = db_update_resolved_destination(d->id, resolved);
+#endif
   if (persisted == 0) {
     snprintf(d->dest_path, sizeof(d->dest_path), "%s", resolved);
 #ifdef _WIN32
@@ -207,13 +215,27 @@ static void remove_partial_file(struct Download *d) {
 #endif
 }
 
+static bool checkpoint_saved(int result) {
+#ifdef _WIN32
+  return result == 0;
+#else
+  /* Linux also runs this engine with transient downloads. */
+  (void)result;
+  return true;
+#endif
+}
+
 /**
  * Discard all chunk state for a download.  If `also_delete_file` is true
  * the destination file is removed from disk.
  */
-static void clear_resume_state(struct Download *d, bool also_delete_file) {
+static int clear_resume_state(struct Download *d, bool also_delete_file) {
   dm_mutex_t *mutex = queue_manager_get_mutex();
   dm_mutex_lock(mutex);
+  if (!checkpoint_saved(db_delete_chunks(d->id))) {
+    dm_mutex_unlock(mutex);
+    return -1;
+  }
   memset(d->chunks, 0, sizeof(d->chunks));
   d->chunk_count = 0;
   d->total_size = 0;
@@ -221,12 +243,68 @@ static void clear_resume_state(struct Download *d, bool also_delete_file) {
   atomic_store(&d->bytes_downloaded, 0);
   for (int i = 0; i < QM_MAX_CHUNKS; i++)
     atomic_store(&d->chunk_live_bytes[i], 0);
-  db_delete_chunks(d->id);
-  db_update_total_size(d->id, 0);
+  int saved = db_update_total_size(d->id, 0);
   dm_mutex_unlock(mutex);
   if (also_delete_file && d->dest_path[0] != '\0')
     remove_partial_file(d);
+  return checkpoint_saved(saved) ? 0 : -1;
 }
+
+#ifdef _WIN32
+static int compare_chunk_start(const void *left, const void *right) {
+  uint64_t a = ((const DownloadChunk *)left)->range_start;
+  uint64_t b = ((const DownloadChunk *)right)->range_start;
+  return (a > b) - (a < b);
+}
+
+static bool valid_checkpoint(const struct Download *d, uint64_t size,
+                             uint64_t on_disk, uint64_t *received) {
+  if (!size || d->total_size != size || on_disk != size ||
+      d->chunk_count < 1 || d->chunk_count > QM_MAX_CHUNKS)
+    return false;
+  DownloadChunk sorted[QM_MAX_CHUNKS];
+  memcpy(sorted, d->chunks, (size_t)d->chunk_count * sizeof(*sorted));
+  qsort(sorted, (size_t)d->chunk_count, sizeof(*sorted), compare_chunk_start);
+  uint64_t next = 0, written = 0;
+  for (int i = 0; i < d->chunk_count; ++i) {
+    const DownloadChunk *chunk = &sorted[i];
+    if (chunk->range_start != next || chunk->range_end < next ||
+        chunk->range_end >= size || chunk->bytes_done > chunk->range_end - next + 1)
+      return false;
+    written += chunk->bytes_done;
+    next = chunk->range_end + 1;
+  }
+  if (next != size)
+    return false;
+  *received = written;
+  return true;
+}
+
+static void report_disk_full(struct Download *d) {
+  queue_manager_set_site_error(d->id, "Insufficient disk space");
+  LOG_WARN("Insufficient disk space for download %u", d->id);
+}
+
+static int allocate_owned_output(struct Download *d, uint64_t size) {
+  if (!d->has_file_identity) {
+    int result = file_download_reserve(d->dest_path, 0, &d->file_identity);
+    if (result != 0)
+      return result;
+    if (db_set_owned_output(d->id, d->dest_path, &d->file_identity) != 0) {
+      (void)file_download_remove_owned(d->dest_path, &d->file_identity);
+      return -1;
+    }
+    d->reserved_file = true;
+    d->has_file_identity = true;
+  }
+  int result = file_download_reset_owned(d->dest_path, size, &d->file_identity);
+  if (result != 0 && GetLastError() == ERROR_FILE_INVALID)
+    return -2;
+  if (result != 0 && file_download_disk_full())
+    report_disk_full(d);
+  return result;
+}
+#endif
 
 /* Public API */
 
@@ -313,11 +391,12 @@ static int engine_run_download_impl(struct Download *d) {
     queue_manager_set_site_error(d->id, "Cannot verify ownership of the partial file");
     return -4;
   }
-  uint64_t current_size;
+  uint64_t current_size = 0;
   if (d->has_file_identity &&
-      !file_download_size(d->dest_path, &current_size) &&
-      GetLastError() == ERROR_FILE_NOT_FOUND) {
-    clear_resume_state(d, true);
+      !file_download_size_owned(d->dest_path, &d->file_identity, &current_size)) {
+    bool missing = GetLastError() == ERROR_FILE_NOT_FOUND;
+    queue_manager_set_site_error(d->id, missing ? "Partial file is missing"
+                                              : "Cannot verify ownership of the partial file");
     return -4;
   }
 #else
@@ -376,9 +455,12 @@ static int engine_run_download_impl(struct Download *d) {
     return -1;
   }
 #ifdef _WIN32
-  if (info.total_size > INT64_MAX)
-    return -3;
+  if (info.total_size > INT64_MAX) {
+    queue_manager_set_site_error(d->id, "HTTP response size exceeds supported file offsets");
+    return -4;
+  }
 #endif
+  req_ctx.required_range_total = info.total_size;
 
   if (resolve_auto_filename(d, &info) != 0)
     return -1;
@@ -401,7 +483,14 @@ static int engine_run_download_impl(struct Download *d) {
         strcmp(d->last_modified, info.last_modified) != 0));
   if (validator_changed) {
     LOG_INFO("Download %u: validator changed; restarting from byte zero", d->id);
-    clear_resume_state(d, true);
+    if (clear_resume_state(d,
+#ifdef _WIN32
+                          false
+#else
+                          true
+#endif
+                           ) != 0)
+      return -1;
   }
 
   if (strcmp(d->etag, info.etag) != 0 ||
@@ -426,6 +515,26 @@ static int engine_run_download_impl(struct Download *d) {
   /* --- Determine whether we are resuming and sanity‑check state --- */
   bool resuming = (d->chunk_count > 0);
 
+#ifdef _WIN32
+  uint64_t received = 0;
+  if (resuming &&
+      (!valid_checkpoint(d, info.total_size, current_size, &received) ||
+       !info.supports_ranges || (received && !if_range[0]))) {
+    LOG_INFO("Download %u: restarting from byte zero", d->id);
+    if (clear_resume_state(d, false) != 0)
+      return -1;
+    resuming = false;
+    received = 0;
+  }
+  DiskSpace disk;
+  if (info.total_size > received && d->has_file_identity &&
+      (resuming || current_size == 0) &&
+      diskspace_get(d->dest_path, &disk) &&
+      disk.free_bytes < info.total_size - received) {
+    report_disk_full(d);
+    return -1;
+  }
+#else
   if (resuming) {
     uint64_t on_disk = file_get_size(d->dest_path);
     bool stale = (d->total_size != 0 && info.total_size != d->total_size);
@@ -434,10 +543,12 @@ static int engine_run_download_impl(struct Download *d) {
       LOG_ERROR("Resume data for download %u is stale (size mismatch), "
                 "restarting from scratch",
                 d->id);
-      clear_resume_state(d, true);
+      if (clear_resume_state(d, true) != 0)
+        return -1;
       resuming = false;
     }
   }
+#endif
 
   if (resuming && if_range[0])
     req_ctx.if_range = if_range;
@@ -445,8 +556,10 @@ static int engine_run_download_impl(struct Download *d) {
   dm_mutex_t *mutex = queue_manager_get_mutex();
   dm_mutex_lock(mutex);
   d->total_size = info.total_size;
-  db_update_total_size(d->id, info.total_size);
+  int saved_size = db_update_total_size(d->id, info.total_size);
   dm_mutex_unlock(mutex);
+  if (!checkpoint_saved(saved_size))
+    return -1;
 
   /* --- Build the list of ranges to fetch --- */
   Range ranges[MAX_WORKERS];
@@ -513,17 +626,7 @@ static int engine_run_download_impl(struct Download *d) {
     LOG_INFO("Using %d worker(s)", n_ranges);
 
 #ifdef _WIN32
-    int prealloc_rc;
-    if (d->has_file_identity) {
-      prealloc_rc = file_download_resize_owned(d->dest_path, info.total_size,
-                                               &d->file_identity);
-      if (prealloc_rc && GetLastError() == ERROR_FILE_INVALID)
-        return -3;
-    } else {
-      prealloc_rc = file_download_reserve(d->dest_path, info.total_size,
-                                          &d->file_identity);
-      d->has_file_identity = prealloc_rc == 0;
-    }
+    int prealloc_rc = allocate_owned_output(d, info.total_size);
 #else
     int prealloc_rc = d->reserved_file && access(d->dest_path, F_OK) == 0
                           ? file_preallocate_reserved(d->dest_path,
@@ -541,10 +644,18 @@ static int engine_run_download_impl(struct Download *d) {
 
     /* Persist the fresh plan so a later resume can pick it up. */
     dm_mutex_lock(mutex);
-    db_delete_chunks(d->id);
+    if (!checkpoint_saved(db_delete_chunks(d->id))) {
+      dm_mutex_unlock(mutex);
+      return -1;
+    }
     d->chunk_count = 0;
     for (int i = 0; i < n_ranges && i < QM_MAX_CHUNKS; i++) {
-      db_insert_chunk(d->id, ranges[i].start, ranges[i].end);
+      if (!checkpoint_saved(db_insert_chunk(d->id, ranges[i].start, ranges[i].end))) {
+        db_delete_chunks(d->id);
+        d->chunk_count = 0;
+        dm_mutex_unlock(mutex);
+        return -1;
+      }
       d->chunks[i] = (DownloadChunk){ranges[i].start, ranges[i].end, 0};
       d->chunk_count++;
       atomic_store(&d->chunk_live_bytes[i], 0);
@@ -582,10 +693,16 @@ static int engine_run_download_impl(struct Download *d) {
 
   /* Flush per‑chunk progress to DB regardless of outcome. */
   dm_mutex_lock(mutex);
+  bool saved_progress = !result.checkpoint_failed;
   for (int i = 0; i < d->chunk_count; i++) {
     uint64_t bytes = atomic_load(&d->chunk_live_bytes[i]);
-    d->chunks[i].bytes_done = bytes;
-    db_update_chunk_progress(d->id, d->chunks[i].range_start, bytes);
+    if (!result.checkpoint_failed &&
+        checkpoint_saved(db_update_chunk_progress(d->id, d->chunks[i].range_start, bytes)))
+      d->chunks[i].bytes_done = bytes;
+    else {
+      atomic_store(&d->chunk_live_bytes[i], d->chunks[i].bytes_done);
+      saved_progress = false;
+    }
   }
   dm_mutex_unlock(mutex);
 
@@ -595,20 +712,39 @@ static int engine_run_download_impl(struct Download *d) {
   bool user_stopped =
       atomic_load(&d->cancel_requested) || atomic_load(&d->pause_requested);
 
+  if (result.output_error || !saved_progress) {
+#ifdef _WIN32
+    if (result.disk_full)
+      report_disk_full(d);
+#endif
+    return -1;
+  }
+
   if (result.range_invalidated && !user_stopped) {
     LOG_INFO("Download %u: origin rejected resume validator; restarting", d->id);
-    clear_resume_state(d, true);
+    if (clear_resume_state(d,
+#ifdef _WIN32
+                          false
+#else
+                          true
+#endif
+                           ) != 0)
+      return -1;
     return engine_run_download_impl(d);
   }
 
   /* --- Fallback: single‑connection retry if parallel failed --- */
   bool tried_single_fallback = false;
-  if (!result.all_succeeded && n_ranges > 1 && !user_stopped) {
+  if (!result.all_succeeded && (n_ranges > 1 || result.range_rejected) &&
+      !user_stopped) {
     LOG_ERROR(
         "Parallel download failed, retrying with a single connection...");
     tried_single_fallback = true;
     dm_mutex_lock(mutex);
-    db_delete_chunks(d->id);
+    if (!checkpoint_saved(db_delete_chunks(d->id))) {
+      dm_mutex_unlock(mutex);
+      return -1;
+    }
     memset(d->chunks, 0, sizeof(d->chunks));
     d->chunk_count = 0;
     d->progress = 0.0f;
@@ -616,6 +752,10 @@ static int engine_run_download_impl(struct Download *d) {
     for (int i = 0; i < QM_MAX_CHUNKS; i++)
       atomic_store(&d->chunk_live_bytes[i], 0);
     dm_mutex_unlock(mutex);
+#ifdef _WIN32
+    if (allocate_owned_output(d, info.total_size) != 0)
+      return -1;
+#endif
     Range single_range = {
         .start = 0,
         .end = info.total_size ? info.total_size - 1 : 0,
@@ -633,8 +773,13 @@ static int engine_run_download_impl(struct Download *d) {
   }
 
   if (!result.all_succeeded) {
+#ifdef _WIN32
+    if (result.disk_full)
+      report_disk_full(d);
+#else
     if (tried_single_fallback && d->dest_path[0] != '\0')
       remove_partial_file(d);
+#endif
     if (user_stopped) {
       LOG_WARN("Download %u %s by user", d->id,
                atomic_load(&d->cancel_requested) ? "canceled" : "paused");

@@ -69,6 +69,9 @@ if(WIN32)
     downloadmgr_enable_sanitizer(cdm_windows_runtime)
     target_compile_definitions(cdm_windows_runtime PRIVATE
         CDM_WINDOWS_LIFECYCLE _CRT_SECURE_NO_WARNINGS)
+    if(BUILD_TESTING)
+        target_compile_definitions(cdm_windows_runtime PRIVATE CDM_ENABLE_TEST_FAILPOINTS=1)
+    endif()
 
     add_library(cdm_windows_lifecycle_compile OBJECT
         src/main.c
@@ -123,6 +126,11 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_http.py"
                 "$<TARGET_FILE:cdm>")
             set_tests_properties(test_windows_http PROPERTIES TIMEOUT 90
+                RESOURCE_LOCK cdm_windows_daemon)
+            add_test(NAME test_windows_http_recovery COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_windows_http_recovery.py"
+                "$<TARGET_FILE:cdm>")
+            set_tests_properties(test_windows_http_recovery PROPERTIES TIMEOUT 120
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_state COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_state.py"
