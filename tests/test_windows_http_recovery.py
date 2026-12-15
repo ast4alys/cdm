@@ -14,8 +14,10 @@ import sys
 import tempfile
 import threading
 
-from test_daemon_lifecycle_windows import isolated_environment, socket_path, wait_named_pipe, win_function
-from test_windows_http import Origin, add, http_origin, list_rows, until, update_default_queue, wait_for_state
+from test_daemon_lifecycle_windows import isolated_environment, win_function
+from test_windows_http import (
+    Origin, add, connect, http_origin, list_rows, until, update_default_queue, wait_for_state,
+)
 from test_windows_state import command, running_daemon, status
 
 MIB = 1 << 20
@@ -235,7 +237,15 @@ def check_seeded_resume(executable, env, root, output, database, server, origin)
         assert update_default_queue(executable, env) == b"\0"
         configure_origin(server, mode="high")
         command(executable, env, "cli", "resume", jobs[0])
-        wait_for_state(executable, env, jobs[0], "DONE")
+        try:
+            # The sparse-file write must be flushed before the daemon reports DONE.
+            wait_for_state(executable, env, jobs[0], "DONE", timeout=30)
+        except AssertionError:
+            with server.request_lock:
+                requests, sent = server.requests.copy(), server.sent
+            print(f"Sparse resume failed: requests={requests}, bytes offered={sent}",
+                  file=sys.stderr)
+            raise
         assert server.requests == [((TAIL_START, HIGH_SIZE - 1), ETAG)], server.requests
         assert server.sent == len(TAIL) and high.stat().st_size == HIGH_SIZE
         with high.open("rb") as file:
@@ -284,9 +294,7 @@ def check_disk_full(executable, env, root, output, database, server, origin):
         configure_origin(server, body=SEGMENTED[:2 * MIB], ranges=False)
         failing_env = {**env, f"CDM_TEST_DISK_FULL_{stage}": "1"}
         with running_daemon(executable, failing_env, root / f"disk-{stage}.txt") as daemon:
-            path = socket_path(command(executable, failing_env, "doctor").stdout)
-            assert wait_named_pipe(path, 3000)
-            with open(path, "r+b", buffering=0) as pipe:
+            with connect(executable, failing_env) as pipe:
                 assert pipe.write(struct.pack("<II", 0, 8)) == 8  # MSG_SUBSCRIBE
                 job = add(executable, failing_env, f"{origin}/disk-{stage}.bin", output)
                 wait_for_state(executable, failing_env, job, "ERROR")

@@ -3,6 +3,7 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
+import errno
 import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -128,6 +129,34 @@ def until(predicate, description, timeout=10):
     raise AssertionError(description)
 
 
+def connect(executable, env):
+    path = socket_path(command(executable, env, "doctor").stdout)
+
+    def open_listener():
+        if not wait_named_pipe(path, 250):
+            return None
+        try:
+            return open(path, "r+b", buffering=0)
+        except OSError as error:
+            # Another connection can take the listening instance after the wait.
+            if error.errno not in (errno.ENOENT, errno.EINVAL, errno.EBUSY):
+                raise
+            return None
+
+    return until(open_listener, f"could not connect to {path}")
+
+
+def exchange(pipe, kind, payload, size):
+    wire = struct.pack("<II", len(payload), kind) + payload
+    assert pipe.write(wire) == len(wire)
+    reply = bytearray()
+    while len(reply) < size:
+        part = pipe.read(size - len(reply))
+        assert part, (kind, len(reply))
+        reply.extend(part)
+    return reply
+
+
 def list_rows(executable, env, state=None):
     args = ["cli", "list"]
     if state:
@@ -152,24 +181,16 @@ def update_default_queue(executable, env, start=b"", stop=b"", action=b"none", m
     # Queue and MsgHeader from download_record.h and ipc_protocol.h (Win64 ABI).
     queue = struct.pack("<I128sii6s6s16s512sq", 1, b"Default", 0, maximum,
                         start, stop, action, action_arg, 0)
-    frame = struct.pack("<II", len(queue), 47) + queue  # MSG_QUEUE_UPDATE
-    pipe = socket_path(command(executable, env, "doctor").stdout)
-    assert wait_named_pipe(pipe, 3000), f"queue IPC pipe unavailable: {pipe}"
-    with open(pipe, "r+b", buffering=0) as connection:
-        assert connection.write(frame) == len(frame)
-        return connection.read(1)
+    with connect(executable, env) as pipe:
+        return exchange(pipe, 47, queue, 1)  # MSG_QUEUE_UPDATE
 
 
 def remove_download(executable, env, download_id, delete_file):
-    frame = struct.pack("<IIIB", 5, 44, int(download_id), delete_file)  # MSG_REMOVE_DOWNLOAD
-    pipe = socket_path(command(executable, env, "doctor").stdout)
-    assert wait_named_pipe(pipe, 3000), f"remove IPC pipe unavailable: {pipe}"
+    payload = struct.pack("<IB", int(download_id), delete_file)
 
     def remove_after_worker_exits():
-        with open(pipe, "r+b", buffering=0) as connection:
-            assert connection.write(frame) == len(frame)
-            result = connection.read(1)
-        assert result, "daemon closed the pipe without a remove result"
+        with connect(executable, env) as pipe:
+            result = exchange(pipe, 44, payload, 1)  # MSG_REMOVE_DOWNLOAD
         return result if result != b"\x02" else None
 
     # DONE can be visible while the scheduler still owns the worker.
@@ -380,20 +401,18 @@ def check_media_admission(executable, env, root, destinations, server, origin):
             assert not any(destinations.glob(f".cdm-media-{job}-*"))
 
         # The v3 adaptive offer and confirmation use the same owned reservation path.
-        pipe = socket_path(command(executable, env, "doctor").stdout)
         offer = {"kind": "hls", "request_id": "adaptive-fixture",
                  "url": origin + "/offer/master.m3u8", "filename": "offer.ts",
                  "cookie": "fixture=1"}
-        with open(pipe, "r+b", buffering=0) as connection:
-            payload = json.dumps(offer).encode()
-            connection.write(struct.pack("<II", len(payload), 80) + payload)
-            offer_id = struct.unpack("<I", connection.read(4))[0]
+        with connect(executable, env) as pipe:
+            # Read the complete Win64 IpcBrowserOffer before closing the pipe.
+            reply = exchange(pipe, 80, json.dumps(offer).encode(), 4888)
+            offer_id = struct.unpack_from("<I", reply)[0]
             assert offer_id
-        with open(pipe, "r+b", buffering=0) as connection:
+        with connect(executable, env) as pipe:
             payload = json.dumps({"offer_id": offer_id,
                                   "dest_path": str(destinations / "offer.ts")}).encode()
-            connection.write(struct.pack("<II", len(payload), 81) + payload)
-            result, job = struct.unpack("<II", connection.read(8))
+            result, job = struct.unpack("<II", exchange(pipe, 81, payload, 8))
             assert result == 0 and job
         wait_for_state(executable, env, str(job), "DONE")
         database = Path(env["CDM_DATA_HOME"]) / "downloads.db"

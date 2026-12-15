@@ -3,7 +3,6 @@
 
 import base64
 from contextlib import closing
-import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -13,8 +12,8 @@ import sys
 import tempfile
 import threading
 
-from test_daemon_lifecycle_windows import isolated_environment, socket_path, wait_named_pipe
-from test_windows_http import until
+from test_daemon_lifecycle_windows import isolated_environment
+from test_windows_http import connect, exchange, until
 from test_windows_import_export import export_archive
 from test_windows_scanner import scanner_settings
 from test_windows_state import command, running_daemon
@@ -37,34 +36,6 @@ class DenyingProxy(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
-
-
-def exchange(pipe, kind, payload, size):
-    wire = struct.pack("<II", len(payload), kind) + payload
-    assert pipe.write(wire) == len(wire)
-    reply = bytearray()
-    while len(reply) < size:
-        part = pipe.read(size - len(reply))
-        assert part, (kind, len(reply))
-        reply.extend(part)
-    return reply
-
-
-def connect(executable, env):
-    path = socket_path(command(executable, env, "doctor").stdout)
-
-    def open_listener():
-        if not wait_named_pipe(path, 250):
-            return None
-        try:
-            return open(path, "r+b", buffering=0)
-        except OSError as error:
-            # Another connection can take the listening instance after the wait.
-            if error.errno not in (errno.ENOENT, errno.EINVAL, errno.EBUSY):
-                raise
-            return None
-
-    return until(open_listener, f"could not connect to {path}")
 
 
 def offer(pipe, request_id, **overrides):

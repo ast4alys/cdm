@@ -14,9 +14,9 @@ import time
 
 from test_daemon_lifecycle_windows import close_handle, isolated_environment, open_process, wait_process
 from test_native_host_protocol import check_frame_boundaries, decode_frames, frame
-from test_windows_http import Origin, http_origin, until, wait_for_state
+from test_windows_http import Origin, connect, exchange, http_origin, until, wait_for_state
 from test_windows_state import command, status
-from test_windows_youtube_context import confirm, connect, exchange
+from test_windows_youtube_context import confirm
 
 
 HELLO = {"type": "hello", "protocol": 1, "browser": "chromium"}
