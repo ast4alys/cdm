@@ -140,7 +140,7 @@ you have saved the setup EXE and any logs you need.
 
 ## Install and use the test build
 
-In setup, open **Options** to choose **Add cdm to my PATH**. It starts off
+On the first setup page, choose **Add cdm to my PATH**. It starts off
 unchecked on a fresh install. The checkbox controls the current user's PATH,
 and later installers start with the installed choice. Open a new terminal
 after setup to run `cdm` from any directory.
@@ -158,8 +158,8 @@ to order release candidates and stable upgrades. The installer and application
 icons use `resources/cdm.ico`, rasterized from the Linux icon in
 `resources/cdm.svg`. Run a newer setup EXE to upgrade in place.
 To install an older version, uninstall first through Installed Apps or Programs
-and Features. User downloads, configuration, and the queue database persist
-after uninstall.
+and Features. Uninstall removes the installed program, settings, logs, and queue database.
+Completed downloads stay in their destination folders.
 Login startup is opt-in. Setup registers the native messaging host for the
 bundled extension copies. Load an extension in each browser profile that
 should use cdm.

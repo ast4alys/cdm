@@ -13,28 +13,13 @@
       </Button>
     </Page>
     <Page Name="Install">
-      <Label X="20" Y="65" Width="-20" Height="40" FontId="0">Install cdm for your Windows account.</Label>
-      <Label X="20" Y="110" Width="-20" Height="40" FontId="0">Use Options to make cdm available from the command line.</Label>
-      <Button Name="OptionsButton" X="20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
-        <Text>#(loc.InstallOptionsButton)</Text>
-        <ChangePageAction Page="Options" />
-      </Button>
+      <Label X="20" Y="65" Width="-20" Height="40" FontId="0">Install cdm on your Windows</Label>
+      <Checkbox Name="CdmAddToPath" X="20" Y="108" Width="-20" Height="24" FontId="0" TabStop="yes">Add cdm to my PATH</Checkbox>
+      <Label X="20" Y="138" Width="-20" Height="38" FontId="0">Run cdm from a new PowerShell or Command Prompt window.</Label>
       <Button Name="InstallButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">#(loc.InstallInstallButton)</Button>
       <Button Name="InstallCancelButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
         <Text>#(loc.InstallCancelButton)</Text>
         <CloseWindowAction />
-      </Button>
-    </Page>
-    <Page Name="Options">
-      <Checkbox Name="CdmAddToPath" X="20" Y="65" Width="-20" Height="24" FontId="0" TabStop="yes">Add cdm to my PATH</Checkbox>
-      <Label X="20" Y="100" Width="-20" Height="42" FontId="0">Run cdm from new PowerShell or Command Prompt windows.</Label>
-      <Button Name="OptionsOkButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
-        <Text>#(loc.OptionsOkButton)</Text>
-        <ChangePageAction Page="Install" />
-      </Button>
-      <Button Name="OptionsCancelButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
-        <Text>#(loc.OptionsCancelButton)</Text>
-        <ChangePageAction Page="Install" Cancel="yes" />
       </Button>
     </Page>
     <Page Name="Progress">
@@ -45,6 +30,7 @@
     </Page>
     <Page Name="Modify">
       <Label X="20" Y="65" Width="-20" Height="24" FontId="0">#(loc.ModifyHeader)</Label>
+      <Label X="20" Y="100" Width="-20" Height="50" FontId="0">Uninstall removes cdm, its settings, logs, and download history. Your downloaded files are kept.</Label>
       <Button Name="RepairButton" X="-220" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">#(loc.ModifyRepairButton)</Button>
       <Button Name="UninstallButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">#(loc.ModifyUninstallButton)</Button>
       <Button Name="ModifyCancelButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
@@ -65,8 +51,9 @@
     </Page>
     <Page Name="Failure">
       <Label X="20" Y="65" Width="-20" Height="24" FontId="0">#(loc.FailureHeader)</Label>
-      <Hypertext Name="FailureLogFileLink" X="20" Y="95" Width="-20" Height="24" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureHyperlinkLogText)</Hypertext>
-      <Hypertext Name="FailureMessageText" X="20" Y="126" Width="-20" Height="68" FontId="0" TabStop="yes" />
+      <Hypertext Name="FailureLogFileLink" X="20" Y="88" Width="-20" Height="46" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureHyperlinkLogText)</Hypertext>
+      <Hypertext Name="FailureMessageText" X="20" Y="136" Width="-20" Height="38" FontId="0" TabStop="yes" />
+      <Label X="20" Y="176" Width="-20" Height="38" FontId="0">If cdm files are in use, exit cdm and close browsers using its extension before retrying setup.</Label>
       <Button Name="FailureRestartButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureRestartButton)</Button>
       <Button Name="FailureCloseButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
         <Text>#(loc.FailureCloseButton)</Text>

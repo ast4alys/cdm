@@ -91,9 +91,12 @@ __declspec(dllexport) UINT WINAPI CdmQuiesce(MSIHANDLE install) {
   DWORD length = _countof(directory);
   if (MsiGetTargetPathW(install, INSTALL_DIRECTORY, directory, &length) != ERROR_SUCCESS)
     return ERROR_INSTALL_FAILURE;
+  /* A previous copy may still be running even if its MSI registration is gone. */
+  if (files_available(directory))
+    return ERROR_SUCCESS;
   bool requested = false;
   while (quiesce(directory, &requested)) {
-    int answer = message(install, INSTALLMESSAGE_USER | MB_RETRYCANCEL | MB_ICONWARNING,
+    int answer = message(install, INSTALLMESSAGE_ERROR | MB_RETRYCANCEL | MB_ICONWARNING,
         requested
           ? L"Setup is waiting for cdm to stop or release its files. Close any cdm windows "
             L"and browsers using cdm, then choose Retry. If you cancel, reopen cdm from "
@@ -112,7 +115,7 @@ __declspec(dllexport) UINT WINAPI CdmCheckFiles(MSIHANDLE install) {
   if (MsiGetPropertyW(install, L"CustomActionData", directory, &length) != ERROR_SUCCESS)
     return ERROR_INSTALL_FAILURE;
   while (!files_available(directory)) {
-    int answer = message(install, INSTALLMESSAGE_USER | MB_RETRYCANCEL | MB_ICONWARNING,
+    int answer = message(install, INSTALLMESSAGE_ERROR | MB_RETRYCANCEL | MB_ICONWARNING,
         L"An app is using the installed cdm files. Close cdm and any browser using it, "
         L"then choose Retry. Keep them closed until setup finishes.");
     if (answer != IDRETRY)
@@ -136,10 +139,34 @@ __declspec(dllexport) UINT WINAPI CdmUninstallCommit(MSIHANDLE install) {
     message(install, INSTALLMESSAGE_WARNING,
             L"Windows Installer kept the cdm executable. Its login and browser registrations "
             L"were left in place.");
-  else if (cleanup(directory))
-    message(install, INSTALLMESSAGE_WARNING,
-            L"Windows could not remove all cdm login or browser registrations.");
+  else {
+    if (cleanup(directory))
+      message(install, INSTALLMESSAGE_WARNING,
+              L"Windows could not remove all cdm login or browser registrations.");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\cdm\\Installer");
+  }
   return ERROR_SUCCESS;
+}
+
+/* A legacy component client can suppress the normal UserPath removal. Let
+ * Windows Installer remove the owned PATH segment with its normal rollback
+ * and environment-change notification, even in that case. */
+__declspec(dllexport) UINT WINAPI CdmPreparePathRemoval(MSIHANDLE install) {
+  DWORD enabled = 0, size = sizeof(enabled);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\cdm\\Installer", L"AddToPath",
+                   RRF_RT_REG_DWORD, NULL, &enabled, &size) != ERROR_SUCCESS || !enabled)
+    return ERROR_SUCCESS;
+
+  MSIHANDLE database = MsiGetActiveDatabase(install), view = 0;
+  UINT result = MsiDatabaseOpenViewW(database,
+      L"INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) "
+      L"VALUES ('CdmFinalPathRemoval', '-PATH', '[~];[CdmInstallFolder]', "
+      L"'FinalUninstallCleanup') TEMPORARY", &view);
+  if (result == ERROR_SUCCESS)
+    result = MsiViewExecute(view, 0);
+  MsiCloseHandle(view);
+  MsiCloseHandle(database);
+  return result;
 }
 
 __declspec(dllexport) UINT WINAPI CdmRollbackNotice(MSIHANDLE install) {

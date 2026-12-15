@@ -8,7 +8,7 @@
            Compressed="yes">
     <!-- Install the new payload before removing the old product. Component
          GUIDs and key paths are stable for files shared by both releases. -->
-    <MajorUpgrade Schedule="afterInstallExecute"
+    <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of cdm is already installed." />
     <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
     <Property Id="CDM_BUNDLE_ID" Secure="yes" />
@@ -20,6 +20,8 @@
                  Condition="WIX_UPGRADE_DETECTED" />
 
     <Binary Id="CdmLifecycle" SourceFile="$(var.LifecycleSource)" />
+    <CustomAction Id="CdmPreparePathRemoval" BinaryRef="CdmLifecycle" DllEntry="CdmPreparePathRemoval"
+                  Execute="immediate" Return="check" />
     <CustomAction Id="CdmQuiesce" BinaryRef="CdmLifecycle" DllEntry="CdmQuiesce"
                   Execute="immediate" Return="check" />
     <CustomAction Id="CdmRollbackNotice" BinaryRef="CdmLifecycle" DllEntry="CdmRollbackNotice"
@@ -34,8 +36,9 @@
     <CustomAction Id="CdmUninstallCommit" BinaryRef="CdmLifecycle" DllEntry="CdmUninstallCommit"
                   Execute="commit" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="CdmQuiesce" Before="InstallValidate"
-              Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CdmPreparePathRemoval" Before="RemoveEnvironmentStrings"
+              Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="CdmQuiesce" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CdmRollbackNotice" After="InstallInitialize"
               Condition="CdmShutdownRequested" />
       <!-- Also runs in the old product's nested removal, when it has these actions. -->

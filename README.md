@@ -11,7 +11,7 @@ The current release is [`v0.4.2-rc1`](https://github.com/opu-hossain/cdm/release
 When a release includes Windows, download `cdm-<version>-windows-x86_64-setup.exe`
 from that release. Run it from your Windows account, then launch cdm from Start.
 The same offline wizard upgrades an existing installation when you run a newer
-setup. In **Options**, enable **Add cdm to my PATH** if you want to use the
+setup. On the first setup page, enable **Add cdm to my PATH** if you want to use the
 CLI from a new terminal. Choose **Browser setup** after installation to load
 the bundled extensions in Chrome, Edge, or Firefox.
 

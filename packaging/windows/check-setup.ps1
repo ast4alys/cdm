@@ -63,6 +63,10 @@ function Read-Column([string]$Sql) {
     $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
 }
 $media = @(Read-Column 'SELECT `Cabinet` FROM `Media`')
+$preflight = Read-Column 'SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action` = ''CdmQuiesce'''
+if ($preflight -cne 'NOT UPGRADINGPRODUCTCODE') {
+    throw 'Setup must check for a running cdm even when the previous install is unregistered.'
+}
 $streams = @(Read-Column 'SELECT `Name` FROM `_Streams`')
 if ($media.Count -ne 1 -or $media[0] -notmatch '^#.+$' -or $media[0].Substring(1) -cnotin $streams) {
     throw 'Expected one internal cabinet in the MSI.'
@@ -120,7 +124,7 @@ foreach ($browser in @('Google\Chrome', 'Microsoft\Edge', 'Mozilla')) {
 }
 
 [xml]$theme = Get-Content -LiteralPath "$inspect/ba/thm.xml" -Raw
-if (!$theme.SelectSingleNode("//*[local-name()='Checkbox' and @Name='CdmAddToPath']")) {
+if (!$theme.SelectSingleNode("//*[local-name()='Page' and @Name='Install']/*[local-name()='Checkbox' and @Name='CdmAddToPath']")) {
     throw 'The setup theme is missing the PATH checkbox.'
 }
 

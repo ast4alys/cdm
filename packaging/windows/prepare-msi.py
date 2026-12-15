@@ -156,6 +156,46 @@ def write_payload(source, files, target):
         wix_element(directory_cleanup[path], "RemoveFolder",
                     Id=f"Remove_{path_guid(path).hex}", Directory=node.attrib["Id"], On="uninstall")
 
+    # Older MSI registrations can retain component references after the public
+    # uninstall entry disappears. Remove the current install's manifest files
+    # explicitly on final removal, using MSI's transactional RemoveFiles action.
+    cleanup = wix_element(directory, "Component", Id="FinalUninstallCleanup",
+                          Guid=str(path_guid(Path("FinalUninstallCleanup"))))
+    wix_element(cleanup, "RegistryValue", Root="HKCU", Key=r"Software\cdm\Installer",
+                Name="FinalUninstallCleanup", Type="integer", Value="1", KeyPath="yes")
+    wix_element(group, "ComponentRef", Id="FinalUninstallCleanup")
+    def install_folder(path):
+        return "[CdmInstallFolder]" + ("\\".join(path.parts))
+
+    cleanup_files = {}
+    for relative in [*inputs, Path("share/cdm/install-source")]:
+        folder = install_folder(relative.parent)
+        cleanup_files.setdefault(folder, []).append(relative.name)
+    cleanup_files.setdefault("[CdmInstallFolder]share", [])
+    cleanup_files["[LocalAppDataFolder]cdm"] = [
+        "downloads.db", "downloads.db-wal", "downloads.db-shm", "downloads.db-journal", "daemon.log",
+    ]
+    cleanup_files["[AppDataFolder]cdm"] = [
+        "config.toml", "update-state.json", "daemon.log", "daemon.log.*",
+        "gui.log", "gui.log.*", "native-host.log", "native-host.log.*",
+    ]
+    for path in directories:
+        cleanup_files.setdefault(install_folder(path), [])
+    shortcut_folders = ("[ProgramMenuFolder]", "[DesktopFolder]")
+    for folder in shortcut_folders:
+        cleanup_files[folder] = ["cdm.lnk"]
+    for index, (folder, names) in enumerate(cleanup_files.items()):
+        prop = f"CdmRemovalDir{index}"
+        wix_element(fragment, "SetProperty", Id=prop, Value=folder,
+                    After="InstallValidate", Sequence="execute",
+                    Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE')
+        for number, name in enumerate(names):
+            wix_element(cleanup, "RemoveFile", Id=f"CdmRemoveFile{index}_{number}",
+                        Property=prop, Name=name, On="uninstall")
+        if folder not in shortcut_folders:
+            wix_element(cleanup, "RemoveFolder", Id=f"CdmRemoveDir{index}",
+                        Property=prop, On="uninstall")
+
     ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
 
 
