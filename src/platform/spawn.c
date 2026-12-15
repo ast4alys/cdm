@@ -147,6 +147,19 @@ bool spawn_find_in_path(const char *name, char *buf, size_t buf_size) {
   return found;
 }
 
+static bool find_winget_ffmpeg(void) {
+  static const wchar_t suffix[] = L"\\Microsoft\\WinGet\\Links\\ffmpeg.exe";
+  wchar_t path[4096];
+  DWORD capacity = _countof(path) - _countof(suffix) + 1;
+  DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", path, capacity);
+  if (length < 3 || length >= capacity || path[1] != L':' ||
+      (path[2] != L'\\' && path[2] != L'/'))
+    return false;
+  /* Explorer can start the daemon with a PATH from before WinGet installed FFmpeg. */
+  memcpy(path + length, suffix, sizeof(suffix));
+  return executable_path(path, ffmpeg_executable, sizeof(ffmpeg_executable));
+}
+
 static BOOL CALLBACK locate_ffmpeg(PINIT_ONCE once, PVOID parameter, PVOID *context) {
   (void)once;
   (void)context;
@@ -158,7 +171,8 @@ static BOOL CALLBACK locate_ffmpeg(PINIT_ONCE once, PVOID parameter, PVOID *cont
       found = executable_path(path, ffmpeg_executable, sizeof(ffmpeg_executable));
     free(path);
   } else {
-    found = spawn_find_in_path("ffmpeg", ffmpeg_executable, sizeof(ffmpeg_executable));
+    found = spawn_find_in_path("ffmpeg", ffmpeg_executable, sizeof(ffmpeg_executable)) ||
+            find_winget_ffmpeg();
   }
   if (!found)
     ffmpeg_executable[0] = '\0';

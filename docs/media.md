@@ -91,8 +91,13 @@ ffmpeg_path = 'C:\Tools\FFmpeg\bin\ffmpeg.exe'
 ```
 
 Restart the daemon after changing this setting or its `PATH`. With the setting
-omitted or empty, CDM searches the daemon's `PATH`. An invalid explicit path
-makes FFmpeg unavailable.
+omitted or empty, CDM searches the daemon's `PATH`. On Windows it also checks
+the per-user WinGet Links directory, which works when the desktop launches CDM
+with an older `PATH`. An invalid explicit path makes FFmpeg unavailable.
+
+On Windows, run `winget install --exact --id Gyan.FFmpeg` to install FFmpeg,
+then restart the daemon before accepting another YouTube offer. For other
+FFmpeg installations, use the absolute path shown above.
 
 Run `cmake --build build -j` and
 `ctest --test-dir build --output-on-failure`. Focused tests include

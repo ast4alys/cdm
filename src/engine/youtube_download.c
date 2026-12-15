@@ -675,7 +675,8 @@ static int download_selected_windows(Download *d, YoutubeSelection *selection) {
   if (result == 0 && stopped(d))
     result = -1;
   if (result == 0) {
-    int merge = spawn_ffmpeg_available()
+    bool has_ffmpeg = spawn_ffmpeg_available();
+    int merge = has_ffmpeg
         ? media_asset_remux(d, stage, video_name, audio_name, merged_name, !copy_audio)
         : -1;
     if (merge == SPAWN_FFMPEG_CLEANUP_FAILED) {
@@ -689,7 +690,12 @@ static int download_selected_windows(Download *d, YoutubeSelection *selection) {
       result = media_publish_assets(d, stage, merged_name, d->dest_path, NULL, NULL);
     } else {
       char companion[IPC_MAX_PATH_LEN];
-      LOG_WARN("YouTube download %u: ffmpeg unavailable or failed; retaining tracks", d->id);
+      if (has_ffmpeg)
+        LOG_WARN("YouTube download %u: FFmpeg merge failed (%d); retaining tracks", d->id, merge);
+      else
+        LOG_WARN("YouTube download %u: FFmpeg unavailable; retaining tracks. "
+                 "Install FFmpeg or set tools.ffmpeg_path in config.toml, then restart the daemon",
+                 d->id);
       result = stage_path(d->dest_path, copy_audio ? ".audio.m4a" : ".audio.webm",
                           companion, sizeof(companion))
           ? media_publish_assets(d, stage, video_name, d->dest_path, audio_name, companion)

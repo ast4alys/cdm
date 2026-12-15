@@ -71,7 +71,8 @@ def main():
         audio = str(root / "audio \u6d4b.webm")
         output = root / "output \u6d4b.mp4"
         config = root / "config.toml"
-        env = dict(os.environ, PATH=str(root))
+        local_app_data = root / "Local AppData"
+        env = dict(os.environ, PATH=str(root), LOCALAPPDATA=str(local_app_data))
 
         def run(api, expected, available=1, tool=None, mode="", timeout=5):
             config.write_text(
@@ -115,12 +116,18 @@ def main():
         assert Path(run("remux", 0, tool="")[0]) == default
         assert Path(run("merge", 0, tool=override)[0]) == override
         assert Path(run("opus", 0, tool=override)[0]) == override
+        winget_tool = local_app_data / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"
+        winget_tool.parent.mkdir(parents=True)
+        shutil.copyfile(fixture, winget_tool)
+        assert Path(run("remux", 0)[0]) == default
         assert run("remux", -1, available=0, tool=root / "missing.exe") is None
         assert run("remux", -1, available=0, tool="ffmpeg.exe") is None
         assert run("remux", -1, available=0, tool=str(root) + "\\" + "x" * 4096) is None
         assert run("launch-failure", -1) is None
         (root / "previous-ffmpeg.exe").rename(default)
         env["PATH"] = ""
+        assert Path(run("opus", 0)[0]) == winget_tool
+        winget_tool.unlink()
         assert run("remux", -1, available=0) is None
         env["PATH"] = str(root)
         assert run("remux", 7, mode="failure")
