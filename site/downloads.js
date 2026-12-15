@@ -178,12 +178,26 @@ function renderRelease(release, linux) {
 }
 
 function renderWindows(release) {
-  if (!release) return;
   const link = document.querySelector('#windows-setup');
+  const row = link.closest('.package-row');
+  const detail = row?.querySelector('small');
+  const status = document.querySelector('#windows-status');
+  if (!release) {
+    link.href = releasesUrl;
+    link.textContent = 'GitHub ↗';
+    link.setAttribute('aria-label', 'Find the Windows 11 x64 setup on GitHub');
+    if (detail) detail.textContent = 'Unsigned Windows 11 x64 installer · run a newer setup to upgrade.';
+    if (status) status.textContent = 'Available';
+    return;
+  }
   link.href = release.setup.browser_download_url;
   link.textContent = 'Download ↓';
-  link.setAttribute('aria-label', 'Download Windows 11 x64 setup');
-  document.querySelector('#windows-status').textContent = release.tag;
+  link.setAttribute('aria-label', 'Download unsigned Windows 11 x64 setup');
+  if (detail) {
+    const size = release.setup.size > 0 ? ` · ${(release.setup.size / 1024 ** 2).toFixed(1)} MiB` : '';
+    detail.textContent = `Unsigned offline setup${size} · upgrades in place`;
+  }
+  if (status) status.textContent = release.tag;
 }
 
 renderPrimary(detectPlatform(navigator), {});

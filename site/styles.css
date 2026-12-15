@@ -170,6 +170,8 @@ h2 { margin-top: 12px; font-size: clamp(2.4rem, 4.7vw, 4.3rem); }
 .platforms dd { margin: 0; color: var(--muted); }
 .platforms dd.available { color: var(--green); }
 #release-status { color: var(--muted); font-size: .86rem; }
+.windows-note { color: var(--muted); font-size: .8rem; }
+.windows-note strong { color: var(--text); }
 .download-resources { display: flex; flex-wrap: wrap; gap: 8px 15px; color: var(--accent); font-size: .82rem; }
 
 .roadmap-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-block: 27px 8px; }
