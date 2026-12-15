@@ -3,11 +3,11 @@ const releasesUrl = `https://github.com/${repository}/releases`;
 const apiUrl = `https://api.github.com/repos/${repository}/releases`;
 
 const packages = {
-  appimage: { label: 'AppImage', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.AppImage$/ },
-  deb: { label: 'DEB', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.deb$/ },
-  rpm: { label: 'RPM', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.rpm$/ },
-  arch: { label: 'Arch package', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.pkg\.tar\.zst$/ },
-  tar: { label: 'portable archive', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.tar\.gz$/ },
+  appimage: { label: 'AppImage', button: 'Download .AppImage', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.AppImage$/ },
+  deb: { label: 'DEB', button: 'Download .deb', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.deb$/ },
+  rpm: { label: 'RPM', button: 'Download .rpm', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.rpm$/ },
+  arch: { label: 'Arch package', button: 'Download .zst', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.pkg\.tar\.zst$/ },
+  tar: { label: 'portable archive', button: 'Download .tar.gz', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.tar\.gz$/ },
 };
 
 function detectPlatform(browser, hints) {
@@ -114,11 +114,10 @@ function renderPrimary(platform, { linux, windows }) {
   link.href = '#downloads';
   icon.textContent = '↘';
   if (platform.os === 'Windows') {
-    label.textContent = 'Browse Windows setup';
-    note.textContent = 'Windows 11 · x64';
+    label.textContent = platform.nonX64 ? 'Windows setup needs x64' : 'Download for Windows (.exe)';
+    note.textContent = 'Windows 11 x64 · .exe installer';
     if (!platform.nonX64 && windows) {
       link.href = windows.setup.browser_download_url;
-      label.textContent = 'Download Windows x64 setup';
       icon.textContent = '↓';
     }
     return;
@@ -170,32 +169,33 @@ function renderRelease(release, linux) {
       continue;
     }
     link.href = asset.browser_download_url;
-    link.setAttribute('aria-label', `Download ${packages[format].label} for Linux x86-64`);
+    link.setAttribute('aria-label', `${packages[format].button} for Linux x86-64`);
+    const detail = row.querySelector('small');
+    const base = detail.dataset.base ?? (detail.dataset.base = detail.textContent);
     const size = asset.size > 0 ? ` · ${(asset.size / 1024 ** 2).toFixed(1)} MiB` : '';
-    row.querySelector('small').append(size);
-    link.textContent = 'Download ↓';
+    detail.textContent = `${base}${size}`;
+    link.textContent = `${packages[format].button} ↓`;
   }
 }
 
 function renderWindows(release) {
   const link = document.querySelector('#windows-setup');
-  const row = link.closest('.package-row');
-  const detail = row?.querySelector('small');
+  const detail = document.querySelector('#windows-detail');
   const status = document.querySelector('#windows-status');
   if (!release) {
     link.href = releasesUrl;
-    link.textContent = 'GitHub ↗';
-    link.setAttribute('aria-label', 'Find the Windows 11 x64 setup on GitHub');
-    if (detail) detail.textContent = 'Unsigned Windows 11 x64 installer · run a newer setup to upgrade.';
+    link.textContent = 'Download .exe ↗';
+    link.setAttribute('aria-label', 'Find the Windows 11 x64 installer (.exe) on GitHub');
+    if (detail) detail.textContent = 'Unsigned offline setup · Windows 11 x64 · upgrades in place';
     if (status) status.textContent = 'Available';
     return;
   }
   link.href = release.setup.browser_download_url;
-  link.textContent = 'Download ↓';
-  link.setAttribute('aria-label', 'Download unsigned Windows 11 x64 setup');
+  link.textContent = 'Download .exe ↓';
+  link.setAttribute('aria-label', `Download ${release.setup.name} for Windows 11 x64`);
   if (detail) {
     const size = release.setup.size > 0 ? ` · ${(release.setup.size / 1024 ** 2).toFixed(1)} MiB` : '';
-    detail.textContent = `Unsigned offline setup${size} · upgrades in place`;
+    detail.textContent = `${release.setup.name}${size}`;
   }
   if (status) status.textContent = release.tag;
 }

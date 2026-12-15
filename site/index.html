@@ -40,7 +40,7 @@
           </div>
           <div class="hero-meta" aria-live="polite">
             <a id="release-version" href="https://github.com/opu-hossain/cdm/releases">GitHub Releases ↗</a>
-            <span id="platform-note">Linux x86-64 · Windows 11 x64</span>
+            <span id="platform-note">Linux x86-64 · Windows 11 x64 (.exe)</span>
           </div>
         </div>
 
@@ -85,19 +85,19 @@
         <h2 id="downloads-title">Get CDM.</h2>
         <div class="download-layout">
           <div class="packages">
+            <div class="package-heading windows-heading"><h3>Windows 11</h3><span>x64 · .exe installer</span></div>
+            <div class="package-row windows-row" id="windows-package"><div><strong>Windows installer <code>.exe</code></strong><small id="windows-detail">Unsigned offline setup · Windows 11 x64 · upgrades in place</small></div><a id="windows-setup" aria-label="Download the Windows 11 x64 installer (.exe) from GitHub" href="https://github.com/opu-hossain/cdm/releases">Download .exe ↗</a></div>
             <div class="package-heading"><h3>Linux packages</h3><span id="package-arch">x86-64</span></div>
-            <div class="package-row" data-package="appimage"><div><strong>AppImage</strong><small>Standalone application</small></div><a aria-label="Find AppImage on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="deb"><div><strong>Debian / Ubuntu</strong><small>DEB package</small></div><a aria-label="Find the DEB package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="rpm"><div><strong>Fedora / RHEL</strong><small>RPM package</small></div><a aria-label="Find the RPM package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="arch"><div><strong>Arch Linux</strong><small>Pacman package</small></div><a aria-label="Find the Arch package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="tar"><div><strong>Portable archive</strong><small>Compressed tarball</small></div><a aria-label="Find the portable archive on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-heading"><h3>Windows 11</h3><span>x64 · unsigned</span></div>
-            <div class="package-row" id="windows-package"><div><strong>Offline setup</strong><small>Unsigned Windows 11 x64 installer · run a newer setup to upgrade.</small></div><a id="windows-setup" aria-label="Download the Windows 11 x64 setup from GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="appimage"><div><strong>AppImage</strong><small>Standalone .AppImage · no install needed</small></div><a aria-label="Find AppImage on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="deb"><div><strong>Debian / Ubuntu</strong><small>Installer .deb</small></div><a aria-label="Find the DEB package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="rpm"><div><strong>Fedora / RHEL</strong><small>Installer .rpm</small></div><a aria-label="Find the RPM package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="arch"><div><strong>Arch Linux</strong><small>Pacman package .pkg.tar.zst</small></div><a aria-label="Find the Arch package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="tar"><div><strong>Portable archive</strong><small>Compressed .tar.gz archive</small></div><a aria-label="Find the portable archive on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
           </div>
           <aside class="download-info" aria-label="Release information">
             <div class="platforms"><h3>Platform support</h3><dl><div><dt>Linux</dt><dd class="available">Available</dd></div><div><dt>Windows</dt><dd id="windows-status" class="available">Available</dd></div><div><dt>macOS</dt><dd>Planned</dd></div></dl></div>
             <p id="release-status" role="status">Packages are hosted on GitHub Releases.</p>
-            <p class="windows-note">The Windows installer is unsigned for now. If SmartScreen warns, choose <strong>More info → Run anyway</strong> and verify its SHA-256 against the release notes.</p>
+            <p class="windows-note"><strong>Installing on Windows?</strong> Download the <strong>.exe</strong>, run it, and if SmartScreen warns choose <strong>More info → Run anyway</strong>. The installer is unsigned for now; verify its SHA-256 in the release notes.</p>
             <div class="download-resources">
               <a id="release-notes" href="https://github.com/opu-hossain/cdm/releases">Release notes ↗</a>
               <a id="checksums" href="https://github.com/opu-hossain/cdm/releases">Checksums on GitHub ↗</a>
