@@ -6,5 +6,5 @@
 
 channel = "rc"
 version = "0.5.1"
-rc = 1
+rc = 2
 publish = true

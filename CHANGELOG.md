@@ -9,6 +9,10 @@ list the commits between release tags.
 
 ## [Unreleased]
 
+## [0.5.1-rc2] - 2026-12-15
+
+_No changes recorded._
+
 ## [0.5.1-rc1] - 2026-12-15
 
 ### Added
@@ -143,7 +147,8 @@ list the commits between release tags.
 - Scanner command and arguments are included in JSON only with `--include-secrets`.
 - Captured browser context stays in memory and is not persisted beyond the `requires_browser_context` flag.
 
-[Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.5.1-rc1...HEAD
+[Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.5.1-rc2...HEAD
+[0.5.1-rc2]: https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc2
 [0.5.1-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc1
 [0.4.2-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.2-rc1
 [0.4.1-rc2]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2
