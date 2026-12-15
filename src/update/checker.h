@@ -35,8 +35,9 @@ void cdm_update_default_url(const char *channel, char *out, size_t out_size);
 /**
  * Perform one conditional GET.
  *
- * Follows at most five redirects. Every redirect must stay on the same host
- * and use an allowed scheme. The body is capped at `body_capacity - 1` bytes
+ * Follows at most five redirects using allowed schemes. Redirects stay on the
+ * same host, with an HTTPS exception for the Windows GitHub release feed's
+ * asset host. The body is capped at `body_capacity - 1` bytes
  * (and never more than 256 KiB); a larger response is rejected. `body` is
  * always NUL-terminated on success or on `NOT_MODIFIED`.
  *

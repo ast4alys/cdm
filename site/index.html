@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="CDM is an open-source download manager for Linux with resumable transfers, download queues, browser handoff, and media capture.">
+  <meta name="description" content="CDM is an open-source download manager with resumable transfers, download queues, browser handoff, and media capture.">
   <meta name="theme-color" content="#13171c" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f7f8f9" media="(prefers-color-scheme: light)">
   <meta property="og:title" content="CDM · Core Download Manager">
-  <meta property="og:description" content="A Linux download manager for large files, browser media, and everything in your queue.">
+  <meta property="og:description" content="A download manager for large files, browser media, and everything in your queue.">
   <title>CDM — Core Download Manager</title>
   <link rel="icon" href="assets/cdm.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
@@ -83,7 +83,6 @@
       <div class="section wrap">
         <p class="eyebrow">DOWNLOADS</p>
         <h2 id="downloads-title">Get CDM.</h2>
-        <p class="section-intro">Binaries are available for Linux on x86-64. Choose a package for your distribution or use the standalone AppImage.</p>
         <div class="download-layout">
           <div class="packages">
             <div class="package-heading"><h3>Linux packages</h3><span id="package-arch">x86-64</span></div>
@@ -92,9 +91,11 @@
             <div class="package-row" data-package="rpm"><div><strong>Fedora / RHEL</strong><small>RPM package</small></div><a aria-label="Find the RPM package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
             <div class="package-row" data-package="arch"><div><strong>Arch Linux</strong><small>Pacman package</small></div><a aria-label="Find the Arch package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
             <div class="package-row" data-package="tar"><div><strong>Portable archive</strong><small>Compressed tarball</small></div><a aria-label="Find the portable archive on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-heading"><h3>Windows 11</h3><span>x64</span></div>
+            <div class="package-row"><div><strong>Offline setup</strong><small>Run a newer setup EXE to upgrade your installation.</small></div><a id="windows-setup" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
           </div>
           <aside class="download-info" aria-label="Release information">
-            <div class="platforms"><h3>Platform support</h3><dl><div><dt>Linux</dt><dd class="available">Available</dd></div><div><dt>macOS</dt><dd>Planned</dd></div><div><dt>Windows</dt><dd>Planned</dd></div></dl></div>
+            <div class="platforms"><h3>Platform support</h3><dl><div><dt>Linux</dt><dd class="available">Available</dd></div><div><dt>macOS</dt><dd>Planned</dd></div><div><dt>Windows</dt><dd id="windows-status">Pending release</dd></div></dl></div>
             <p id="release-status" role="status">Packages are hosted on GitHub Releases.</p>
             <div class="download-resources">
               <a id="release-notes" href="https://github.com/opu-hossain/cdm/releases">Release notes ↗</a>
@@ -110,12 +111,9 @@
     <section class="section wrap" id="roadmap" aria-labelledby="roadmap-title">
       <p class="eyebrow">ROADMAP</p>
       <h2 id="roadmap-title">What’s next for CDM.</h2>
-      <p class="section-intro">Native macOS and Windows ports are planned. Neither has a release date.</p>
       <div class="roadmap-grid">
         <article><h3>Native macOS</h3><p>Adapt local IPC, daemon startup, filesystem and process utilities, and desktop integration for macOS.</p></article>
-        <article><h3>Native Windows</h3><p>Add Windows equivalents for Unix-domain IPC and the POSIX daemon lifecycle.</p></article>
         <article><h3>Browser extension stores</h3><p>Publish the Chromium and Firefox extensions through their browser stores.</p></article>
-        <article><h3>Cross-platform releases</h3><p>Extend CI to build, test, and publish native macOS and Windows packages.</p></article>
       </div>
       <a class="text-link" href="https://github.com/opu-hossain/cdm/blob/main/docs/platform-port.md">Read the platform port plan ↗</a>
     </section>

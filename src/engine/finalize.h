@@ -6,6 +6,9 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifdef _WIN32
+#include "../platform/file_io.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +28,11 @@ extern "C" {
  */
 int engine_finalize(const char *dest_path, uint64_t expected_size,
                     const char *expected_sha256_hex);
+#ifdef _WIN32
+int engine_finalize_owned(const char *dest_path, uint64_t expected_size,
+                          const char *expected_sha256_hex,
+                          const FileIdentity *identity);
+#endif
 
 /* Move a rejected published output into its destination's private
  * .quarantine directory without replacing an existing entry. */

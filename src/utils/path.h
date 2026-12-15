@@ -7,6 +7,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/** Return the last component of a native path. */
+const char *path_last_component(const char *path);
+
 /** Derive a safe filename from the final URL path segment. */
 void path_filename_from_url(const char *url, char *out, size_t out_size);
 

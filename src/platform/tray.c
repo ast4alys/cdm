@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "tray.h"
 
+void tray_poll(void) {}
+
 #ifdef CDM_HAVE_TRAY
 
 #include <gio/gio.h>

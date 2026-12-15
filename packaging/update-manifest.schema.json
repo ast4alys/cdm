@@ -67,7 +67,7 @@
             "enum": ["x86_64", "aarch64", "armv7l", "i686", "universal"]
           },
           "format": {
-            "enum": ["deb", "rpm", "pacman", "appimage", "tarball", "zip", "msi", "dmg"]
+            "enum": ["deb", "rpm", "pacman", "appimage", "tarball", "zip", "msi", "dmg", "setup"]
           },
           "url": {
             "type": "string",
@@ -84,6 +84,14 @@
           "signature": {
             "type": "string",
             "minLength": 1
+          }
+        },
+        "if": {"properties": {"format": {"const": "setup"}}},
+        "then": {
+          "properties": {
+            "os": {"const": "windows"},
+            "arch": {"const": "x86_64"},
+            "url": {"pattern": "/cdm-[0-9][^/?#]*-windows-x86_64-setup\\.exe$"}
           }
         }
       }

@@ -13,10 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-};
 
 use crate::ipc::{
     self, AddOptions, AddOutcome, CategoryRecord, EventProgressV2, EventRead, IpcClient, IpcEvent,
@@ -114,54 +110,54 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
-    /// Connect to the daemon, starting the sibling or PATH `cdm` binary when
-    /// this frontend was launched directly and the daemon is not yet running.
+    /// Connect to the daemon, launching it when the local endpoint is missing.
     pub fn connect_or_start() -> Result<Self, ipc::IpcError> {
-        if let Ok(client) = Self::connect() {
-            return Ok(client);
-        }
+        let mut missing = match IpcClient::connect() {
+            Ok(command) => return Self::with_command(command),
+            Err(error) if crate::platform::daemon_endpoint_missing(&error) => error,
+            Err(error) => return Err(error),
+        };
 
-        let mut candidates = Vec::new();
-        if let Some(binary) = std::env::var_os("CDM_BINARY") {
-            candidates.push(PathBuf::from(binary));
-        }
-        if let Ok(executable) = std::env::current_exe()
-            && let Some(parent) = executable.parent()
-        {
-            candidates.push(parent.join("cdm"));
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("cdm"));
-            candidates.push(cwd.join("build/cdm"));
-        }
-        candidates.push(PathBuf::from("cdm"));
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for candidate in candidates {
-            let mut command = Command::new(candidate);
-            command
-                .arg("daemon")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if command.spawn().is_err() {
-                continue;
+        for candidate in crate::platform::daemon_executable_candidates() {
+            match crate::platform::launch_daemon(&candidate) {
+                Ok(()) => return Self::wait_for_daemon(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => missing = error.into(),
             }
-
-            while Instant::now() < deadline {
-                if let Ok(client) = Self::connect() {
-                    return Ok(client);
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            break;
         }
-        Self::connect()
+        Err(missing)
+    }
+
+    fn wait_for_daemon() -> ipc::Result<Self> {
+        let deadline = Instant::now() + ipc::DEFAULT_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the daemon did not become available within five seconds",
+                )
+                .into());
+            }
+            match IpcClient::connect_with_timeout(remaining) {
+                Ok(command) => return Self::with_command(command),
+                Err(error) if crate::platform::daemon_endpoint_missing(&error) => {}
+                Err(error) => return Err(error),
+            }
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            );
+        }
     }
 
     /// Connect the command socket and start the listener thread.
     pub fn connect() -> Result<Self, ipc::IpcError> {
-        let command = IpcClient::connect()?;
+        Self::with_command(IpcClient::connect()?)
+    }
+
+    fn with_command(command: IpcClient) -> ipc::Result<Self> {
         let (tx, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -286,44 +282,27 @@ impl Drop for DaemonClient {
 }
 
 fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
-    let mut was_connected = false;
     while !stop.load(Ordering::Relaxed) {
-        let mut client = match IpcClient::connect_listener() {
-            Ok(client) => client,
-            Err(error) => {
-                tracing::debug!("daemon listener connect failed: {error}");
-                if was_connected {
-                    tracing::warn!("daemon connection lost; reconnecting");
-                    if tx.send(DaemonEvent::Disconnected).is_err() {
+        let mut client =
+            match IpcClient::connect_listener_until(stop.clone()).and_then(|mut client| {
+                client.subscribe()?;
+                Ok(client)
+            }) {
+                Ok(client) => client,
+                Err(error) => {
+                    if stop.load(Ordering::Relaxed) {
                         return;
                     }
+                    tracing::debug!("daemon listener connection or subscription failed: {error}");
+                    thread::sleep(RECONNECT_DELAY);
+                    continue;
                 }
-                was_connected = false;
-                thread::sleep(RECONNECT_DELAY);
-                continue;
-            }
-        };
+            };
 
-        if let Err(error) = client.subscribe() {
-            tracing::debug!("daemon listener subscribe failed: {error}");
-            if was_connected {
-                tracing::warn!("daemon subscription lost; reconnecting");
-                if tx.send(DaemonEvent::Disconnected).is_err() {
-                    return;
-                }
-            }
-            was_connected = false;
-            thread::sleep(RECONNECT_DELAY);
-            continue;
+        if stop.load(Ordering::Relaxed) || tx.send(DaemonEvent::Connected).is_err() {
+            return;
         }
-
-        if !was_connected {
-            tracing::info!("daemon listener connected");
-            if tx.send(DaemonEvent::Connected).is_err() {
-                return;
-            }
-            was_connected = true;
-        }
+        tracing::info!("daemon listener connected");
 
         let v2 = client.version() >= 2;
         loop {
@@ -362,17 +341,257 @@ fn listener_loop(tx: Sender<DaemonEvent>, stop: Arc<AtomicBool>) {
             }
         }
 
-        if was_connected && tx.send(DaemonEvent::Disconnected).is_err() {
+        if stop.load(Ordering::Relaxed) || tx.send(DaemonEvent::Disconnected).is_err() {
             return;
         }
-        was_connected = false;
+        tracing::warn!("daemon connection lost; reconnecting");
         thread::sleep(RECONNECT_DELAY);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Output, Stdio};
+
+    struct DaemonFixture {
+        binary: PathBuf,
+        root: PathBuf,
+        child: Option<Child>,
+    }
+
+    impl DaemonFixture {
+        fn new(case: &str) -> Self {
+            let binary = std::env::var_os("CDM_TEST_WINDOWS_BINARY")
+                .expect("set CDM_TEST_WINDOWS_BINARY to the staged cdm.exe");
+            let binary = fs::canonicalize(binary).unwrap();
+            let root = std::env::temp_dir().join(format!("cdm-{case}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join("downloads")).unwrap();
+            Self {
+                binary,
+                root,
+                child: None,
+            }
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut command = Command::new(&self.binary);
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("CDM_") {
+                    command.env_remove(key);
+                }
+            }
+            for kind in ["CONFIG", "DATA", "CACHE", "STATE"] {
+                command.env(format!("CDM_{kind}_HOME"), self.root.join(kind));
+            }
+            command
+                .args(args)
+                .env("CDM_DISABLE_KEYRING", "1")
+                .env("DOWNLOADMGR_ROOT", self.root.join("downloads"))
+                .stdin(Stdio::null());
+            command
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            let output = self.command(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            output
+        }
+
+        fn start(&mut self) {
+            let status = self.run(&["daemon", "status"]);
+            assert!(String::from_utf8_lossy(&status.stdout).contains("Daemon: not running"));
+            self.child = Some(
+                self.command(&["daemon"])
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let expected = format!(
+                "Daemon: running (pid {})",
+                self.child.as_ref().unwrap().id()
+            );
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                let status = self.run(&["daemon", "status"]);
+                if String::from_utf8_lossy(&status.stdout)
+                    .lines()
+                    .any(|line| line == expected)
+                {
+                    return;
+                }
+                assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none());
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("fixture daemon failed to start");
+        }
+
+        fn stop(&mut self) {
+            assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none());
+            self.run(&["daemon", "stop"]);
+            assert!(self.child.as_mut().unwrap().wait().unwrap().success());
+            self.child = None;
+        }
+    }
+
+    impl Drop for DaemonFixture {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the staged Windows cdm.exe"]
+    fn windows_endpoint_matches_doctor() {
+        let fixture = DaemonFixture::new("endpoint");
+        let doctor = fixture.run(&["doctor"]);
+        let stdout = String::from_utf8(doctor.stdout).unwrap();
+        let reported = stdout
+            .lines()
+            .find_map(|line| {
+                line.trim_start()
+                    .strip_prefix("socket")?
+                    .split_whitespace()
+                    .next()
+            })
+            .expect("doctor socket path");
+        assert_eq!(ipc::socket_path().unwrap(), PathBuf::from(reported));
+    }
+
+    #[test]
+    #[ignore = "starts the staged Windows daemon on the current user's production endpoint"]
+    fn windows_listener_reconnects_and_stops() {
+        let mut fixture = DaemonFixture::new("reconnect");
+        fixture.start();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let listener_stop = stop.clone();
+        let worker = thread::spawn(move || listener_loop(tx, listener_stop));
+        let expect = |event| assert_eq!(rx.recv_timeout(Duration::from_secs(8)).unwrap(), event);
+        expect(DaemonEvent::Connected);
+        let mut command = IpcClient::connect().unwrap();
+        assert_eq!(command.version(), 21);
+        assert!(command.list_all().unwrap().is_empty());
+        drop(command);
+
+        fixture.stop();
+        expect(DaemonEvent::Disconnected);
+        // Give the retry loop time to fail at least once with the daemon down.
+        assert_eq!(
+            rx.recv_timeout(RECONNECT_DELAY * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        fixture.start();
+        expect(DaemonEvent::Connected);
+        // An idle subscription survives past the normal command deadline.
+        assert_eq!(
+            rx.recv_timeout(ipc::DEFAULT_TIMEOUT + Duration::from_millis(250)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        worker.join().unwrap();
+        fixture.stop();
+    }
+
+    #[test]
+    #[ignore = "starts the staged Windows daemon on the current user's production endpoint"]
+    fn windows_daemon_rejects_a_retargeted_destination() {
+        use crate::config::{config_request, parse_config_response};
+        use crate::offer::join_path;
+        use std::ffi::OsString;
+        use std::os::windows::{ffi::OsStringExt as _, process::CommandExt as _};
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+        let mut fixture = DaemonFixture::new("destination");
+        let downloads = fixture.root.join("downloads");
+        let saved = downloads.join("已保存");
+        let changed = downloads.join("更改");
+        let outside = fixture.root.join("outside");
+        for path in [&saved, &outside] {
+            fs::create_dir(path).unwrap();
+        }
+        fixture.start();
+        let mut client = IpcClient::connect().unwrap();
+        let (version, mut settings) = parse_config_response(&client.config_get().unwrap()).unwrap();
+        settings.default_directory = saved.to_str().unwrap().into();
+        let request = config_request(version, settings.to_request_config().unwrap());
+        let (version, mut settings) =
+            parse_config_response(&client.config_set(&request).unwrap()).unwrap();
+        assert_eq!(settings.default_directory, saved.to_str().unwrap());
+
+        let mut system = [0u16; 260];
+        // Use the system command interpreter and pass the two fixture paths
+        // via environment variables into a fixed, quoted mklink command.
+        let length =
+            unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+        assert!(length > 0 && length < system.len());
+        let shell = PathBuf::from(OsString::from_wide(&system[..length])).join("cmd.exe");
+        let make_junction = |target: &std::path::Path| {
+            let output = Command::new(&shell)
+                .args(["/d", "/v:off", "/c"])
+                .raw_arg(r#"mklink /J "%CDM_TEST_JUNCTION%" "%CDM_TEST_TARGET%""#)
+                .env("CDM_TEST_JUNCTION", &changed)
+                .env("CDM_TEST_TARGET", target)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                fs::canonicalize(&changed).unwrap(),
+                fs::canonicalize(target).unwrap()
+            );
+        };
+        make_junction(&saved);
+        settings.default_directory = changed.to_str().unwrap().into();
+        let request = config_request(version, settings.to_request_config().unwrap());
+        fs::remove_dir(&changed).unwrap();
+        make_junction(&outside);
+
+        // Lexical preflight still accepts the spelling. The daemon checks the
+        // current directory handles when admitting either request.
+        settings.to_request_config().unwrap();
+        let path = join_path(changed.to_str().unwrap(), "blocked.bin").unwrap();
+        let config = fixture.root.join("CONFIG").join("config.toml");
+        let before = fs::read(&config).unwrap();
+        let response = client.config_set(&request).unwrap();
+        let error = parse_config_response(&response).unwrap_err();
+        assert!(error.contains("download directory"), "{response}");
+        assert_eq!(fs::read(config).unwrap(), before);
+        let (after_version, after) = parse_config_response(&client.config_get().unwrap()).unwrap();
+        assert_eq!(after_version, version);
+        assert_eq!(after.default_directory, saved.to_str().unwrap());
+        let outcome = client
+            .add_download(
+                "http://127.0.0.1:1/blocked.bin",
+                &path,
+                &AddOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert!(!outcome.result.is_ok() && outcome.id == 0, "{outcome:?}");
+        assert!(client.list_all().unwrap().is_empty());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        fs::remove_dir(changed).unwrap();
+        drop(client);
+        fixture.stop();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn special_statuses_become_semantic_events() {

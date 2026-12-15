@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Bundle Name="cdm"
+          Manufacturer="Opu Hossain"
+          Version="$(var.MsiVersion)"
+          UpgradeCode="2C443C61-223A-4865-8615-99BF7850E40F"
+          IconSourceFile="$(var.IconSource)"
+          DisableModify="yes"
+          DisableRemove="yes"
+          Compressed="yes">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
+                                              LicenseUrl=""
+                                              ThemeFile="$(var.SetupTheme)"
+                                              LaunchTarget="[LocalAppDataFolder]Programs\cdm\browser\setup.html" />
+    </BootstrapperApplication>
+    <Variable Name="CdmAddToPath" Type="numeric" Value="0" />
+    <util:RegistrySearch Id="CdmPathInstalled" Root="HKCU" Key="Software\cdm\Installer"
+                         Value="AddToPath" Variable="CdmAddToPath" Result="exists" />
+    <Chain>
+      <MsiPackage Id="CdmMsi" SourceFile="$(var.MsiSource)"
+                  Compressed="yes" Visible="no" Vital="yes">
+        <MsiProperty Name="CDM_BUNDLE_ID" Value="[WixBundleProviderKey]" />
+        <MsiProperty Name="CDM_BUNDLE_FILE" Value="$(var.SetupFileName)" />
+        <MsiProperty Name="CDM_ADD_TO_PATH" Value="[CdmAddToPath]" />
+      </MsiPackage>
+    </Chain>
+  </Bundle>
+</Wix>

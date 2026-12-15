@@ -19,8 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
-
+#endif
 #define SCHEDULER_MAX_WORKERS 64
 
 typedef struct {
@@ -79,13 +80,28 @@ static int download_thread_fn(void *arg) {
   bool canceled = atomic_load(&dl->cancel_requested);
   bool paused = atomic_load(&dl->pause_requested);
 
-  if (rc == 0) {
+  if (rc == 0 && !canceled && !paused) {
+#ifdef _WIN32
+    if (db_update_status(dl->id, "DONE") != 0) {
+      queue_manager_update_status(dl->id, DOWNLOAD_ERROR);
+      ipc_broadcast_status(dl->id, "Error", dl->progress);
+      LOG_ERROR("Could not persist completion of download %u", dl->id);
+      return -1;
+    }
+    if (dl->last_error[0])
+      queue_manager_set_site_error(dl->id, "");
+#endif
+    dm_mutex_t *mutex = queue_manager_get_mutex();
+    dm_mutex_lock(mutex);
     dl->chunk_count = 0;
     dl->retry_count = 0;
     dl->next_retry_at = 0;
     db_delete_chunks(dl->id);
+    dm_mutex_unlock(mutex);
     queue_manager_update_status(dl->id, DOWNLOAD_DONE);
+#ifndef _WIN32
     db_update_status(dl->id, "DONE");
+#endif
     ipc_broadcast_status(dl->id, "Done", 1.0f);
     LOG_INFO("Download %u completed", dl->id);
     dm_notify_send(tr("notify.download_complete"), basename_of(dl->dest_path),
@@ -93,20 +109,30 @@ static int download_thread_fn(void *arg) {
     return 0;
   }
 
-  if (canceled) {
+  if (canceled && rc != -6) {
     LOG_INFO("Download %u canceled", dl->id);
+#ifdef _WIN32
+    int removed = queue_manager_remove_owned_output(dl);
+    if (removed != 0)
+      LOG_WARN("Could not remove owned output for download %u", dl->id);
+#endif
     queue_manager_clear_resume_state(dl->id);
     db_delete_chunks(dl->id);
+#ifdef _WIN32
+    if (removed == 0)
+      db_update_total_size(dl->id, 0);
+#else
     db_update_total_size(dl->id, 0);
     if (dl->dest_path[0] != '\0')
       unlink(dl->dest_path);
+#endif
     db_update_status(dl->id, "CANCELED");
     queue_manager_update_status(dl->id, DOWNLOAD_CANCELED);
     ipc_broadcast_status(dl->id, "Canceled", 0.0f);
     return rc;
   }
 
-  if (paused) {
+  if (paused && rc != -6) {
     LOG_INFO("Download %u paused", dl->id);
     db_update_status(dl->id, "PAUSED");
     queue_manager_update_status(dl->id, DOWNLOAD_PAUSED);
@@ -132,9 +158,13 @@ static int download_thread_fn(void *arg) {
       rc == -10) {
     dl->retry_count = 0;
     dl->next_retry_at = 0;
-    if (rc == -6 || rc == -8)
-      queue_manager_set_site_error(dl->id, rc == -8
-        ? "External site downloads are no longer supported" : "Blocked by scanner");
+    if (rc == -8)
+      queue_manager_set_site_error(dl->id, "External site downloads are no longer supported");
+    if (rc == -6) {
+      char detail[256];
+      if (!queue_manager_get_error(dl->id, detail, sizeof(detail)) || !detail[0])
+        queue_manager_set_site_error(dl->id, "Blocked by scanner");
+    }
     if (rc == -9 || rc == -10) {
       char reason[256];
       if (!queue_manager_get_error(dl->id, reason, sizeof(reason)) || !reason[0])
@@ -234,8 +264,7 @@ SchedulerQueueState scheduler_queue_state(const Queue *queue, time_t now) {
   if (start < 0 || stop < 0 || start == stop)
     return SCHEDULED_IDLE;
   struct tm local;
-  /* TODO(platform): use localtime_s when building this scheduler on Windows. */
-  if (!localtime_r(&now, &local))
+  if (!dm_local_time(now, &local))
     return SCHEDULED_IDLE;
   int minute = local.tm_hour * 60 + local.tm_min;
   bool active = start < stop ? minute >= start && minute < stop
@@ -281,10 +310,12 @@ void scheduler_post_actions_tick_at(time_t now) {
     int due = db_queue_post_action_due(queue->id, (int64_t)now);
     if (due < 0)
       LOG_WARN("Could not evaluate post-action for queue %u", queue->id);
-    else if (due > 0 &&
-             spawn_post_action(queue->post_action,
-                               queue->post_action_arg) != 0)
-      LOG_WARN("Could not start post-action for queue %u", queue->id);
+    else if (due > 0) {
+      int result = spawn_post_action(queue->post_action, queue->post_action_arg);
+      if (result != 0)
+        LOG_WARN("Queue %u post-action %s failed (error %d)",
+                 queue->id, queue->post_action, result);
+    }
   }
   free(queues);
 }
@@ -420,12 +451,7 @@ DownloadTransferMetrics scheduler_advance_transfer_metrics(
 }
 
 void scheduler_report_progress(void) {
-  struct timespec now;
-  bool have_time = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
-  uint64_t now_ms = have_time
-                        ? (uint64_t)now.tv_sec * 1000 +
-                              (uint64_t)now.tv_nsec / 1000000
-                        : 0;
+  int64_t now_ms = dm_monotonic_ms();
   DownloadProgressSnapshot snaps[64];
   int n = queue_manager_snapshot_active_progress(snaps, 64);
   uint64_t tray_received = 0, tray_total = 0;
@@ -440,12 +466,13 @@ void scheduler_report_progress(void) {
       tray_total = UINT64_MAX - tray_total < snaps[i].total_size
                        ? UINT64_MAX
                        : tray_total + snaps[i].total_size;
-    if (have_time) {
+    if (now_ms >= 0) {
       uint64_t eta_total = snaps[i].total_size;
       if (!eta_total && snaps[i].estimated_total_size > snaps[i].bytes_downloaded)
         eta_total = snaps[i].estimated_total_size;
       DownloadTransferMetrics metrics = scheduler_advance_transfer_metrics(
-          snaps[i].transfer_metrics, snaps[i].bytes_downloaded, eta_total, now_ms);
+          snaps[i].transfer_metrics, snaps[i].bytes_downloaded, eta_total,
+          (uint64_t)now_ms);
       queue_manager_set_transfer_metrics(snaps[i].id, metrics);
     }
     float progress = 0.0f;
@@ -457,6 +484,8 @@ void scheduler_report_progress(void) {
   }
 
   /* Persist per‑chunk progress so a crash loses at most one tick. */
+#ifndef _WIN32
+  /* Windows records progress after the worker has flushed the output. */
   ChunkProgressSnapshot chunk_snaps[64];
   int cn = queue_manager_snapshot_chunk_progress(chunk_snaps, 64);
   for (int i = 0; i < cn; i++) {
@@ -464,5 +493,6 @@ void scheduler_report_progress(void) {
                              chunk_snaps[i].range_start,
                              chunk_snaps[i].bytes_done);
   }
+#endif
   tray_set_progress(tray_received, unknown_total ? 0 : tray_total);
 }

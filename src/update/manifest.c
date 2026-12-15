@@ -153,7 +153,28 @@ static bool sha256_valid(const char *value) {
   return true;
 }
 
+static bool setup_matches(const CdmUpdateAsset *asset, const char *version) {
+  if (strcmp(asset->os, "windows") || strcmp(asset->arch, "x86_64"))
+    return false;
+  char encoded[CDM_UPDATE_VERSION_MAX + 2];
+  size_t length = 0;
+  for (const char *c = version; *c; ++c) {
+    if (*c == '+') {
+      memcpy(encoded + length, "%2B", 3);
+      length += 3;
+    } else {
+      encoded[length++] = *c;
+    }
+  }
+  encoded[length] = '\0';
+  char filename[CDM_UPDATE_VERSION_MAX + 40];
+  snprintf(filename, sizeof(filename), "/cdm-%s-windows-x86_64-setup.exe", encoded);
+  const char *basename = strrchr(asset->url, '/');
+  return basename && !strpbrk(asset->url, "?#") && strcmp(basename, filename) == 0;
+}
+
 static bool parse_asset(const cJSON *asset, CdmUpdateAsset *out, size_t index,
+                        const char *version,
                         char *error, size_t error_size) {
   static const char *const allowed[] = {"os",     "arch", "format",
                                         "url",    "size", "sha256",
@@ -162,7 +183,7 @@ static bool parse_asset(const cJSON *asset, CdmUpdateAsset *out, size_t index,
   static const char *const arch_values[] = {"x86_64", "aarch64", "armv7l",
                                             "i686", "universal"};
   static const char *const format_values[] = {
-      "deb", "rpm", "pacman", "appimage", "tarball", "zip", "msi", "dmg"};
+      "deb", "rpm", "pacman", "appimage", "tarball", "zip", "msi", "dmg", "setup"};
   char where[64];
   snprintf(where, sizeof(where), "assets[%zu]", index);
 
@@ -212,6 +233,10 @@ static bool parse_asset(const cJSON *asset, CdmUpdateAsset *out, size_t index,
     if (error[0] == '\0')
       snprintf(error, error_size, "%s.sha256 must be 64 lowercase hex digits",
                where);
+    return false;
+  }
+  if (strcmp(parsed.format, "setup") == 0 && !setup_matches(&parsed, version)) {
+    snprintf(error, error_size, "%s must name the Windows x64 setup EXE for this release", where);
     return false;
   }
 
@@ -367,7 +392,7 @@ bool cdm_update_manifest_parse(const char *json, size_t length,
   size_t index = 0;
   cJSON *asset = NULL;
   cJSON_ArrayForEach(asset, assets) {
-    if (!parse_asset(asset, &parsed.assets[index], index, error, error_size))
+    if (!parse_asset(asset, &parsed.assets[index], index, parsed.version, error, error_size))
       goto invalid;
     index++;
   }

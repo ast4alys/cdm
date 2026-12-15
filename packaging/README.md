@@ -10,14 +10,14 @@
 | `apt/` | Signed static APT repository | release workflow (`APT_GPG_PRIVATE_KEY`) |
 | `fedora/` | Fedora COPR spec and source-RPM helper | COPR (`COPR_API_TOKEN`) |
 | `flatpak/` | Flatpak/Flathub manifest | Flatpak Builder |
-| `windows/` | Per-user WiX MSI and winget manifests | native Windows runner (unverified) |
+| [`windows/`](windows/README.md) | Offline per-user WiX Burn setup EXE | Native Windows x64 runner |
 | `macos/` | App bundle, pkg, signing/notarization scripts | native macOS runner (unverified) |
 
 All of these consume `scripts/version.py`; do not parse `.release.toml` in a new
 packaging script. `cdm update apply` refuses package-managed installs; each
 package writes `/usr/share/cdm/install-source` (`deb`, `rpm`, `pacman`,
 `flatpak`) so the daemon reports the correct owner. Windows writes
-`%LOCALAPPDATA%\cdm\install-source` (`msi`/`winget`) and macOS writes
+`%LOCALAPPDATA%\Programs\cdm\share\cdm\install-source` (`msi`) and macOS writes
 `/Library/Application Support/cdm/install-source` (`pkg`/`brew`); a macOS
 `.app` without a marker is treated as a self-managed `app-bundle`.
 
@@ -29,8 +29,7 @@ cdm-<version>-linux-<arch>.rpm
 cdm-<version>-linux-<arch>.pkg.tar.zst
 cdm-<version>-linux-<arch>.tar.gz
 cdm-<version>-linux-<arch>.AppImage
-cdm-<version>-windows-<arch>.msi
-cdm-<version>-windows-<arch>.zip
+cdm-<version>-windows-x86_64-setup.exe
 cdm-<version>-macos-<arch>.zip
 cdm-<version>-macos-<arch>.dmg
 cdm-<version>-macos-<arch>.pkg

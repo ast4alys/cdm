@@ -1,69 +1,46 @@
-# Build a per-user cdm MSI with WiX v4+.
-#
-#   ./build-msi.ps1 -Version 0.4.0 -SourceDir build\stage -Out dist
-#
-# SourceDir must contain cdm.exe, cdm-gui.exe, cdm_native_host.exe, and any
-# resources. The script stages the winget install-source marker, builds the MSI,
-# and signs it when SIGNTOOL_CERT is set.
+# Build the internal MSI used by build-setup.ps1.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$SourceDir,
-    [string]$Out = "dist",
-    [string]$Architecture = "x86_64"
+    [Parameter(Mandatory = $true)][string]$Out,
+    [scriptblock]$Sign
 )
 
-$ErrorActionPreference = "Stop"
-$wxs = Join-Path $PSScriptRoot "cdm.wxs"
-
-# MSI ProductVersion is numeric (1-4 fields). Encode an RC as the fourth field:
-# 0.4.0 -> 0.4.0.0, 0.4.0-rc1 -> 0.4.0.1.
-$msiVersion = $Version
-if ($msiVersion -match '^(\d+)\.(\d+)\.(\d+)-rc(\d+)$') {
-    $msiVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$($Matches[4])"
-} elseif ($msiVersion -match '^\d+\.\d+\.\d+$') {
-    $msiVersion = "$msiVersion.0"
-} elseif ($msiVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-    throw "Version must be SemVer or four numeric fields: $Version"
+$ErrorActionPreference = 'Stop'
+$wix = Get-Command wix -ErrorAction SilentlyContinue
+if (-not $wix) {
+    throw 'Install the pinned WiX tool with: dotnet tool install --global wix --version 4.0.6'
+}
+$toolVersion = & $wix.Source --version
+if ($LASTEXITCODE -ne 0 -or $toolVersion -notmatch '^4\.0\.6(?:\+\S+)?$') {
+    throw "WiX 4.0.6 is required. Found: $toolVersion"
 }
 
-if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-    throw "WiX v4 is required: dotnet tool install --global wix"
-}
-if (-not (Test-Path $SourceDir)) {
-    throw "source directory not found: $SourceDir"
-}
+$metadataJson = & python -B "$PSScriptRoot/prepare-msi.py" $SourceDir (Join-Path $Out 'internal')
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the desktop MSI payload.' }
+$metadata = $metadataJson | ConvertFrom-Json
+$msi = Join-Path $metadata.directory "cdm-$($metadata.product)-windows-x86_64.msi"
+$marker = Join-Path $metadata.directory 'install-source'
+$payload = Join-Path $metadata.directory 'payload.wxs'
+$lifecycle = Join-Path $metadata.directory 'cdm-lifecycle.dll'
+& "$PSScriptRoot/build-lifecycle.ps1" -Out $metadata.directory
+if ($Sign) { & $Sign $lifecycle }
 
-New-Item -ItemType Directory -Force -Path $Out | Out-Null
-$markerDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cdm-marker-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
-$marker = Join-Path $markerDir "install-source"
-Set-Content -NoNewline -Path $marker -Value "winget`n"
+$buildOptions = @(
+    'build', '-arch', 'x64',
+    '-d', "MsiVersion=$($metadata.msi)",
+    '-d', "ProductVersion=$($metadata.product)",
+    '-d', "IconSource=$PSScriptRoot/../../resources/cdm.ico",
+    '-d', "MarkerSource=$marker",
+    '-d', "LifecycleSource=$lifecycle",
+    "$PSScriptRoot/cdm.wxs", $payload, '-o', $msi
+)
+& $wix.Source @buildOptions | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'WiX could not build the desktop MSI.' }
+if ($Sign) { & $Sign $msi }
 
-$wixArch = switch ($Architecture) {
-    "x86_64" { "x64" }
-    "aarch64" { "arm64" }
-    default { throw "Architecture must be x86_64 or aarch64: $Architecture" }
+[pscustomobject]@{
+    Path = $msi
+    ProductVersion = $metadata.product
+    NumericVersion = $metadata.msi
 }
-$msi = Join-Path $Out "cdm-$Version-windows-$Architecture.msi"
-try {
-    wix build -arch $wixArch `
-        -d Version=$msiVersion `
-        -d SourceDir=$SourceDir `
-        -d MarkerSource=$marker `
-        $wxs -o $msi
-    if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
-} finally {
-    Remove-Item -Recurse -Force $markerDir
-}
-
-if ($env:SIGNTOOL_CERT) {
-    & signtool sign /fd SHA256 /td SHA256 `
-        /tr $env:SIGNTOOL_TIMESTAMP_URL `
-        /f $env:SIGNTOOL_CERT /p $env:SIGNTOOL_PASSWORD `
-        $msi
-    if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
-    & signtool verify /pa $msi
-}
-
-Write-Host "msi: $msi"

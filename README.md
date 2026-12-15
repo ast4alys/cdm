@@ -2,13 +2,23 @@
 
 [Project website](https://opu-hossain.github.io/cdm/) · [Downloads on GitHub](https://github.com/opu-hossain/cdm/releases)
 
-cdm is a Linux download manager with a C11 core (download engine, SQLite persistence, daemon, CLI, and browser native host) and a Rust/GPUI desktop client. It offers optional Chromium and Firefox browser integration. The architecture targets Linux, macOS, and Windows; the current `v0.4.2-rc1` release is Linux-only (DEB, RPM, Arch, AppImage, and portable tarball assets plus an update feed that is Ed25519-signed when signing is configured), with native macOS and Windows ports still planned (see [Roadmap](#roadmap)).
+cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optional Chromium and Firefox browser integration. The current `v0.4.2-rc1` release supports Linux. A native Windows 11 x64 port is available for testing from source and is undergoing release qualification. macOS is planned.
 
 ## Status
 
-The current release is [`v0.4.2-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.2-rc1) on GitHub Releases; see [CHANGELOG.md](CHANGELOG.md) for curated changes by version. GitHub release notes list the commits since the previous release tag. The GitHub release provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, `update-<channel>.json` manifests for the self-updater, a CycloneDX SBOM, and GitHub build provenance. Release tags are verified in CI and stable tags must be signed; see [key rotation](docs/key-rotation.md) and [reproducible builds](docs/reproducible-builds.md). Signed APT and Fedora COPR channels are published by the release workflow when their repository credentials are configured. Linux is the supported runtime today; macOS and Windows are not yet supported and their native ports are planned but not implemented.
+The current release is [`v0.4.2-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.2-rc1) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md), [key rotation](docs/key-rotation.md), and [reproducible builds](docs/reproducible-builds.md).
 
-The cross-platform goal is architectural rather than shipped: the download engine, SQLite persistence, and IPC contracts are platform-neutral, with OS-specific code isolated behind the `src/platform/*` interfaces. The ordered blocker map and acceptance gates for the remaining ports live in the [platform port plan](docs/platform-port.md). The browser extensions are installed manually as unpacked or temporary extensions.
+When a release includes Windows, download `cdm-<version>-windows-x86_64-setup.exe`
+from that release. Run it from your Windows account, then launch cdm from Start.
+The same offline wizard upgrades an existing installation when you run a newer
+setup. On the first setup page, enable **Add cdm to my PATH** if you want to use the
+CLI from a new terminal. Choose **Browser setup** after installation to load
+the bundled extensions in Chrome, Edge, or Firefox.
+
+To build the port from source, follow the [Windows contributor guide](packaging/windows/README.md).
+For extension activation, see the [Windows browser setup guide](docs/browser-integration.md#register-on-windows).
+
+The download engine, SQLite persistence, and IPC contracts are platform-neutral, with OS-specific code isolated behind the `src/platform/*` interfaces. The [platform port plan](docs/platform-port.md) tracks remaining work and acceptance gates. Supported browser extensions are loaded as unpacked or temporary extensions.
 
 ## Features
 
@@ -171,11 +181,10 @@ Graphical sessions with XDG autostart start the packaged daemon at login. `cdm d
 ## Roadmap
 
 - **macOS native port:** add adapters for IPC, daemon lifecycle, filesystem and process primitives, and desktop integration while keeping the download, database, and browser JSON contracts unchanged.
-- **Windows native port:** replace the Unix-domain IPC transport and POSIX daemon lifecycle with Windows equivalents behind the existing `src/platform/*` interfaces.
+- **Windows release qualification:** verify the signed setup on clean Windows 11 x64 accounts, including upgrades, browser offers and retained download state.
 - **Browser extension store packaging:** publish the Chrome/Chromium and Firefox extensions through their stores instead of manual unpacked or temporary installs.
-- **Multi-platform CI releases:** extend the current DEB/RPM release workflows to build, test, and publish macOS and Windows artifacts.
 
-Windows and macOS are not yet supported. No release date is set for either platform. The ordered port boundaries, blocker map, and native acceptance gates are in the [platform port plan](docs/platform-port.md).
+The [platform port plan](docs/platform-port.md) describes the portability boundaries and native acceptance gates.
 
 ## License
 

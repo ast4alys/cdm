@@ -75,6 +75,10 @@ if [[ "$GUI_OPTION" == "ON" && ! -x "$stage/bin/cdm-gui" ]]; then
 fi
 
 mkdir -p "$(dirname "$OUT")"
-tar --sort=name --owner=0 --group=0 --numeric-owner \
+tar_time=()
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+    tar_time+=(--mtime="@${SOURCE_DATE_EPOCH}")
+fi
+tar --sort=name --owner=0 --group=0 --numeric-owner "${tar_time[@]}" \
     -czf "$OUT" -C "$work" "$bundle"
 echo "$OUT"

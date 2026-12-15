@@ -4,6 +4,10 @@
 #ifndef PLATFORM_THREAD_H
 #define PLATFORM_THREAD_H
 
+#include <stdint.h>
+#include <stdbool.h>
+#include <time.h>
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -53,6 +57,8 @@ int dm_thread_detach(dm_thread_t *thread);
 
 /** Sleep the calling thread for `ms` milliseconds. */
 void dm_thread_sleep_ms(unsigned int ms);
+int64_t dm_monotonic_ms(void);
+bool dm_local_time(time_t stamp, struct tm *out);
 
 /** Return the current process id. */
 unsigned long long dm_current_process_id(void);

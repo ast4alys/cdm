@@ -1,0 +1,115 @@
+"""Bind a reviewed qualification record and the update feed to one signed setup."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+
+
+CHECKS = (
+    "offline_install",
+    "running_upgrade_resume",
+    "rc_to_stable_and_downgrade",
+    "rollback",
+    "uninstall_and_second_account",
+    "path_opt_in_and_cleanup",
+    "missing_and_modified_payload",
+    "windows_ctest_rust_protocol",
+    "staged_desktop",
+    "installed_desktop_login_tray",
+    "browser_staged_and_installed",
+    "linux_full_ctest_and_rust",
+    "windows_sleep_and_shutdown",
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def verify_candidate(directory, commit, version, record, update_public_key):
+    name = f"cdm-{version}-windows-x86_64-setup.exe"
+    setup = directory / name
+    expected = {name, "candidate.json", "build.json"}
+    require({entry.name for entry in directory.iterdir()} == expected,
+            "the candidate artifact must contain one setup and its two records")
+    candidate = json.loads((directory / "candidate.json").read_text(encoding="utf-8"))
+    build = json.loads((directory / "build.json").read_text(encoding="utf-8"))
+    with setup.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    for data in (build, candidate, record):
+        require(data["commit"] == commit and data["version"] == version,
+                "qualification, signing, and build records must identify the release commit and version")
+    require(candidate["file"] == name and candidate["sha256"] == digest == record["sha256"],
+            "qualification must identify the exact setup SHA-256")
+    require(candidate["msi_version"] == build["msi_version"] == record["msi_version"],
+            "MSI versions differ across the build, signed candidate and test record")
+    require(re.fullmatch(r"[0-9a-f]{64}", update_public_key)
+            and candidate["update_public_key"] == build["update_public_key"] == update_public_key,
+            "the candidate must use the current release update verification key")
+    require(re.fullmatch(r"[A-Fa-f0-9]{40}", candidate["thumbprint"])
+            and candidate["publisher"].strip(), "missing verified publisher")
+    for field in ("tester", "windows_build", "linux_environment"):
+        require(isinstance(record[field], str) and record[field].strip(), f"missing {field}")
+    for check in CHECKS:
+        result = record["checks"][check]
+        require(result["result"] == "pass" and result["evidence"].strip(),
+                f"{check} needs a passing result and evidence")
+    return setup
+
+
+def verify_feed(feed_path, public_dir, setup, tag, repository):
+    feed = json.loads(feed_path.read_text(encoding="utf-8"))
+    windows = [asset for asset in feed["assets"] if asset["os"] == "windows"]
+    public = public_dir / setup.name
+    with setup.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    require(windows == [{
+        "os": "windows",
+        "arch": "x86_64",
+        "format": "setup",
+        "url": f"https://github.com/{repository}/releases/download/{tag}/{setup.name}",
+        "sha256": digest,
+        "size": setup.stat().st_size,
+    }], "the release feed must identify the exact qualified setup as its sole Windows asset")
+    installers = {path for path in public_dir.iterdir()
+                  if "-windows-" in path.name.lower() or path.suffix.lower() in (".exe", ".msi")}
+    require(installers == {public},
+            "the release directory must contain only one Windows installer")
+    with public.open("rb") as stream:
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == digest,
+                "the public setup differs from the qualified setup")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--record", type=Path, required=True)
+    parser.add_argument("--update-public-key", required=True)
+    parser.add_argument("--copy-to", type=Path)
+    parser.add_argument("--feed", type=Path)
+    parser.add_argument("--public-dir", type=Path)
+    parser.add_argument("--tag")
+    parser.add_argument("--repository")
+    args = parser.parse_args()
+    try:
+        record = json.loads(args.record.read_text(encoding="utf-8"))
+        setup = verify_candidate(args.candidate, args.commit, args.version, record,
+                                 args.update_public_key)
+        if args.copy_to:
+            shutil.copy2(setup, args.copy_to / setup.name)
+        if args.feed:
+            verify_feed(args.feed, args.public_dir, setup, args.tag, args.repository)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+        sys.exit(f"Windows release qualification: {error}")
+    print(f"Verified qualified Windows installer {setup.name}")
+
+
+if __name__ == "__main__":
+    main()

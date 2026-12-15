@@ -7,6 +7,7 @@
 #include "../utils/config.h"
 #include "../utils/i18n.h"
 #include "../utils/log.h"
+#include "../utils/path.h"
 #include "../vendor/cJSON.h"
 #include "cdm_version.h"
 
@@ -17,10 +18,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "../platform/native_host_io_windows.h"
+#define strcasecmp _stricmp
+#else
 #include <strings.h>
 #include <sys/select.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 #define NATIVE_MAX_MESSAGE (1024 * 1024)
 #define HOST_MAX_OFFERS 64
@@ -55,14 +61,32 @@ typedef struct {
 
 static HostOffer g_offers[HOST_MAX_OFFERS];
 
-static int g_event_daemon = -1;
+static IpcConnection g_event_daemon = IPC_INVALID_CONNECTION;
 static bool g_events_enabled;
 static uint16_t g_event_daemon_version;
 static time_t g_event_retry_at;
 static unsigned char g_event_bytes[65536];
 static size_t g_event_used;
 
+#ifdef _WIN32
+static bool sibling_executable(const char *name, char *out, size_t capacity) {
+  char sibling[1024];
+  get_self_exe_path(sibling, sizeof(sibling));
+  const char *base = path_last_component(sibling);
+  if (base == sibling || strcasecmp(base, "cdm_native_host.exe") != 0)
+    return false;
+  size_t prefix = (size_t)(base - sibling);
+  if (strlen(name) >= sizeof(sibling) - prefix)
+    return false;
+  strcpy(sibling + prefix, name);
+  return spawn_find_in_path(sibling, out, capacity);
+}
+#endif
+
 static bool cdm_executable(char *out, size_t capacity) {
+#ifdef _WIN32
+  return sibling_executable("cdm.exe", out, capacity);
+#else
   get_self_exe_path(out, capacity);
   char *base = strrchr(out, '/');
   base = base ? base + 1 : out;
@@ -70,12 +94,17 @@ static bool cdm_executable(char *out, size_t capacity) {
     return false;
   strcpy(base, "cdm");
   return access(out, X_OK) == 0;
+#endif
 }
 
 static bool rust_gui_executable(char *out, size_t capacity) {
+#ifdef _WIN32
+  return spawn_find_gui(out, capacity) &&
+         spawn_query_ipc_protocol(out, 1500) == IPC_PROTOCOL_VERSION;
+#else
   const char *override = getenv("CDM_GUI_BINARY");
   if (override && *override) {
-    return strlen(override) < capacity &&
+    return override[0] == '/' && strlen(override) < capacity &&
            spawn_query_ipc_protocol(override, 1500) == IPC_PROTOCOL_VERSION &&
            snprintf(out, capacity, "%s", override) >= 0;
   }
@@ -90,20 +119,26 @@ static bool rust_gui_executable(char *out, size_t capacity) {
   }
   return spawn_find_in_path("cdm-gui", out, capacity) &&
          spawn_query_ipc_protocol(out, 1500) == IPC_PROTOCOL_VERSION;
+#endif
+}
+
+static bool start_daemon(void) {
+  char executable[1024];
+  return cdm_executable(executable, sizeof(executable)) &&
+         spawn_daemon_detached(executable) == 0;
 }
 
 static bool ensure_daemon_running(void) {
   if (ipc_server_is_running())
     return true;
-  char executable[1024];
-  if (!cdm_executable(executable, sizeof(executable)) ||
-      spawn_daemon_detached(executable) != 0)
+  if (!start_daemon())
     return false;
-  for (int i = 0; i < 50; i++) {
+  int64_t deadline = dm_monotonic_ms() + 5000;
+  do {
     if (ipc_server_is_running())
       return true;
     dm_thread_sleep_ms(100);
-  }
+  } while (dm_monotonic_ms() < deadline);
   return false;
 }
 
@@ -120,6 +155,16 @@ static bool native_send(cJSON *message) {
   return ok;
 }
 
+static void clear_bytes(void *data, size_t length) {
+  volatile unsigned char *bytes = data;
+  for (size_t i = 0; i < length; i++) bytes[i] = 0;
+}
+
+static void discard_native_frame(char *json) {
+  clear_bytes(json, strlen(json));
+  free(json);
+}
+
 /* Returns 1 for a frame, 0 for EOF, and -1 for a malformed frame. */
 static int native_read(char **out) {
   uint32_t length = 0;
@@ -131,11 +176,8 @@ static int native_read(char **out) {
   char *json = malloc((size_t)length + 1);
   if (!json)
     return -1;
-  if (fread(json, 1, length, stdin) != length) {
-    free(json);
-    return -1;
-  }
-  if (memchr(json, '\0', length)) {
+  if (fread(json, 1, length, stdin) != length || memchr(json, '\0', length)) {
+    clear_bytes(json, length);
     free(json);
     return -1;
   }
@@ -418,7 +460,7 @@ static void clear_json(char *json) {
   cJSON_free(json);
 }
 
-static int forward_context_offer(int daemon, MsgType type, const char *json,
+static int forward_context_offer(IpcConnection daemon, MsgType type, const char *json,
                                  IpcBrowserOffer *registered) {
   size_t length = strlen(json);
   int result = -1;
@@ -626,8 +668,8 @@ static bool handle_hello(const cJSON *root) {
   g_events_enabled = true;
   uint16_t daemon_version = 0;
   if (ensure_daemon_running()) {
-    int daemon = ipc_client_connect_compatible(1000, &daemon_version);
-    if (daemon >= 0) ipc_client_disconnect(daemon);
+    IpcConnection daemon = ipc_client_connect_compatible(1000, &daemon_version);
+    if (ipc_connection_valid(daemon)) ipc_client_disconnect(daemon);
     else daemon_version = 0;
   }
   cJSON *reply = cJSON_CreateObject();
@@ -754,8 +796,8 @@ static bool handle_message_impl(const char *json) {
     return send_error(offered.request_id, tr("host.error.daemon_start"));
   }
   uint16_t daemon_version = 1;
-  int daemon = ipc_client_connect_compatible(1500, &daemon_version);
-  if (daemon < 0) {
+  IpcConnection daemon = ipc_client_connect_compatible(1500, &daemon_version);
+  if (!ipc_connection_valid(daemon)) {
     clear_json(context_json);
     LOG_WARN("Browser offer could not reach the cdm daemon");
     return send_error(offered.request_id, tr("host.error.daemon_unavailable"));
@@ -797,9 +839,10 @@ static bool handle_message_impl(const char *json) {
       context_json, &registered)
                            : ipc_browser_offer(daemon, &offered, &registered);
   clear_json(context_json);
-  ipc_client_disconnect(daemon);
-  if (result != 0)
+  if (result != 0) {
+    ipc_client_disconnect(daemon);
     return send_error(offered.request_id, tr("host.error.offer_rejected"));
+  }
   bool launch = slot->offer.offer_id != registered.offer_id &&
                 registered.state == IPC_BROWSER_WAITING;
   slot->offer = registered;
@@ -809,16 +852,24 @@ static bool handle_message_impl(const char *json) {
   snprintf(offer_context, sizeof(offer_context), "%u", registered.offer_id);
   log_context_set("offer", offer_context);
   LOG_DEBUG("Browser offer %u registered", registered.offer_id);
-  if (!send_registered(&registered))
-    return false;
-  if (launch) {
-    char popup_path[1024];
+  bool sent = send_registered(&registered);
+  const char *error = NULL;
+  if (launch && sent) {
+    char popup_path[4096];
     if (!rust_gui_executable(popup_path, sizeof(popup_path)))
-      return send_error(offered.request_id, tr("host.error.popup_missing"));
-    if (spawn_browser_popup_detached(popup_path, registered.offer_id) != 0)
-      return send_error(offered.request_id, tr("host.error.popup_launch"));
+      error = tr("host.error.popup_missing");
+    else if (spawn_browser_popup_detached(popup_path, registered.offer_id) != 0)
+      error = tr("host.error.popup_launch");
+    if (error)
+      sent = send_error(offered.request_id, error);
   }
-  return true;
+#ifdef _WIN32
+  /* The daemon rejects dismissal if another client already confirmed it. */
+  if (launch && (!sent || error))
+    ipc_browser_dismiss(daemon, registered.offer_id);
+#endif
+  ipc_client_disconnect(daemon);
+  return sent;
 }
 
 static bool handle_message(const char *json) {
@@ -858,15 +909,15 @@ static bool send_download_state(const IpcProgressV2 *progress) {
 }
 
 static void drop_event_daemon(void) {
-  if (g_event_daemon >= 0) ipc_client_disconnect(g_event_daemon);
-  g_event_daemon = -1;
+  if (ipc_connection_valid(g_event_daemon)) ipc_client_disconnect(g_event_daemon);
+  g_event_daemon = IPC_INVALID_CONNECTION;
   g_event_used = 0;
   g_event_retry_at = time(NULL) + 1;
 }
 
 static bool reconcile_offers(void) {
-  int daemon = ipc_client_connect_compatible(1000, NULL);
-  if (daemon < 0) return true; // The next rich event or retry will reconcile.
+  IpcConnection daemon = ipc_client_connect_compatible(1000, NULL);
+  if (!ipc_connection_valid(daemon)) return true; // The next rich event or retry will reconcile.
   bool ok = true;
   for (size_t i = 0; i < HOST_MAX_OFFERS && ok; i++) {
     HostOffer *slot = &g_offers[i];
@@ -880,13 +931,14 @@ static bool reconcile_offers(void) {
     }
     slot->offer = current;
     ok = send_state(&current, NULL, NULL);
+    if (!ok) break;
     if (current.state == IPC_BROWSER_DISMISSED) {
       memset(slot, 0, sizeof(*slot));
       continue;
     }
     if (current.state == IPC_BROWSER_CONFIRMED && current.download_id) {
-      int progress_sock = ipc_client_connect_compatible(1000, NULL);
-      if (progress_sock >= 0) {
+      IpcConnection progress_sock = ipc_client_connect_compatible(1000, NULL);
+      if (ipc_connection_valid(progress_sock)) {
         IpcBrowserProgress snapshot = {0};
         if (ipc_browser_subscribe_progress(progress_sock, current.download_id,
                                            &snapshot) == 0)
@@ -900,13 +952,21 @@ static bool reconcile_offers(void) {
 }
 
 static bool connect_event_daemon(void) {
+#ifndef _WIN32
   if (!ensure_daemon_running()) {
     g_event_retry_at = time(NULL) + 1;
     return true;
   }
+#endif
   uint16_t version = 1;
-  int daemon = ipc_client_connect_compatible(-1, &version);
-  if (daemon < 0) {
+  IpcConnection daemon = ipc_client_connect_compatible(1000, &version);
+  if (!ipc_connection_valid(daemon)) {
+#ifdef _WIN32
+    /* Launch a missing daemon and let a later pass connect while it starts. */
+    IpcProcessId pid;
+    if (ipc_server_get_pid(&pid) == 0)
+      start_daemon();
+#endif
     g_event_retry_at = time(NULL) + 1;
     return true;
   }
@@ -999,7 +1059,7 @@ static bool consume_event_frames(void) {
 
 static bool poll_event_daemon(void) {
   if (!g_events_enabled) return true;
-  if (g_event_daemon < 0) {
+  if (!ipc_connection_valid(g_event_daemon)) {
     if (g_event_retry_at && time(NULL) < g_event_retry_at) return true;
     return connect_event_daemon();
   }
@@ -1008,12 +1068,12 @@ static bool poll_event_daemon(void) {
       drop_event_daemon();
       return true;
     }
-    ssize_t received = recv(g_event_daemon, g_event_bytes + g_event_used,
-                            sizeof(g_event_bytes) - g_event_used, MSG_DONTWAIT);
-    if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
-                         errno == EINTR))
+    int received = ipc_client_try_read(g_event_daemon,
+                                       g_event_bytes + g_event_used,
+                                       sizeof(g_event_bytes) - g_event_used);
+    if (received == 0)
       return consume_event_frames();
-    if (received <= 0) {
+    if (received < 0) {
       drop_event_daemon();
       return true;
     }
@@ -1029,17 +1089,17 @@ static bool poll_offers(void) {
     has_offers |= g_offers[i].offer.offer_id != 0;
   if (!has_offers)
     return true;
-  int daemon = ipc_client_connect_compatible(500, NULL);
-  if (daemon < 0) {
-    bool notified = true;
+  IpcConnection daemon = ipc_client_connect_compatible(500, NULL);
+  if (!ipc_connection_valid(daemon)) {
     for (size_t i = 0; i < HOST_MAX_OFFERS; i++) {
       if (g_offers[i].offer.offer_id) {
-        notified = send_error(g_offers[i].offer.request_id,
-                              tr("host.error.daemon_disconnected")) && notified;
+        if (!send_error(g_offers[i].offer.request_id,
+                        tr("host.error.daemon_disconnected")))
+          return false;
         memset(&g_offers[i], 0, sizeof(g_offers[i]));
       }
     }
-    return notified;
+    return true;
   }
   bool ok = true;
   for (size_t i = 0; i < HOST_MAX_OFFERS && ok; i++) {
@@ -1054,6 +1114,7 @@ static bool poll_offers(void) {
     }
     if (current.state != slot->reported_state) {
       ok = send_state(&current, NULL, NULL);
+      if (!ok) break;
       slot->reported_state = current.state;
     }
     slot->offer = current;
@@ -1064,8 +1125,8 @@ static bool poll_offers(void) {
     if (current.state != IPC_BROWSER_CONFIRMED || !current.download_id)
       continue;
     IpcBrowserProgress snapshot = {0};
-    int progress_sock = ipc_client_connect_compatible(500, NULL);
-    if (progress_sock < 0)
+    IpcConnection progress_sock = ipc_client_connect_compatible(500, NULL);
+    if (!ipc_connection_valid(progress_sock))
       continue;
     int progress_result = ipc_browser_subscribe_progress(
         progress_sock, current.download_id, &snapshot);
@@ -1088,22 +1149,28 @@ static bool poll_offers(void) {
   return ok;
 }
 
-int main(void) {
-  /* Native Messaging reserves stdout for JSON; diagnostics go to the state
-   * log file and, when the browser leaves stderr attached, a stderr copy. */
-  LogConfig log_config = {.level = "warn", .file = NULL, .stderr_copy = true};
-  LogInitOptions log_options = {.role = "native-host",
-                                .config = &log_config};
-  (void)log_init(&log_options);
-  config_init(NULL);
-  LOG_INFO("Native host started (protocol %u)", IPC_PROTOCOL_VERSION);
+static int run_host(void) {
+#ifdef _WIN32
+  NativeHostInput *input = native_host_input_start(native_read, discard_native_frame);
+  if (!input)
+    return 1;
+  int64_t next_offer_poll = 0;
+#else
   setvbuf(stdin, NULL, _IONBF, 0);
+#endif
+  int exit_code = 1;
   for (;;) {
+    char *json = NULL;
+#ifdef _WIN32
+    /* A browser read can remain pending while the owner drains daemon events. */
+    int read_result = native_host_input_wait(input, g_events_enabled ? 50 : 250,
+                                             &json);
+#else
     fd_set input;
     FD_ZERO(&input);
     FD_SET(STDIN_FILENO, &input);
     int maximum_fd = STDIN_FILENO;
-    if (g_event_daemon >= 0) {
+    if (ipc_connection_valid(g_event_daemon)) {
       FD_SET(g_event_daemon, &input);
       if (g_event_daemon > maximum_fd) maximum_fd = g_event_daemon;
     }
@@ -1113,25 +1180,48 @@ int main(void) {
     int ready = select(maximum_fd + 1, &input, NULL, NULL, &timeout);
     if (ready < 0) {
       if (errno == EINTR) continue;
-      return 1;
+      break;
     }
-    if (ready > 0 && FD_ISSET(STDIN_FILENO, &input)) {
-      char *json = NULL;
-      int read_result = native_read(&json);
-      if (read_result == 0) return 0;
-      if (read_result < 0) {
+    int read_result = ready > 0 && FD_ISSET(STDIN_FILENO, &input)
+                          ? native_read(&json) : 2;
+#endif
+    if (read_result <= 0) {
+      if (read_result == 0)
+        exit_code = 0;
+      else
         LOG_WARN("Malformed or truncated native messaging frame");
-        return 1;
-      }
-      bool ok = handle_message(json);
-      size_t length = strlen(json);
-      volatile unsigned char *bytes = (volatile unsigned char *)json;
-      for (size_t i = 0; i < length; i++) bytes[i] = 0;
-      free(json);
-      if (!ok) return 1;
+      break;
     }
-    if (!poll_event_daemon()) return 1;
-    if ((!g_events_enabled || g_event_daemon_version < 20) && !poll_offers())
-      return 1;
+    if (read_result == 1) {
+      bool ok = handle_message(json);
+      discard_native_frame(json);
+      if (!ok) break;
+    }
+    if (!poll_event_daemon()) break;
+    if (!g_events_enabled || g_event_daemon_version < 20) {
+#ifdef _WIN32
+      int64_t now = dm_monotonic_ms();
+      if (now < next_offer_poll) continue;
+      next_offer_poll = now + 250;
+#endif
+      if (!poll_offers()) break;
+    }
   }
+#ifdef _WIN32
+  native_host_input_stop(input);
+#endif
+  ipc_client_disconnect(g_event_daemon);
+  return exit_code;
+}
+
+int main(void) {
+  /* Native Messaging reserves stdout for JSON; diagnostics go to the state
+   * log file and, when the browser leaves stderr attached, a stderr copy. */
+  LogConfig log_config = {.level = "warn", .file = NULL, .stderr_copy = true};
+  LogInitOptions log_options = {.role = "native-host",
+                                .config = &log_config};
+  (void)log_init(&log_options);
+  config_init(NULL);
+  LOG_INFO("Native host started (protocol %u)", IPC_PROTOCOL_VERSION);
+  return run_host();
 }

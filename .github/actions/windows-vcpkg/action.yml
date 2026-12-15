@@ -1,0 +1,123 @@
+name: Windows native build tools
+description: Select CMake and Ninja, then bootstrap the manifest's vcpkg baseline.
+inputs:
+  cache-mode:
+    description: "Remote cache policy: readwrite, read, or off."
+    required: true
+outputs:
+  archives-hit:
+    description: Whether the exact vcpkg binary cache was restored.
+    value: ${{ steps.archives.outputs.cache-hit }}
+  archives-key:
+    description: Primary vcpkg binary cache key.
+    value: ${{ steps.archives.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - name: Select CMake and Ninja
+      shell: pwsh
+      env:
+        CACHE_MODE: ${{ inputs.cache-mode }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        if ($env:CACHE_MODE -notin @('readwrite', 'read', 'off')) {
+          throw 'Invalid Windows dependency cache policy.'
+        }
+        $minimum = (Get-Content -Raw CMakePresets.json | ConvertFrom-Json).cmakeMinimumRequired
+        $cmakeMinimum = [version]::new($minimum.major, $minimum.minor, $minimum.patch)
+        if ((Get-Content CMakeLists.txt -TotalCount 1) -match 'VERSION (\d+\.\d+(?:\.\d+)?)') {
+          $cmakeMinimum = [version](@($cmakeMinimum, [version]$Matches[1]) | Sort-Object | Select-Object -Last 1)
+        }
+        $tools = @(
+          @{ Name = 'cmake'; Minimum = $cmakeMinimum; Pin = '3.31.6' },
+          @{ Name = 'ninja'; Minimum = [version]'1.3'; Pin = '1.11.1.4' }
+        )
+        $install = foreach ($tool in $tools) {
+          if ($env:CACHE_MODE -eq 'off' -or !(Get-Command $tool.Name -ErrorAction SilentlyContinue)) {
+            "$($tool.Name)==$($tool.Pin)"
+          } else {
+            $version = (& $tool.Name --version | Select-Object -First 1)
+            if ($version -notmatch '\d+\.\d+(?:\.\d+)?' -or [version]$Matches[0] -lt $tool.Minimum) {
+              "$($tool.Name)==$($tool.Pin)"
+            }
+          }
+        }
+        if ($install) {
+          $toolDir = Join-Path $env:RUNNER_TEMP 'cdm-python-tools'
+          python -m venv $toolDir
+          & "$toolDir/Scripts/python.exe" -m pip install --no-cache-dir @install
+          "$toolDir/Scripts" >> $env:GITHUB_PATH
+        }
+
+    - name: Read the vcpkg baseline
+      id: manifest
+      shell: pwsh
+      run: |
+        $baseline = (Get-Content -Raw packaging/windows/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+        if ($baseline -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid vcpkg baseline.' }
+        "baseline=$baseline" >> $env:GITHUB_OUTPUT
+
+    - name: Restore bootstrapped vcpkg
+      if: inputs.cache-mode != 'off'
+      id: bootstrap-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/cdm-vcpkg
+        key: windows-2022-${{ runner.arch }}-bootstrap-vcpkg-${{ steps.manifest.outputs.baseline }}
+
+    - name: Bootstrap vcpkg from the pinned baseline
+      shell: pwsh
+      env:
+        BASELINE: ${{ steps.manifest.outputs.baseline }}
+        CACHE_HIT: ${{ steps.bootstrap-cache.outputs.cache-hit }}
+        CACHE_MODE: ${{ inputs.cache-mode }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        $vcpkg = Join-Path $env:RUNNER_TEMP 'cdm-vcpkg'
+        if ($env:CACHE_HIT -ne 'true') {
+          git init $vcpkg
+          git -C $vcpkg fetch --depth=1 https://github.com/microsoft/vcpkg.git $env:BASELINE
+          git -C $vcpkg checkout --detach FETCH_HEAD
+          & "$vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+        }
+        if ((git -C $vcpkg rev-parse HEAD) -cne $env:BASELINE -or
+            !(Test-Path -LiteralPath "$vcpkg/vcpkg.exe" -PathType Leaf)) {
+          throw 'The bootstrapped vcpkg does not match the pinned baseline.'
+        }
+        "CDM_VCPKG_ROOT=$vcpkg" >> $env:GITHUB_ENV
+        $archives = Join-Path $env:RUNNER_TEMP 'cdm-vcpkg-archives'
+        $sources = 'clear'
+        if ($env:CACHE_MODE -ne 'off') {
+          New-Item -ItemType Directory -Force -Path $archives | Out-Null
+          $sources += ";files,$archives,$($env:CACHE_MODE)"
+        }
+        "VCPKG_BINARY_SOURCES=$sources" >> $env:GITHUB_ENV
+
+    - name: Save pristine bootstrapped vcpkg
+      if: inputs.cache-mode == 'readwrite' && steps.bootstrap-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/cdm-vcpkg
+        key: ${{ steps.bootstrap-cache.outputs.cache-primary-key }}
+
+    - name: Fingerprint the Windows compiler toolchain
+      if: inputs.cache-mode != 'off'
+      id: abi
+      shell: pwsh
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        . ./packaging/windows/enter-build-shell.ps1
+        $clangVersion = clang-cl --version
+        $toolchain = "$env:VCToolsVersion|$env:WindowsSDKVersion|$clangVersion"
+        $fingerprint = $toolchain | git hash-object --stdin
+        "fingerprint=$fingerprint" >> $env:GITHUB_OUTPUT
+
+    - name: Restore Windows vcpkg packages
+      id: archives
+      if: inputs.cache-mode != 'off'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/cdm-vcpkg-archives
+        key: windows-2022-${{ runner.arch }}-vcpkg-${{ hashFiles('packaging/windows/vcpkg.json', 'packaging/windows/enter-build-shell.ps1', 'CMakePresets.json') }}-${{ steps.abi.outputs.fingerprint }}
+        restore-keys: |
+          windows-2022-${{ runner.arch }}-vcpkg-

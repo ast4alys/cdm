@@ -2,10 +2,17 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "ipc_socket.h"
+#ifdef _WIN32
+#include "ipc_transport_windows.h"
+#else
+#include "ipc_transport_unix.h"
+#endif
 
 #include "../core/queue_manager.h"
 #include "../engine/dash.h"
 #include "../engine/hls.h"
+#include "../engine/media_assets.h"
+#include "../engine/youtube_download.h"
 #include "../persistence/export.h"
 #include "../persistence/db.h"
 #include "../update/service.h"
@@ -30,20 +37,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
+#include <time.h>
+#ifdef _WIN32
+#include <bcrypt.h>
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/un.h>
-#include <threads.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 /* Constants */
 #define MAX_CLIENTS 16
 #define MAX_BROWSER_OFFERS 64
 #define BROWSER_OFFER_TTL_SECONDS 600
 
+#ifndef _WIN32
 static bool join_path(char *out, size_t out_size, const char *base,
                       const char *suffix) {
   size_t base_len = strlen(base);
@@ -131,7 +144,7 @@ void ipc_socket_path(char *out, size_t out_size) {
   get_socket_path(out, out_size);
 }
 
-int ipc_daemon_lock_acquire(int *fd_out) {
+int ipc_daemon_lock_acquire(IpcDaemonLock *fd_out) {
   if (!fd_out)
     return -1;
   *fd_out = -1;
@@ -176,9 +189,110 @@ int ipc_daemon_lock_acquire(int *fd_out) {
   return 0;
 }
 
+void ipc_daemon_lock_release(IpcDaemonLock lock) {
+  if (lock >= 0)
+    close(lock);
+}
+
+bool ipc_daemon_shutdown_requested(void) { return false; }
+
+int ipc_server_request_shutdown(void) {
+  IpcProcessId pid;
+  if (ipc_server_get_pid(&pid) != 1)
+    return -1;
+  return kill(pid, SIGTERM);
+}
+#else
+static IpcWinEndpoint *g_win_endpoint;
+
+void ipc_socket_path(char *out, size_t out_size) {
+  IpcWinEndpoint *endpoint = ipc_win_endpoint_create(0);
+  ipc_win_endpoint_path(endpoint, out, out_size);
+  ipc_win_endpoint_destroy(endpoint);
+}
+
+int ipc_daemon_lock_acquire(IpcDaemonLock *lock_out) {
+  return ipc_win_daemon_lock_acquire(0, lock_out);
+}
+
+int ipc_win_daemon_lock_acquire(uint32_t instance, IpcDaemonLock *lock_out) {
+  if (!lock_out)
+    return -1;
+  *lock_out = IPC_INVALID_DAEMON_LOCK;
+  if (g_win_endpoint)
+    return 1;
+  IpcWinEndpoint *endpoint = ipc_win_endpoint_create(instance);
+  if (!endpoint)
+    return -1;
+  int result = ipc_win_singleton_acquire(endpoint);
+  if (result) {
+    ipc_win_endpoint_destroy(endpoint);
+    return result;
+  }
+  g_win_endpoint = endpoint;
+  *lock_out = endpoint;
+  return 0;
+}
+
+void ipc_daemon_lock_release(IpcDaemonLock lock) {
+  if (lock == g_win_endpoint)
+    g_win_endpoint = NULL;
+  ipc_win_endpoint_destroy(lock);
+}
+
+bool ipc_daemon_shutdown_requested(void) {
+  return g_win_endpoint && ipc_win_shutdown_requested(g_win_endpoint);
+}
+
+int ipc_server_request_shutdown(void) {
+  IpcWinEndpoint *endpoint = ipc_win_endpoint_create(0);
+  bool ok = endpoint && ipc_win_request_shutdown(endpoint);
+  ipc_win_endpoint_destroy(endpoint);
+  return ok ? 0 : -1;
+}
+
+int ipc_read_exact(IpcConnection connection, void *buf, size_t len) {
+  if (ipc_win_pipe_read(connection, buf, len, ipc_win_pipe_timeout(connection)))
+    return 0;
+  ipc_win_pipe_cancel(connection);
+  return -1;
+}
+
+int ipc_write_exact(IpcConnection connection, const void *buf, size_t len) {
+  if (ipc_win_pipe_write(connection, buf, len, ipc_win_pipe_timeout(connection)))
+    return 0;
+  ipc_win_pipe_cancel(connection);
+  return -1;
+}
+#endif
+
+static IpcConnection retain_connection(IpcConnection connection) {
+#ifdef _WIN32
+  return ipc_win_pipe_retain(connection);
+#else
+  return dup(connection);
+#endif
+}
+
+static bool send_event(IpcConnection connection, const void *frame,
+                       size_t size) {
+#ifdef _WIN32
+  return ipc_win_pipe_write(connection, frame, size, 0);
+#else
+  int flags = 0;
+#if defined(MSG_NOSIGNAL)
+  flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT)
+  flags |= MSG_DONTWAIT;
+#endif
+  return send(connection, frame, size, flags) == (ssize_t)size;
+#endif
+}
+
 /* Server state */
-static int g_listen_fd = -1;
-static int g_client_fds[MAX_CLIENTS];
+static IpcConnection g_listen_fd = IPC_INVALID_CONNECTION;
+static IpcConnection g_client_fds[MAX_CLIENTS];
 static int g_client_count = 0;
 static bool g_client_subscribed[MAX_CLIENTS];
 static bool g_client_v2_subscribed[MAX_CLIENTS];
@@ -254,6 +368,11 @@ static BrowserOfferSlot *browser_find_request(const char *request_id) {
 }
 
 static uint32_t browser_random_id(void) {
+#ifdef _WIN32
+  uint32_t id;
+  return BCryptGenRandom(NULL, (unsigned char *)&id, sizeof(id),
+                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? id : 0;
+#else
   int fd = open("/dev/urandom", O_RDONLY);
   if (fd < 0)
     return 0;
@@ -261,6 +380,7 @@ static uint32_t browser_random_id(void) {
   ssize_t n = read(fd, &id, sizeof(id));
   close(fd);
   return n == (ssize_t)sizeof(id) ? id : 0;
+#endif
 }
 
 static bool browser_json_string(const cJSON *root, const char *key,
@@ -498,6 +618,10 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
       strncmp(out->url, "https://www.youtube.com/watch?v=", 32) != 0)
     valid = false;
   if (context && context->youtube_height && !*youtube_itag) valid = false;
+#ifdef _WIN32
+  if (valid && context && context->youtube_height)
+    valid = youtube_browser_offer_valid(out->url, *youtube_itag, context);
+#endif
   if (valid && out->filename[0] == '\0')
     path_filename_from_url(out->url, out->filename, sizeof(out->filename));
   if (valid && (strchr(out->filename, '/') || strchr(out->filename, '\\') ||
@@ -569,7 +693,7 @@ static const char *status_to_string(DownloadStatus s) {
 }
 
 /** Send a length‑prefixed string. */
-static void write_string(int fd, const char *s) {
+static void write_string(IpcConnection fd, const char *s) {
   uint32_t len = s ? (uint32_t)strlen(s) : 0;
   ipc_write_exact(fd, &len, sizeof(len));
   if (len > 0)
@@ -585,7 +709,7 @@ static void write_string(int fd, const char *s) {
  *
  * @return 0 on success, -1 on read error or connection closed.
  */
-static int read_string(int fd, char *out, size_t max_len) {
+static int read_string(IpcConnection fd, char *out, size_t max_len) {
   if (!out || max_len == 0)
     return -1;
 
@@ -621,7 +745,10 @@ static int read_string(int fd, char *out, size_t max_len) {
 
 /** Remove a client from the array and compact. */
 static void remove_client(int index) {
-  close(g_client_fds[index]);
+#ifdef _WIN32
+  ipc_win_pipe_cancel(g_client_fds[index]);
+#endif
+  ipc_client_disconnect(g_client_fds[index]);
   for (int i = index; i < g_client_count - 1; i++) {
     g_client_fds[i] = g_client_fds[i + 1];
     g_client_subscribed[i] = g_client_subscribed[i + 1];
@@ -631,7 +758,7 @@ static void remove_client(int index) {
     g_client_header_bytes[i] = g_client_header_bytes[i + 1];
     memcpy(g_client_header[i], g_client_header[i + 1], sizeof(MsgHeader));
   }
-  g_client_fds[g_client_count - 1] = -1;
+  g_client_fds[g_client_count - 1] = IPC_INVALID_CONNECTION;
   g_client_subscribed[g_client_count - 1] = false;
   g_client_v2_subscribed[g_client_count - 1] = false;
   g_client_offers_subscribed[g_client_count - 1] = false;
@@ -640,92 +767,8 @@ static void remove_client(int index) {
   g_client_count--;
 }
 
-static bool valid_message_header(const MsgHeader *header) {
-  if (header->length > IPC_MAX_FRAME_SIZE)
-    return false;
-
-  switch (header->type) {
-  case MSG_ADD_DOWNLOAD:
-  case MSG_ADD_DOWNLOAD_AUTO:
-  case MSG_ADD_DOWNLOAD_V2:
-  case MSG_ADD_DOWNLOAD_V3:
-  case MSG_BROWSER_OFFER:
-  case MSG_BROWSER_OFFER_V2:
-  case MSG_BROWSER_OFFER_YOUTUBE_V1:
-  case MSG_BROWSER_OFFER_YOUTUBE_V2:
-  case MSG_BROWSER_OFFER_MEDIA_V3:
-  case MSG_BROWSER_OFFER_FORMAT_V1:
-  case MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1:
-  case MSG_BROWSER_CONFIRM_MEDIA_V1:
-    return header->length <= IPC_MAX_FRAME_SIZE;
-  case MSG_PAUSE:
-  case MSG_RESUME:
-  case MSG_REFRESH_URL:
-  case MSG_CANCEL:
-  case MSG_GET_DETAILS:
-  case MSG_GET_DETAILS_V2:
-  case MSG_BROWSER_GET_OFFER:
-  case MSG_BROWSER_KIND_INFO_V1:
-  case MSG_BROWSER_SITE_CAPABILITY_V1:
-  case MSG_BROWSER_FORMAT_INFO_V1:
-  case MSG_BROWSER_CONTEXT_INFO_V1:
-  case MSG_BROWSER_DISMISS:
-  case MSG_BROWSER_SUBSCRIBE_PROGRESS:
-  case MSG_BROWSER_MEDIA_INFO_V1:
-    return header->length == sizeof(uint32_t);
-  case MSG_BROWSER_CONFIRM:
-  case MSG_BROWSER_CONFIRM_V2:
-  case MSG_BROWSER_CONFIRM_AUTO_V1:
-  case MSG_BROWSER_CONFIRM_SITE_V1:
-    return header->length >= sizeof(uint32_t) * 2 &&
-           header->length <= sizeof(uint32_t) * 2 + IPC_MAX_PATH_LEN - 1;
-  case MSG_IMPORT_JSON_V1:
-    return header->length >= 2 && header->length <= IPC_MAX_PATH_LEN;
-  case MSG_REMOVE_DOWNLOAD:
-    return header->length == sizeof(uint32_t) + sizeof(uint8_t);
-  case MSG_QUEUE_CREATE:
-  case MSG_QUEUE_UPDATE:
-    return header->length == sizeof(Queue);
-  case MSG_CATEGORY_CREATE_V1:
-  case MSG_CATEGORY_UPDATE_V1:
-    return header->length == sizeof(IpcCategoryV1);
-  case MSG_CATEGORY_DELETE_V1:
-    return header->length == sizeof(uint32_t);
-  case MSG_QUEUE_DELETE:
-    return header->length == sizeof(uint32_t);
-  case MSG_QUEUE_REORDER:
-    return header->length == sizeof(uint32_t) + sizeof(int32_t);
-  case MSG_LIST_PAGE:
-  case MSG_LIST_PAGE_WITH_SIZE:
-  case MSG_LIST_PAGE_WITH_CATEGORY_V1:
-  case MSG_EXPORT_PAGE_V1:
-    return header->length == sizeof(uint32_t) * 2;
-  case MSG_LIST:
-  case MSG_LIST_ALL:
-  case MSG_SUBSCRIBE:
-  case MSG_SUBSCRIBE_V2:
-  case MSG_RELOAD_CONFIG:
-  case MSG_HELLO:
-  case MSG_QUEUE_LIST:
-  case MSG_CATEGORY_LIST_V1:
-  case MSG_CONFIG_GET_V1:
-  case MSG_BROWSER_OFFER_SUBSCRIBE_V1:
-    return header->length == 0;
-  case MSG_CONFIG_SET_V1:
-    return header->length >= 2 && header->length <= IPC_MAX_FRAME_SIZE;
-  case MSG_UPDATE_STATUS_V1:
-  case MSG_UPDATE_DOWNLOAD_V1:
-  case MSG_UPDATE_APPLY_V1:
-    return header->length == 0;
-  case MSG_UPDATE_CHECK_V1:
-    return header->length <= IPC_MAX_FRAME_SIZE;
-  default:
-    return false;
-  }
-}
-
 typedef struct {
-  int client_fd;
+  IpcConnection client_fd;
 } ListResponseContext;
 
 typedef struct {
@@ -781,13 +824,13 @@ static int send_download_row(const DbDownloadRow *row, void *ctx) {
   return ipc_write_exact(response->client_fd, &progress, sizeof(progress));
 }
 
-static void send_command_result(int client_fd, IpcResult result) {
+static void send_command_result(IpcConnection client_fd, IpcResult result) {
   uint8_t wire_result = (uint8_t)result;
   ipc_write_exact(client_fd, &wire_result, sizeof(wire_result));
 }
 
 /** Write a length-prefixed JSON reply (config get/set). */
-static void send_json_reply(int client_fd, const char *json) {
+static void send_json_reply(IpcConnection client_fd, const char *json) {
   if (!json)
     return;
   size_t length = strlen(json);
@@ -798,11 +841,12 @@ static void send_json_reply(int client_fd, const char *json) {
     ipc_write_exact(client_fd, json, length);
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 /* Update checks run on a short-lived worker so a slow feed never blocks the
  * scheduler tick or another IPC command. A duplicated socket keeps the reply
  * valid even if the client disconnects and its fd is reused. */
 typedef struct {
-  int client_fd;
+  IpcConnection client_fd;
   bool force;
 } UpdateCheckJob;
 
@@ -840,13 +884,13 @@ static int update_check_worker(void *arg) {
     send_json_reply(job->client_fd, json);
   announce_update(&result, json);
   cdm_update_result_json_free(json);
-  close(job->client_fd);
+  ipc_client_disconnect(job->client_fd);
   free(job);
   return 0;
 }
 
 /** Start a detached check; the caller owns `client_fd` until this succeeds. */
-static bool start_update_check(int client_fd, bool force) {
+static bool start_update_check(IpcConnection client_fd, bool force) {
   bool expected = false;
   if (!atomic_compare_exchange_strong(&g_update_check_active, &expected, true))
     return false;
@@ -867,6 +911,7 @@ static bool start_update_check(int client_fd, bool force) {
   return true;
 }
 
+#endif
 static bool queue_ipc_valid(const Queue *queue) {
   return queue && queue->priority >= 0 && queue->priority <= 1000 &&
          queue->max_concurrent >= 0 && queue->max_concurrent <= 64 &&
@@ -885,24 +930,48 @@ static uint32_t reserve_download(const char *url, const char *dest,
   for (unsigned int attempt = 0; attempt < 1000000; attempt++) {
     if (!path_make_unique(dest, unique_dest, sizeof(unique_dest)))
       break;
+#ifdef _WIN32
+    if ((opts->media_kind == DOWNLOAD_MEDIA_HLS || opts->media_kind == DOWNLOAD_MEDIA_DASH ||
+         (opts->media_kind == DOWNLOAD_MEDIA_VIDEO && opts->site_format_id[0])) &&
+        !media_job_path_allowed(unique_dest, opts->media_kind))
+      break;
+#endif
     id = auto_filename ? queue_manager_add_auto(url, unique_dest, opts)
                        : queue_manager_add(url, unique_dest, opts);
     if (id == 0)
       break;
+    Download *download = queue_manager_find_by_id(id);
+    if (!download)
+      return 0;
+#ifdef _WIN32
+    int claim = file_download_reserve(unique_dest, 0, &download->file_identity);
+#else
     int claim = file_preallocate(unique_dest, 0);
+#endif
     if (claim == 0) {
-      Download *download = queue_manager_find_by_id(id);
-      if (download)
-        download->reserved_file = true;
+      download->reserved_file = true;
+#ifdef _WIN32
+      download->has_file_identity = true;
+      int saved = db_insert_owned_download(id, url, unique_dest, opts, auto_filename,
+                                          &download->file_identity);
+#else
       int saved = auto_filename
                       ? db_insert_reserved_download_auto(id, url, unique_dest,
                                                          opts)
                       : db_insert_reserved_download(id, url, unique_dest, opts);
+#endif
       if (saved == 0)
         break;
-      unlink(unique_dest);
+#ifdef _WIN32
+      (void)file_download_remove_owned(unique_dest, &download->file_identity);
+#else
+      file_remove(unique_dest);
+#endif
     }
-    queue_manager_remove(id);
+    dm_mutex_t *mutex = queue_manager_get_mutex();
+    dm_mutex_lock(mutex);
+    queue_manager_forget_locked(id);
+    dm_mutex_unlock(mutex);
     id = 0;
     if (claim != -2)
       break;
@@ -1014,7 +1083,7 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
 }
 
 typedef struct {
-  int client_fd;
+  IpcConnection client_fd;
   uint32_t offer_id, offer_version, media_kind;
   bool probe_filename;
   char url[IPC_MAX_URL_LEN];
@@ -1060,7 +1129,7 @@ static bool media_info_track(cJSON *array, const char *id, const char *label,
          cJSON_AddItemToArray(array, track);
 }
 
-static void media_info_json_reply(int client_fd, cJSON *root) {
+static void media_info_json_reply(IpcConnection client_fd, cJSON *root) {
   if (!root) {
     send_json_reply(client_fd,
         "{\"ok\":false,\"status\":\"error\",\"error\":\"out of memory\"}");
@@ -1079,7 +1148,7 @@ static void media_info_json_reply(int client_fd, cJSON *root) {
   cJSON_Delete(root);
 }
 
-static void media_info_simple(int client_fd, uint32_t offer_id,
+static void media_info_simple(IpcConnection client_fd, uint32_t offer_id,
                               uint32_t offer_version, const char *status,
                               const char *error) {
   cJSON *root = media_info_envelope(offer_id, offer_version, status);
@@ -1261,13 +1330,13 @@ finished:
     browser_clear(buffer, HLS_MAX_PLAYLIST_BYTES + 1);
     free(buffer);
   }
-  close(job->client_fd);
+  ipc_client_disconnect(job->client_fd);
   browser_clear(job, sizeof(*job));
   free(job);
   return 0;
 }
 
-static void send_media_info(int client_fd, uint32_t offer_id) {
+static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
   BrowserOfferSlot *slot = browser_find_offer(offer_id);
   if (!slot) {
     media_info_simple(client_fd, offer_id, 0, "error", "Offer not found");
@@ -1292,8 +1361,8 @@ static void send_media_info(int client_fd, uint32_t offer_id) {
   job->context = slot->context;
   if (probe_filename && !job->context.referrer[0])
     strcpy(job->context.referrer, slot->offer.referrer);
-  job->client_fd = dup(client_fd);
-  if (job->client_fd < 0) {
+  job->client_fd = retain_connection(client_fd);
+  if (!ipc_connection_valid(job->client_fd)) {
     browser_clear(job, sizeof(*job));
     free(job);
     media_info_simple(client_fd, offer_id, slot->offer_version, "error",
@@ -1302,7 +1371,7 @@ static void send_media_info(int client_fd, uint32_t offer_id) {
   }
   dm_thread_t thread;
   if (dm_thread_create(&thread, media_info_worker, job) != 0) {
-    close(job->client_fd);
+    ipc_client_disconnect(job->client_fd);
     browser_clear(job, sizeof(*job));
     free(job);
     media_info_simple(client_fd, offer_id, slot->offer_version, "error",
@@ -1312,8 +1381,91 @@ static void send_media_info(int client_fd, uint32_t offer_id) {
   dm_thread_detach(&thread);
 }
 
+#ifdef CDM_WINDOWS_LIFECYCLE
+/* Protocol 21 uses several reply layouts. Consume the request and reject it
+ * using its original layout, including the zero sentinel for legacy clients. */
+static bool reject_deferred_request(IpcConnection client, const MsgHeader *header) {
+  enum {
+    REPLY_RESULT, REPLY_JSON, REPLY_ZERO, REPLY_ADD,
+    REPLY_OFFER, REPLY_FORMAT
+  } reply;
+  switch (header->type) {
+  case MSG_BROWSER_SITE_CAPABILITY_V1:
+    reply = REPLY_ZERO;
+    break;
+  case MSG_BROWSER_CONFIRM_SITE_V1:
+    reply = REPLY_ADD;
+    break;
+  case MSG_BROWSER_OFFER_FORMAT_V1:
+  case MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1:
+    reply = REPLY_OFFER;
+    break;
+  case MSG_BROWSER_FORMAT_INFO_V1:
+    reply = REPLY_FORMAT;
+    break;
+  case MSG_UPDATE_STATUS_V1:
+  case MSG_UPDATE_CHECK_V1:
+  case MSG_UPDATE_DOWNLOAD_V1:
+  case MSG_UPDATE_APPLY_V1:
+    reply = REPLY_JSON;
+    break;
+  case MSG_REFRESH_URL:
+    reply = REPLY_RESULT;
+    break;
+  default:
+    return false;
+  }
+
+  if (header->length) {
+    unsigned char payload[IPC_MAX_FRAME_SIZE];
+    int result = ipc_read_exact(client, payload, header->length);
+    browser_clear(payload, header->length);
+    if (result != 0)
+      return true;
+  }
+  LOG_DEBUG("IPC message %d is unsupported in the Windows lifecycle build",
+            header->type);
+
+  switch (reply) {
+  case REPLY_JSON:
+    send_json_reply(client,
+        "{\"ok\":false,\"code\":\"unsupported\","
+        "\"error\":\"Command is unsupported in the Windows lifecycle build\"}");
+    break;
+  case REPLY_OFFER: {
+    IpcBrowserOffer response = {0};
+    ipc_write_exact(client, &response, sizeof(response));
+    break;
+  }
+  case REPLY_ADD: {
+    IpcAddResponse response = {.result = IPC_RESULT_REJECTED};
+    ipc_write_exact(client, &response, sizeof(response));
+    break;
+  }
+  case REPLY_FORMAT: {
+    IpcBrowserSiteFormatV1 response = {0};
+    ipc_write_exact(client, &response, sizeof(response));
+    break;
+  }
+  case REPLY_ZERO: {
+    uint32_t unavailable = 0;
+    ipc_write_exact(client, &unavailable, sizeof(unavailable));
+    break;
+  }
+  case REPLY_RESULT:
+    send_command_result(client, IPC_RESULT_REJECTED);
+    break;
+  }
+  return true;
+}
+#endif
+
 /** Dispatch an incoming message. */
-static void handle_message(int client_fd, MsgHeader *hdr) {
+static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
+#ifdef CDM_WINDOWS_LIFECYCLE
+  if (reject_deferred_request(client_fd, hdr))
+    return;
+#endif
   switch (hdr->type) {
   case MSG_HELLO: {
     uint16_t version = IPC_PROTOCOL_VERSION;
@@ -1363,7 +1515,8 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
           strncpy(opts.expected_sha256, v->valuestring,
                   sizeof(opts.expected_sha256) - 1);
         v = cJSON_GetObjectItemCaseSensitive(root, "speed_limit_bps");
-        if (cJSON_IsNumber(v) && v->valuedouble > 0)
+        if (cJSON_IsNumber(v) && v->valuedouble > 0 &&
+            v->valuedouble < (double)INT64_MAX)
           opts.speed_limit_bps = (uint64_t)v->valuedouble;
         v = cJSON_GetObjectItemCaseSensitive(root, "auth_user");
         if (cJSON_IsString(v) && v->valuestring)
@@ -1404,15 +1557,15 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       Queue selected;
       invalid_queue_id = queue_get(opts.queue_id, &selected) != 0;
     }
-    if (!invalid_queue_id && url_normalize(url, normalized, sizeof(normalized)))
+    if (!invalid_queue_id &&
+        url_normalize(url, normalized, sizeof(normalized)))
       found = db_find_active_by_url(normalized, &id);
     const char *requested = dest;
     char routed[IPC_MAX_PATH_LEN];
     if (auto_directory && !auto_filename)
       invalid_queue_id = true;
     if (!invalid_queue_id && found == 0 && auto_directory) {
-      const char *slash = strrchr(dest, '/');
-      const char *filename = slash ? slash + 1 : dest;
+      const char *filename = path_last_component(dest);
       Category category = {0};
       if (!category_for_filename(filename, &category))
         invalid_queue_id = true;
@@ -1715,6 +1868,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       g_config_broadcast_pending = true;
     break;
   }
+#ifndef CDM_WINDOWS_LIFECYCLE
   case MSG_UPDATE_STATUS_V1: {
     DownloadManagerConfig config;
     config_get(&config);
@@ -1757,10 +1911,10 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
           "{\"ok\":false,\"code\":\"invalid_request\",\"error\":\"invalid update check request\"}");
       break;
     }
-    int worker_fd = dup(client_fd);
-    if (worker_fd < 0 || !start_update_check(worker_fd, force)) {
+    IpcConnection worker_fd = retain_connection(client_fd);
+    if (!ipc_connection_valid(worker_fd) || !start_update_check(worker_fd, force)) {
       if (worker_fd >= 0)
-        close(worker_fd);
+        ipc_client_disconnect(worker_fd);
       send_json_reply(
           client_fd,
           "{\"ok\":false,\"code\":\"busy\",\"error\":\"an update check is already running\"}");
@@ -1773,6 +1927,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
         client_fd,
         "{\"ok\":false,\"code\":\"not_available\",\"error\":\"verified download and apply are not available in this build\"}");
     break;
+#endif
   case MSG_IMPORT_JSON_V1: {
     char payload[IPC_MAX_PATH_LEN];
     if (ipc_read_exact(client_fd, payload, hdr->length) != 0)
@@ -1789,8 +1944,11 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
                : imported == -3 ? IPC_RESULT_ERROR : IPC_RESULT_REJECTED;
     }
     send_command_result(client_fd, result);
-    if (result == IPC_RESULT_OK)
+    if (result == IPC_RESULT_OK) {
       ipc_broadcast_status(0, "HISTORY_CHANGED", 0.0f);
+      if (payload[0] == 2)
+        g_config_broadcast_pending = true;
+    }
     break;
   }
   case MSG_PAUSE: {
@@ -1808,12 +1966,18 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
     }
     bool was_active = queue_manager_pause(id);
     if (!was_active) {
+      DownloadStatus after;
+      if (!queue_manager_get_status(id, &after) || after != DOWNLOAD_PAUSED) {
+        send_command_result(client_fd, IPC_RESULT_REJECTED);
+        break;
+      }
       db_update_status(id, "PAUSED");
       ipc_broadcast_status(id, "Paused", 0.0f);
     }
     send_command_result(client_fd, IPC_RESULT_OK);
     break;
   }
+#ifndef CDM_WINDOWS_LIFECYCLE
   case MSG_REFRESH_URL: {
     uint32_t id;
     if (ipc_read_exact(client_fd, &id, sizeof(id)) != 0)
@@ -1821,6 +1985,7 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
     send_command_result(client_fd, (IpcResult)queue_manager_refresh_url(id));
     break;
   }
+#endif
   case MSG_RESUME: {
     uint32_t id;
     if (ipc_read_exact(client_fd, &id, sizeof(id)) != 0)
@@ -1852,17 +2017,29 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
       send_command_result(client_fd, IPC_RESULT_REJECTED);
       break;
     }
-    char canceled_path[IPC_MAX_PATH_LEN] = {0};
-    Download *download = queue_manager_find_by_id(id);
-    if (download)
-      strncpy(canceled_path, download->dest_path, sizeof(canceled_path) - 1);
     bool was_active = queue_manager_cancel(id);
     if (!was_active) {
+      DownloadStatus after;
+      if (!queue_manager_get_status(id, &after) || after != DOWNLOAD_CANCELED) {
+        send_command_result(client_fd, IPC_RESULT_REJECTED);
+        break;
+      }
+      Download *download = queue_manager_find_by_id(id);
+#ifdef _WIN32
+      int removed = download ? queue_manager_remove_owned_output(download) : -1;
+      if (removed != 0)
+        LOG_WARN("Could not remove owned output for download %u", id);
+#endif
       queue_manager_clear_resume_state(id);
       db_delete_chunks(id);
+#ifdef _WIN32
+      if (removed == 0)
+        db_update_total_size(id, 0);
+#else
       db_update_total_size(id, 0);
-      if (canceled_path[0] != '\0')
-        unlink(canceled_path);
+      if (download && download->dest_path[0] != '\0')
+        file_remove(download->dest_path);
+#endif
       db_update_status(id, "CANCELED");
       ipc_broadcast_status(id, "Canceled", 0.0f);
     }
@@ -2166,49 +2343,56 @@ static void handle_message(int client_fd, MsgHeader *hdr) {
 
 /* Server lifecycle */
 
-static int connect_daemon_socket(void) {
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0)
-    return -1;
-
+static IpcConnection connect_daemon_socket(uint32_t timeout_ms) {
+#ifdef _WIN32
+  IpcWinEndpoint *endpoint = ipc_win_endpoint_create(0);
+  if (!endpoint)
+    return IPC_INVALID_CONNECTION;
+  IpcConnection connection = ipc_win_pipe_connect(endpoint, timeout_ms);
+  DWORD error = GetLastError();
+  ipc_win_endpoint_destroy(endpoint);
+  SetLastError(error);
+  return connection;
+#else
+  (void)timeout_ms;
   char socket_path[1024];
   get_socket_path(socket_path, sizeof(socket_path));
-  size_t path_len = strlen(socket_path);
-  if (path_len == 0 || path_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
-    close(fd);
-    errno = ENAMETOOLONG;
-    return -1;
-  }
-
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  memcpy(addr.sun_path, socket_path, path_len + 1);
-
-  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-    int saved_errno = errno;
-    close(fd);
-    errno = saved_errno;
-    return -1;
-  }
-  return fd;
+  return ipc_unix_connect(socket_path);
+#endif
 }
 
 bool ipc_server_is_running(void) {
-  int fd = connect_daemon_socket();
-  if (fd < 0)
+  IpcConnection fd = connect_daemon_socket(100);
+  if (!ipc_connection_valid(fd))
     return false;
-  close(fd);
+  ipc_client_disconnect(fd);
   return true;
 }
 
-int ipc_server_get_pid(pid_t *pid_out) {
+int ipc_server_get_pid(IpcProcessId *pid_out) {
   if (!pid_out) {
     errno = EINVAL;
     return -1;
   }
   *pid_out = 0;
-  int fd = connect_daemon_socket();
+#ifdef _WIN32
+  IpcConnection connection = connect_daemon_socket(100);
+  if (!ipc_connection_valid(connection)) {
+    DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+      return 0;
+    errno = error == ERROR_ACCESS_DENIED ? EACCES : EIO;
+    return -1;
+  }
+  bool found = ipc_win_pipe_server_pid(connection, pid_out);
+  ipc_client_disconnect(connection);
+  if (!found) {
+    errno = EIO;
+    return -1;
+  }
+  return 1;
+#else
+  int fd = connect_daemon_socket(0);
   if (fd < 0)
     return errno == ENOENT || errno == ECONNREFUSED ? 0 : -1;
 #ifdef SO_PEERCRED
@@ -2239,16 +2423,27 @@ int ipc_server_get_pid(pid_t *pid_out) {
   errno = ENOTSUP;
   return -1;
 #endif
+#endif
 }
 
 int ipc_server_start(void) {
+  char socket_path[1024];
+#ifdef _WIN32
+  if (!g_win_endpoint || ipc_connection_valid(g_listen_fd))
+    return -1;
+  ipc_win_endpoint_path(g_win_endpoint, socket_path, sizeof(socket_path));
+  g_listen_fd = ipc_win_pipe_listen(g_win_endpoint, true);
+  if (!ipc_connection_valid(g_listen_fd)) {
+    LOG_ERROR("IPC server: CreateNamedPipeW failed: %lu", GetLastError());
+    return -1;
+  }
+#else
   if (ipc_server_is_running()) {
     LOG_ERROR("IPC server: Another daemon is already running.");
     return -1;
   }
 
-  char socket_path[1024];
-  get_socket_path(socket_path, sizeof(socket_path));
+  ipc_socket_path(socket_path, sizeof(socket_path));
 
   unlink(socket_path);
 
@@ -2286,9 +2481,10 @@ int ipc_server_start(void) {
     g_listen_fd = -1;
     return -1;
   }
+#endif
 
   for (int i = 0; i < MAX_CLIENTS; i++) {
-    g_client_fds[i] = -1;
+    g_client_fds[i] = IPC_INVALID_CONNECTION;
     g_client_subscribed[i] = false;
     g_client_browser_download[i] = 0;
     g_client_header_bytes[i] = 0;
@@ -2302,8 +2498,93 @@ int ipc_server_start(void) {
   return 0;
 }
 
+static void accept_client(IpcConnection connection) {
+  dm_mutex_lock(&g_client_mutex);
+  if (g_client_count < MAX_CLIENTS) {
+    g_client_subscribed[g_client_count] = false;
+    g_client_v2_subscribed[g_client_count] = false;
+    g_client_offers_subscribed[g_client_count] = false;
+    g_client_browser_download[g_client_count] = 0;
+    g_client_header_bytes[g_client_count] = 0;
+    g_client_fds[g_client_count++] = connection;
+    LOG_DEBUG("IPC: Client connected, total=%d", g_client_count);
+  } else {
+    ipc_client_disconnect(connection);
+    LOG_DEBUG("IPC: Too many clients, rejected connection");
+  }
+  dm_mutex_unlock(&g_client_mutex);
+}
+
+#ifdef _WIN32
+static bool poll_windows_clients(void) {
+  bool activity = false;
+  if (!g_listen_fd)
+    g_listen_fd = ipc_win_pipe_listen(g_win_endpoint, false);
+  if (g_listen_fd && ipc_win_pipe_accept(g_listen_fd, 0)) {
+    IpcConnection client = g_listen_fd;
+    accept_client(client);
+    g_listen_fd = ipc_win_pipe_listen(g_win_endpoint, false);
+    activity = true;
+  } else if (g_listen_fd && GetLastError() == ERROR_NO_DATA) {
+    /* A PID probe can disconnect before accept. Keep the pipe name alive
+     * while replacing that instance so a following CLI connection can wait. */
+    IpcConnection abandoned = g_listen_fd;
+    g_listen_fd = ipc_win_pipe_listen(g_win_endpoint, false);
+    ipc_client_disconnect(abandoned);
+  }
+
+  dm_mutex_lock(&g_client_mutex);
+  for (int i = 0; i < g_client_count;) {
+    size_t remaining = sizeof(MsgHeader) - g_client_header_bytes[i];
+    int count = ipc_win_pipe_try_read(
+        g_client_fds[i], g_client_header[i] + g_client_header_bytes[i], remaining);
+    if (count <= 0) {
+      if (count < 0) {
+        remove_client(i);
+        activity = true;
+      } else {
+        ++i;
+      }
+      continue;
+    }
+    activity = true;
+    g_client_header_bytes[i] += (size_t)count;
+    if (g_client_header_bytes[i] != sizeof(MsgHeader)) {
+      ++i;
+      continue;
+    }
+    MsgHeader header;
+    memcpy(&header, g_client_header[i], sizeof(header));
+    g_client_header_bytes[i] = 0;
+    if (!ipc_request_header_valid(&header)) {
+      remove_client(i);
+      continue;
+    }
+
+    IpcConnection client = retain_connection(g_client_fds[i]);
+    dm_mutex_unlock(&g_client_mutex);
+    handle_message(client, &header);
+    dm_mutex_lock(&g_client_mutex);
+    if (i < g_client_count && g_client_fds[i] == client)
+      ++i;
+    ipc_client_disconnect(client);
+  }
+  dm_mutex_unlock(&g_client_mutex);
+  return activity;
+}
+#endif
+
 void ipc_server_poll(int timeout_ms) {
   browser_expire_offers();
+#ifdef _WIN32
+  ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 0);
+  while (!ipc_daemon_shutdown_requested() && !poll_windows_clients()) {
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline)
+      break;
+    dm_thread_sleep_ms(deadline - now < 10 ? (unsigned)(deadline - now) : 10);
+  }
+#else
   fd_set rfds;
   FD_ZERO(&rfds);
   FD_SET(g_listen_fd, &rfds);
@@ -2329,22 +2610,8 @@ void ipc_server_poll(int timeout_ms) {
 
   if (FD_ISSET(g_listen_fd, &rfds)) {
     int new_fd = accept(g_listen_fd, NULL, NULL);
-    if (new_fd >= 0) {
-      dm_mutex_lock(&g_client_mutex);
-      if (g_client_count < MAX_CLIENTS) {
-        g_client_subscribed[g_client_count] = false;
-        g_client_v2_subscribed[g_client_count] = false;
-        g_client_browser_download[g_client_count] = 0;
-        g_client_header_bytes[g_client_count] = 0;
-        g_client_fds[g_client_count++] = new_fd;
-        LOG_DEBUG("IPC: Client connected (fd=%d, total=%d)", new_fd,
-                  g_client_count);
-      } else {
-        close(new_fd);
-        LOG_DEBUG("IPC: Too many clients, rejected fd=%d", new_fd);
-      }
-      dm_mutex_unlock(&g_client_mutex);
-    }
+    if (new_fd >= 0)
+      accept_client(new_fd);
   }
 
   for (int i = 0; i < g_client_count; i++) {
@@ -2370,7 +2637,7 @@ void ipc_server_poll(int timeout_ms) {
       MsgHeader hdr;
       memcpy(&hdr, g_client_header[i], sizeof(hdr));
       g_client_header_bytes[i] = 0;
-      if (!valid_message_header(&hdr)) {
+      if (!ipc_request_header_valid(&hdr)) {
         LOG_WARN("IPC: Invalid frame type=%d len=%u from fd=%d", hdr.type,
                  hdr.length, g_client_fds[i]);
         dm_mutex_lock(&g_client_mutex);
@@ -2389,6 +2656,7 @@ void ipc_server_poll(int timeout_ms) {
       i--;
     }
   }
+#endif
 
   if (g_config_broadcast_pending) {
     g_config_broadcast_pending = false;
@@ -2397,48 +2665,66 @@ void ipc_server_poll(int timeout_ms) {
 }
 
 void ipc_server_stop(void) {
+#ifdef _WIN32
+  if (g_win_endpoint)
+    ipc_win_request_shutdown(g_win_endpoint);
+#endif
+  call_once(&g_client_mutex_once, initialize_client_mutex);
+  dm_mutex_lock(&g_client_mutex);
   for (int i = 0; i < g_client_count; i++)
-    close(g_client_fds[i]);
-  if (g_listen_fd >= 0)
-    close(g_listen_fd);
+    ipc_client_disconnect(g_client_fds[i]);
+  g_client_count = 0;
+  ipc_client_disconnect(g_listen_fd);
+  g_listen_fd = IPC_INVALID_CONNECTION;
+  dm_mutex_unlock(&g_client_mutex);
 
+#ifndef _WIN32
   char socket_path[1024];
   get_socket_path(socket_path, sizeof(socket_path));
   unlink(socket_path);
+#endif
   browser_clear(g_browser_offers, sizeof(g_browser_offers));
 }
 
 /* Client lifecycle */
 
-int ipc_client_connect(void) {
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0)
-    return -1;
-
-  char socket_path[1024];
-  get_socket_path(socket_path, sizeof(socket_path));
-
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
-
-  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    close(fd);
-    return -1;
-  }
-  LOG_DEBUG("IPC client connected, fd=%d", fd);
+IpcConnection ipc_client_connect(void) {
+  IpcConnection fd = connect_daemon_socket(100);
+  if (!ipc_connection_valid(fd))
+    return IPC_INVALID_CONNECTION;
+  LOG_DEBUG("IPC client connected");
   return fd;
 }
 
-void ipc_client_disconnect(int fd) {
+void ipc_client_disconnect(IpcConnection fd) {
+#ifdef _WIN32
+  ipc_win_pipe_close(fd);
+#else
   if (fd >= 0)
     close(fd);
+#endif
+}
+
+int ipc_client_try_read(IpcConnection sock, void *buf, size_t len) {
+  if (!ipc_connection_valid(sock))
+    return -1;
+  if (!len)
+    return 0;
+#ifdef _WIN32
+  return ipc_win_pipe_try_read(sock, buf, len);
+#else
+  if (len > IPC_MAX_FRAME_SIZE)
+    len = IPC_MAX_FRAME_SIZE;
+  ssize_t received = recv(sock, buf, len, MSG_DONTWAIT);
+  if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+    return 0;
+  return received > 0 ? (int)received : -1;
+#endif
 }
 
 /* High‑level request / response */
 
-static int send_add_download(int sock, MsgType type, const char *url,
+static int send_add_download(IpcConnection sock, MsgType type, const char *url,
                              const char *dest_path,
                              const IpcDownloadOptions *options,
                              bool auto_filename, IpcAddResponse *out) {
@@ -2518,14 +2804,14 @@ static int send_add_download(int sock, MsgType type, const char *url,
   return sent ? 0 : -1;
 }
 
-uint32_t ipc_send_add_download(int sock, const char *url, const char *dest_path,
+uint32_t ipc_send_add_download(IpcConnection sock, const char *url, const char *dest_path,
                                const IpcDownloadOptions *options) {
   IpcAddResponse response = {0};
   return send_add_download(sock, MSG_ADD_DOWNLOAD, url, dest_path, options,
                            false, &response) == 0 ? response.id : 0;
 }
 
-uint32_t ipc_send_add_download_auto(int sock, const char *url,
+uint32_t ipc_send_add_download_auto(IpcConnection sock, const char *url,
                                     const char *dest_path,
                                     const IpcDownloadOptions *options) {
   IpcAddResponse response = {0};
@@ -2533,7 +2819,7 @@ uint32_t ipc_send_add_download_auto(int sock, const char *url,
                            options, true, &response) == 0 ? response.id : 0;
 }
 
-int ipc_send_add_download_v2(int sock, const char *url, const char *dest_path,
+int ipc_send_add_download_v2(IpcConnection sock, const char *url, const char *dest_path,
                              const IpcDownloadOptions *options,
                              bool auto_filename, IpcAddResponse *out) {
   if (!out)
@@ -2542,7 +2828,7 @@ int ipc_send_add_download_v2(int sock, const char *url, const char *dest_path,
                            auto_filename, out);
 }
 
-int ipc_send_add_download_v3(int sock, const char *url, const char *dest_path,
+int ipc_send_add_download_v3(IpcConnection sock, const char *url, const char *dest_path,
                              const IpcDownloadOptions *options,
                              bool auto_filename, IpcAddResponse *out) {
   if (!out)
@@ -2551,20 +2837,27 @@ int ipc_send_add_download_v3(int sock, const char *url, const char *dest_path,
                            auto_filename, out);
 }
 
-int ipc_client_connect_timeout(int timeout_ms) {
-  int fd = ipc_client_connect();
-  if (fd < 0)
-    return -1;
+IpcConnection ipc_client_connect_timeout(int timeout_ms) {
+#ifdef _WIN32
+  uint32_t timeout = timeout_ms > 0 ? (uint32_t)timeout_ms : 30000;
+  IpcConnection fd = connect_daemon_socket(timeout);
+  if (ipc_connection_valid(fd))
+    ipc_win_pipe_set_timeout(fd, timeout);
+#else
+  IpcConnection fd = ipc_client_connect();
+  if (!ipc_connection_valid(fd))
+    return IPC_INVALID_CONNECTION;
 
   struct timeval tv;
   tv.tv_sec = timeout_ms / 1000;
   tv.tv_usec = (timeout_ms % 1000) * 1000;
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
   return fd;
 }
 
-int ipc_client_hello(int sock, uint16_t *daemon_version) {
+int ipc_client_hello(IpcConnection sock, uint16_t *daemon_version) {
   if (!daemon_version)
     return -1;
   MsgHeader hello = {.length = 0, .type = MSG_HELLO};
@@ -2574,17 +2867,17 @@ int ipc_client_hello(int sock, uint16_t *daemon_version) {
   return 0;
 }
 
-int ipc_client_connect_compatible(int timeout_ms, uint16_t *daemon_version) {
+IpcConnection ipc_client_connect_compatible(int timeout_ms, uint16_t *daemon_version) {
   int hello_timeout_ms = timeout_ms < 0 ? 1500 : timeout_ms;
-  int fd = ipc_client_connect_timeout(hello_timeout_ms);
-  if (fd < 0)
-    return -1;
+  IpcConnection fd = ipc_client_connect_timeout(hello_timeout_ms);
+  if (!ipc_connection_valid(fd))
+    return IPC_INVALID_CONNECTION;
   uint16_t version = 1;
   if (ipc_client_hello(fd, &version) != 0) {
     ipc_client_disconnect(fd);
     fd = ipc_client_connect_timeout(hello_timeout_ms);
-    if (fd < 0)
-      return -1;
+    if (!ipc_connection_valid(fd))
+      return IPC_INVALID_CONNECTION;
     version = 1;
   }
   if (version < 2)
@@ -2593,19 +2886,23 @@ int ipc_client_connect_compatible(int timeout_ms, uint16_t *daemon_version) {
   if (daemon_version)
     *daemon_version = version;
   if (timeout_ms < 0) {
+#ifdef _WIN32
+    ipc_win_pipe_set_timeout(fd, 30000);
+#else
     struct timeval blocking = {0};
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &blocking,
                    sizeof(blocking)) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &blocking,
                    sizeof(blocking)) != 0) {
       ipc_client_disconnect(fd);
-      return -1;
+      return IPC_INVALID_CONNECTION;
     }
+#endif
   }
   return fd;
 }
 
-int ipc_send_pause(int sock, uint32_t id) {
+int ipc_send_pause(IpcConnection sock, uint32_t id) {
   MsgHeader hdr = {.length = sizeof(uint32_t), .type = MSG_PAUSE};
   if (ipc_write_exact(sock, &hdr, sizeof(hdr)) != 0)
     return -1;
@@ -2617,7 +2914,7 @@ int ipc_send_pause(int sock, uint32_t id) {
   return result == IPC_RESULT_OK ? 0 : -1;
 }
 
-int ipc_send_refresh_url(int sock, uint32_t id) {
+int ipc_send_refresh_url(IpcConnection sock, uint32_t id) {
   MsgHeader hdr = {.length = sizeof(id), .type = MSG_REFRESH_URL};
   if (ipc_write_exact(sock, &hdr, sizeof(hdr)) != 0 ||
       ipc_write_exact(sock, &id, sizeof(id)) != 0)
@@ -2628,7 +2925,7 @@ int ipc_send_refresh_url(int sock, uint32_t id) {
   return result == IPC_RESULT_OK ? 0 : -1;
 }
 
-int ipc_send_resume(int sock, uint32_t id) {
+int ipc_send_resume(IpcConnection sock, uint32_t id) {
   MsgHeader hdr = {.length = sizeof(uint32_t), .type = MSG_RESUME};
   if (ipc_write_exact(sock, &hdr, sizeof(hdr)) != 0)
     return -1;
@@ -2640,7 +2937,7 @@ int ipc_send_resume(int sock, uint32_t id) {
   return result == IPC_RESULT_OK ? 0 : -1;
 }
 
-int ipc_send_cancel(int sock, uint32_t id) {
+int ipc_send_cancel(IpcConnection sock, uint32_t id) {
   MsgHeader hdr = {.length = sizeof(uint32_t), .type = MSG_CANCEL};
   if (ipc_write_exact(sock, &hdr, sizeof(hdr)) != 0)
     return -1;
@@ -2652,7 +2949,7 @@ int ipc_send_cancel(int sock, uint32_t id) {
   return result == IPC_RESULT_OK ? 0 : -1;
 }
 
-int ipc_send_remove_download(int sock, uint32_t id, bool delete_file,
+int ipc_send_remove_download(IpcConnection sock, uint32_t id, bool delete_file,
                              IpcResult *out) {
   if (sock < 0 || !id || !out)
     return -1;
@@ -2669,7 +2966,7 @@ int ipc_send_remove_download(int sock, uint32_t id, bool delete_file,
   return 0;
 }
 
-int ipc_send_queue_list(int sock, Queue *out, int max) {
+int ipc_send_queue_list(IpcConnection sock, Queue *out, int max) {
   if (sock < 0 || !out || max < 0)
     return -1;
   MsgHeader hdr = {.length = 0, .type = MSG_QUEUE_LIST};
@@ -2688,7 +2985,7 @@ int ipc_send_queue_list(int sock, Queue *out, int max) {
   return (int)count;
 }
 
-int ipc_send_queue_create(int sock, const Queue *queue, uint32_t *out_id) {
+int ipc_send_queue_create(IpcConnection sock, const Queue *queue, uint32_t *out_id) {
   if (sock < 0 || !queue || !out_id)
     return -1;
   *out_id = 0;
@@ -2702,7 +2999,7 @@ int ipc_send_queue_create(int sock, const Queue *queue, uint32_t *out_id) {
   return result == IPC_RESULT_OK ? 0 : -1;
 }
 
-static int queue_command(int sock, MsgType type, const void *payload,
+static int queue_command(IpcConnection sock, MsgType type, const void *payload,
                          uint32_t length) {
   if (sock < 0 || !payload)
     return -1;
@@ -2715,22 +3012,22 @@ static int queue_command(int sock, MsgType type, const void *payload,
   return result;
 }
 
-int ipc_send_queue_update(int sock, const Queue *queue) {
+int ipc_send_queue_update(IpcConnection sock, const Queue *queue) {
   if (!queue)
     return -1;
   return queue_command(sock, MSG_QUEUE_UPDATE, queue, sizeof(*queue));
 }
 
-int ipc_send_queue_delete(int sock, uint32_t id) {
+int ipc_send_queue_delete(IpcConnection sock, uint32_t id) {
   return queue_command(sock, MSG_QUEUE_DELETE, &id, sizeof(id));
 }
 
-int ipc_send_queue_reorder(int sock, uint32_t id, int priority) {
+int ipc_send_queue_reorder(IpcConnection sock, uint32_t id, int priority) {
   int32_t payload[2] = {(int32_t)id, priority};
   return queue_command(sock, MSG_QUEUE_REORDER, payload, sizeof(payload));
 }
 
-int ipc_send_category_list_v1(int sock, IpcCategoryV1 *out, int max) {
+int ipc_send_category_list_v1(IpcConnection sock, IpcCategoryV1 *out, int max) {
   if (sock < 0 || !out || max < 0)
     return -1;
   MsgHeader hdr = {.length = 0, .type = MSG_CATEGORY_LIST_V1};
@@ -2749,7 +3046,7 @@ int ipc_send_category_list_v1(int sock, IpcCategoryV1 *out, int max) {
   return count > (uint32_t)max ? -1 : (int)count;
 }
 
-int ipc_send_category_create_v1(int sock, const IpcCategoryV1 *category,
+int ipc_send_category_create_v1(IpcConnection sock, const IpcCategoryV1 *category,
                                 uint32_t *out_id) {
   if (!category || !out_id)
     return -1;
@@ -2761,16 +3058,16 @@ int ipc_send_category_create_v1(int sock, const IpcCategoryV1 *category,
   return result;
 }
 
-int ipc_send_category_update_v1(int sock, const IpcCategoryV1 *category) {
+int ipc_send_category_update_v1(IpcConnection sock, const IpcCategoryV1 *category) {
   return category ? queue_command(sock, MSG_CATEGORY_UPDATE_V1, category,
                                   sizeof(*category)) : -1;
 }
 
-int ipc_send_category_delete_v1(int sock, uint32_t id) {
+int ipc_send_category_delete_v1(IpcConnection sock, uint32_t id) {
   return queue_command(sock, MSG_CATEGORY_DELETE_V1, &id, sizeof(id));
 }
 
-static int read_download_rows(int sock, uint32_t count,
+static int read_download_rows(IpcConnection sock, uint32_t count,
                               IpcDownloadRecord *out, int max,
                               bool with_size, bool with_category,
                               bool with_export) {
@@ -2821,7 +3118,7 @@ static int read_download_rows(int sock, uint32_t count,
   return n;
 }
 
-int ipc_send_list_all(int sock, IpcDownloadRecord *out, int max) {
+int ipc_send_list_all(IpcConnection sock, IpcDownloadRecord *out, int max) {
   if (!out || max <= 0)
     return -1;
   MsgHeader hdr = {.length = 0, .type = MSG_LIST_ALL};
@@ -2833,7 +3130,7 @@ int ipc_send_list_all(int sock, IpcDownloadRecord *out, int max) {
   return read_download_rows(sock, count, out, max, false, false, false);
 }
 
-static int send_list_page_type(int sock, MsgType type, uint32_t offset,
+static int send_list_page_type(IpcConnection sock, MsgType type, uint32_t offset,
                                uint32_t limit, IpcDownloadRecord *out, int max,
                                uint32_t *total_out) {
   if (!out || max <= 0 || !total_out)
@@ -2858,34 +3155,34 @@ static int send_list_page_type(int sock, MsgType type, uint32_t offset,
   return count;
 }
 
-int ipc_send_list_page(int sock, uint32_t offset, uint32_t limit,
+int ipc_send_list_page(IpcConnection sock, uint32_t offset, uint32_t limit,
                        IpcDownloadRecord *out, int max, uint32_t *total_out) {
   return send_list_page_type(sock, MSG_LIST_PAGE, offset, limit, out, max,
                              total_out);
 }
 
-int ipc_send_list_page_with_size(int sock, uint32_t offset, uint32_t limit,
+int ipc_send_list_page_with_size(IpcConnection sock, uint32_t offset, uint32_t limit,
                                   IpcDownloadRecord *out, int max,
                                   uint32_t *total_out) {
   return send_list_page_type(sock, MSG_LIST_PAGE_WITH_SIZE, offset, limit,
                              out, max, total_out);
 }
 
-int ipc_send_list_page_with_category_v1(int sock, uint32_t offset,
+int ipc_send_list_page_with_category_v1(IpcConnection sock, uint32_t offset,
                                          uint32_t limit, IpcDownloadRecord *out,
                                          int max, uint32_t *total_out) {
   return send_list_page_type(sock, MSG_LIST_PAGE_WITH_CATEGORY_V1, offset,
                              limit, out, max, total_out);
 }
 
-int ipc_send_export_page_v1(int sock, uint32_t offset, uint32_t limit,
+int ipc_send_export_page_v1(IpcConnection sock, uint32_t offset, uint32_t limit,
                             IpcDownloadRecord *out, int max,
                             uint32_t *total_out) {
   return send_list_page_type(sock, MSG_EXPORT_PAGE_V1, offset, limit, out, max,
                              total_out);
 }
 
-static int send_get_details_type(int sock, MsgType type, uint32_t id,
+static int send_get_details_type(IpcConnection sock, MsgType type, uint32_t id,
                                  IpcDownloadDetails *out) {
   if (!out)
     return -1;
@@ -2922,25 +3219,25 @@ static int send_get_details_type(int sock, MsgType type, uint32_t id,
   return 0;
 }
 
-int ipc_send_get_details(int sock, uint32_t id, IpcDownloadDetails *out) {
+int ipc_send_get_details(IpcConnection sock, uint32_t id, IpcDownloadDetails *out) {
   return send_get_details_type(sock, MSG_GET_DETAILS, id, out);
 }
 
-int ipc_send_get_details_v2(int sock, uint32_t id, IpcDownloadDetails *out) {
+int ipc_send_get_details_v2(IpcConnection sock, uint32_t id, IpcDownloadDetails *out) {
   return send_get_details_type(sock, MSG_GET_DETAILS_V2, id, out);
 }
 
-void ipc_send_subscribe(int sock) {
+void ipc_send_subscribe(IpcConnection sock) {
   MsgHeader hdr = {.length = 0, .type = MSG_SUBSCRIBE};
   ipc_write_exact(sock, &hdr, sizeof(hdr));
 }
 
-int ipc_send_subscribe_v2(int sock) {
+int ipc_send_subscribe_v2(IpcConnection sock) {
   MsgHeader hdr = {.length = 0, .type = MSG_SUBSCRIBE_V2};
   return ipc_write_exact(sock, &hdr, sizeof(hdr));
 }
 
-int ipc_send_reload_config(int sock) {
+int ipc_send_reload_config(IpcConnection sock) {
   MsgHeader hdr = {.length = 0, .type = MSG_RELOAD_CONFIG};
   if (ipc_write_exact(sock, &hdr, sizeof(hdr)) != 0)
     return -1;
@@ -2950,7 +3247,7 @@ int ipc_send_reload_config(int sock) {
   return result == IPC_RESULT_OK ? 0 : -1;
 }
 
-int ipc_send_import_json_v1(int sock, const char *path, bool replace,
+int ipc_send_import_json_v1(IpcConnection sock, const char *path, bool replace,
                             IpcResult *result) {
   if (sock < 0 || !path || !result)
     return -1;
@@ -2969,9 +3266,9 @@ int ipc_send_import_json_v1(int sock, const char *path, bool replace,
   return 0;
 }
 
-static int browser_write_request(int sock, MsgType type, const void *payload,
+static int browser_write_request(IpcConnection sock, MsgType type, const void *payload,
                                  uint32_t size) {
-  if (sock < 0 || size > IPC_MAX_FRAME_SIZE)
+  if (!ipc_connection_valid(sock) || size > IPC_MAX_FRAME_SIZE)
     return -1;
   MsgHeader header = {.length = size, .type = type};
   if (ipc_write_exact(sock, &header, sizeof(header)) != 0)
@@ -2979,7 +3276,7 @@ static int browser_write_request(int sock, MsgType type, const void *payload,
   return size ? ipc_write_exact(sock, payload, size) : 0;
 }
 
-int ipc_browser_offer(int sock, const IpcBrowserOffer *offer,
+int ipc_browser_offer(IpcConnection sock, const IpcBrowserOffer *offer,
                       IpcBrowserOffer *out) {
   if (!offer || !out || !offer->request_id[0] || !offer->url[0])
     return -1;
@@ -3007,7 +3304,7 @@ int ipc_browser_offer(int sock, const IpcBrowserOffer *offer,
   return result;
 }
 
-int ipc_browser_get_offer(int sock, uint32_t offer_id, IpcBrowserOffer *out) {
+int ipc_browser_get_offer(IpcConnection sock, uint32_t offer_id, IpcBrowserOffer *out) {
   if (!out || !offer_id ||
       browser_write_request(sock, MSG_BROWSER_GET_OFFER, &offer_id,
                             sizeof(offer_id)) != 0 ||
@@ -3016,7 +3313,7 @@ int ipc_browser_get_offer(int sock, uint32_t offer_id, IpcBrowserOffer *out) {
   return out->offer_id ? 0 : -1;
 }
 
-int ipc_browser_context_info_v1(int sock, uint32_t offer_id, uint32_t *flags) {
+int ipc_browser_context_info_v1(IpcConnection sock, uint32_t offer_id, uint32_t *flags) {
   if (!flags || !offer_id ||
       browser_write_request(sock, MSG_BROWSER_CONTEXT_INFO_V1, &offer_id,
                              sizeof(offer_id)) != 0)
@@ -3024,14 +3321,14 @@ int ipc_browser_context_info_v1(int sock, uint32_t offer_id, uint32_t *flags) {
   return ipc_read_exact(sock, flags, sizeof(*flags));
 }
 
-int ipc_browser_kind_info_v1(int sock, uint32_t offer_id, uint32_t *kind) {
+int ipc_browser_kind_info_v1(IpcConnection sock, uint32_t offer_id, uint32_t *kind) {
   if (!kind || !offer_id ||
       browser_write_request(sock, MSG_BROWSER_KIND_INFO_V1, &offer_id,
                             sizeof(offer_id)) != 0)
     return -1;
   return ipc_read_exact(sock, kind, sizeof(*kind));
 }
-int ipc_browser_site_capability_v1(int sock, uint32_t offer_id, bool *eligible) {
+int ipc_browser_site_capability_v1(IpcConnection sock, uint32_t offer_id, bool *eligible) {
   uint32_t value = 0;
   if (!eligible || !offer_id ||
       browser_write_request(sock, MSG_BROWSER_SITE_CAPABILITY_V1, &offer_id,
@@ -3041,7 +3338,7 @@ int ipc_browser_site_capability_v1(int sock, uint32_t offer_id, bool *eligible) 
   *eligible = value != 0;
   return 0;
 }
-int ipc_browser_site_format_info_v1(int sock, uint32_t offer_id,
+int ipc_browser_site_format_info_v1(IpcConnection sock, uint32_t offer_id,
                                     IpcBrowserSiteFormatV1 *out) {
   if (!out || !offer_id ||
       browser_write_request(sock, MSG_BROWSER_FORMAT_INFO_V1, &offer_id,
@@ -3050,7 +3347,7 @@ int ipc_browser_site_format_info_v1(int sock, uint32_t offer_id,
   return ipc_read_exact(sock, out, sizeof(*out));
 }
 
-static int browser_confirm_request(int sock, MsgType type, uint32_t offer_id,
+static int browser_confirm_request(IpcConnection sock, MsgType type, uint32_t offer_id,
                                    const char *dest_path, IpcAddResponse *out) {
   if (!offer_id || !dest_path || !out)
     return -1;
@@ -3077,7 +3374,7 @@ static int browser_confirm_request(int sock, MsgType type, uint32_t offer_id,
   return out->id ? 0 : -1;
 }
 
-int ipc_browser_confirm(int sock, uint32_t offer_id, const char *dest_path,
+int ipc_browser_confirm(IpcConnection sock, uint32_t offer_id, const char *dest_path,
                         uint32_t *download_id) {
   if (!download_id)
     return -1;
@@ -3088,18 +3385,18 @@ int ipc_browser_confirm(int sock, uint32_t offer_id, const char *dest_path,
   return result;
 }
 
-int ipc_browser_confirm_v2(int sock, uint32_t offer_id, const char *dest_path,
+int ipc_browser_confirm_v2(IpcConnection sock, uint32_t offer_id, const char *dest_path,
                            IpcAddResponse *out) {
   return browser_confirm_request(sock, MSG_BROWSER_CONFIRM_V2, offer_id,
                                  dest_path, out);
 }
-int ipc_browser_confirm_site_v1(int sock, uint32_t offer_id,
+int ipc_browser_confirm_site_v1(IpcConnection sock, uint32_t offer_id,
                                 const char *dest_path, IpcAddResponse *out) {
   return browser_confirm_request(sock, MSG_BROWSER_CONFIRM_SITE_V1, offer_id,
                                  dest_path, out);
 }
 
-int ipc_browser_dismiss(int sock, uint32_t offer_id) {
+int ipc_browser_dismiss(IpcConnection sock, uint32_t offer_id) {
   if (!offer_id || browser_write_request(sock, MSG_BROWSER_DISMISS, &offer_id,
                                          sizeof(offer_id)) != 0)
     return -1;
@@ -3109,7 +3406,7 @@ int ipc_browser_dismiss(int sock, uint32_t offer_id) {
   return result == IPC_RESULT_OK ? 0 : -1;
 }
 
-int ipc_browser_subscribe_progress(int sock, uint32_t download_id,
+int ipc_browser_subscribe_progress(IpcConnection sock, uint32_t download_id,
                                    IpcBrowserProgress *initial) {
   if (!download_id || !initial ||
       browser_write_request(sock, MSG_BROWSER_SUBSCRIBE_PROGRESS, &download_id,
@@ -3119,48 +3416,6 @@ int ipc_browser_subscribe_progress(int sock, uint32_t download_id,
   return strcmp(initial->status, "NOT_FOUND") == 0 ? -1 : 0;
 }
 
-/* Low‑level I/O */
-
-int ipc_read_exact(int fd, void *buf, size_t len) {
-  size_t remaining = len;
-  char *ptr = (char *)buf;
-  while (remaining > 0) {
-    ssize_t n = read(fd, ptr, remaining);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      return -1;
-    }
-    if (n == 0)
-      return -1; /* connection closed */
-    remaining -= (size_t)n;
-    ptr += n;
-  }
-  return 0;
-}
-
-int ipc_write_exact(int fd, const void *buf, size_t len) {
-  size_t remaining = len;
-  const char *ptr = (const char *)buf;
-  while (remaining > 0) {
-#if defined(MSG_NOSIGNAL)
-    ssize_t n = send(fd, ptr, remaining, MSG_NOSIGNAL);
-#else
-    ssize_t n = write(fd, ptr, remaining);
-#endif
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      return -1;
-    }
-    if (n == 0)
-      return -1;
-    remaining -= (size_t)n;
-    ptr += n;
-  }
-  return 0;
-}
-
 /* Broadcast */
 static void browser_broadcast_offer(const IpcBrowserOffer *offer) {
   if (!offer || !offer->offer_id) return;
@@ -3168,18 +3423,10 @@ static void browser_broadcast_offer(const IpcBrowserOffer *offer) {
   MsgHeader header = {.length = sizeof(*offer), .type = MSG_BROWSER_OFFER_EVENT_V1};
   memcpy(frame, &header, sizeof(header));
   memcpy(frame + sizeof(header), offer, sizeof(*offer));
-  int flags = 0;
-#if defined(MSG_NOSIGNAL)
-  flags |= MSG_NOSIGNAL;
-#endif
-#if defined(MSG_DONTWAIT)
-  flags |= MSG_DONTWAIT;
-#endif
   dm_mutex_lock(&g_client_mutex);
   for (int i = 0; i < g_client_count; i++) {
     if (!g_client_offers_subscribed[i]) continue;
-    ssize_t sent = send(g_client_fds[i], frame, sizeof(frame), flags);
-    if (sent != (ssize_t)sizeof(frame)) {
+    if (!send_event(g_client_fds[i], frame, sizeof(frame))) {
       remove_client(i);
       i--;
     }
@@ -3260,13 +3507,6 @@ void ipc_broadcast_status(uint32_t download_id, const char *status,
          g_client_browser_download[i] != download_id))
       continue;
 
-    int flags = 0;
-#if defined(MSG_NOSIGNAL)
-    flags |= MSG_NOSIGNAL;
-#endif
-#if defined(MSG_DONTWAIT)
-    flags |= MSG_DONTWAIT;
-#endif
     const void *bytes = g_client_browser_download[i] != 0 &&
                                 g_client_browser_download[i] == download_id
                             ? (const void *)browser_frame
@@ -3276,20 +3516,15 @@ void ipc_broadcast_status(uint32_t download_id, const char *status,
                            ? sizeof(browser_frame)
                            : offset;
     if (g_client_v2_subscribed[i]) {
-      ssize_t rich_sent = send(g_client_fds[i], rich_frame,
-                               sizeof(rich_frame), flags);
-      if (rich_sent != (ssize_t)sizeof(rich_frame)) {
-        LOG_DEBUG("IPC: removing slow or disconnected v2 subscriber (fd=%d)",
-                  g_client_fds[i]);
+      if (!send_event(g_client_fds[i], rich_frame, sizeof(rich_frame))) {
+        LOG_DEBUG("IPC: removing slow or disconnected v2 subscriber");
         remove_client(i);
         i--;
         continue;
       }
     }
-    ssize_t sent = send(g_client_fds[i], bytes, bytes_len, flags);
-    if (sent != (ssize_t)bytes_len) {
-      LOG_DEBUG("IPC: removing slow or disconnected subscriber (fd=%d)",
-                g_client_fds[i]);
+    if (!send_event(g_client_fds[i], bytes, bytes_len)) {
+      LOG_DEBUG("IPC: removing slow or disconnected subscriber");
       remove_client(i);
       i--;
     }
@@ -3315,22 +3550,13 @@ void ipc_broadcast_config_changed(void) {
   free(json);
   size_t total = sizeof(hdr) + length;
 
-  int flags = 0;
-#if defined(MSG_NOSIGNAL)
-  flags |= MSG_NOSIGNAL;
-#endif
-#if defined(MSG_DONTWAIT)
-  flags |= MSG_DONTWAIT;
-#endif
 
   dm_mutex_lock(&g_client_mutex);
   for (int i = 0; i < g_client_count; i++) {
     if (!g_client_subscribed[i])
       continue;
-    ssize_t sent = send(g_client_fds[i], frame, total, flags);
-    if (sent != (ssize_t)total) {
-      LOG_DEBUG("IPC: removing slow or disconnected subscriber (fd=%d)",
-                g_client_fds[i]);
+    if (!send_event(g_client_fds[i], frame, total)) {
+      LOG_DEBUG("IPC: removing slow or disconnected subscriber");
       remove_client(i);
       i--;
     }
@@ -3352,22 +3578,13 @@ void ipc_broadcast_update_available(const char *json) {
   memcpy(frame + sizeof(hdr), json, length);
   size_t total = sizeof(hdr) + length;
 
-  int flags = 0;
-#if defined(MSG_NOSIGNAL)
-  flags |= MSG_NOSIGNAL;
-#endif
-#if defined(MSG_DONTWAIT)
-  flags |= MSG_DONTWAIT;
-#endif
 
   dm_mutex_lock(&g_client_mutex);
   for (int i = 0; i < g_client_count; i++) {
     if (!g_client_subscribed[i])
       continue;
-    ssize_t sent = send(g_client_fds[i], frame, total, flags);
-    if (sent != (ssize_t)total) {
-      LOG_DEBUG("IPC: removing slow or disconnected subscriber (fd=%d)",
-                g_client_fds[i]);
+    if (!send_event(g_client_fds[i], frame, total)) {
+      LOG_DEBUG("IPC: removing slow or disconnected subscriber");
       remove_client(i);
       i--;
     }

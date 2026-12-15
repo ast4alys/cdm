@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Phase 6 packaging definitions stay structurally valid.
+"""Check the Windows and macOS package definitions.
 
-These checks do not build an MSI or a macOS bundle (that needs native runners);
-they catch broken manifests, plists, and WiX XML before a release attempt.
+Native package builds run separately.
 """
 
 from __future__ import annotations
@@ -13,43 +12,6 @@ import sys
 from xml.etree import ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-
-
-def check_winget() -> None:
-    try:
-        import yaml
-    except ImportError:
-        print("skipping winget manifests: PyYAML not available")
-        return
-
-    directory = ROOT / "packaging" / "windows" / "winget"
-    version = yaml.safe_load(
-        (directory / "OpuHossain.cdm.yaml").read_text(encoding="utf-8")
-    )
-    assert version["PackageIdentifier"] == "OpuHossain.cdm"
-    assert version["PackageVersion"] == "@CDM_VERSION@"
-    assert version["ManifestType"] == "version"
-
-    installer = yaml.safe_load(
-        (directory / "OpuHossain.cdm.installer.yaml").read_text(encoding="utf-8")
-    )
-    assert installer["InstallerType"] == "msi"
-    assert installer["Scope"] == "user"
-    installers = installer["Installers"]
-    assert {entry["Architecture"] for entry in installers} == {"x64", "arm64"}
-    for entry in installers:
-        assert entry["InstallerUrl"].startswith("https://")
-        assert "-windows-" in entry["InstallerUrl"]
-        assert entry["InstallerSha256"] == (
-            "@CDM_SHA256_X64@" if entry["Architecture"] == "x64" else "@CDM_SHA256_ARM64@"
-        )
-
-    locale = yaml.safe_load(
-        (directory / "OpuHossain.cdm.locale.en-US.yaml").read_text(encoding="utf-8")
-    )
-    assert locale["PackageIdentifier"] == "OpuHossain.cdm"
-    assert locale["License"] == "MIT"
-    assert locale["ManifestType"] == "defaultLocale"
 
 
 def check_macos() -> None:
@@ -80,7 +42,8 @@ def check_macos() -> None:
 
 
 def check_wix() -> None:
-    path = ROOT / "packaging" / "windows" / "cdm.wxs"
+    directory = ROOT / "packaging" / "windows"
+    path = directory / "cdm.wxs"
     root = ET.parse(path).getroot()
     namespace = "{http://wixtoolset.org/schemas/v4/wxs}"
     package = root.find(f"{namespace}Package")
@@ -90,11 +53,18 @@ def check_wix() -> None:
     assert upgrade and len(upgrade) == 36
     text = path.read_text(encoding="utf-8")
     assert "InstallSourceMarker" in text
-    assert "$(var.SourceDir)" in text
+    assert "$(var.MarkerSource)" in text
+    assert root.find(f".//{namespace}ComponentGroupRef[@Id='DesktopPayload']") is not None
+    bundle = ET.parse(directory / "bundle.wxs").getroot().find(f"{namespace}Bundle")
+    assert bundle is not None and bundle.get("Compressed") == "yes"
+    chain = bundle.find(f"{namespace}Chain")
+    assert chain is not None and len(chain) == 1
+    assert chain[0].tag == f"{namespace}MsiPackage"
+    assert chain[0].get("Compressed") == "yes" and chain[0].get("Visible") == "no"
+    assert "DownloadUrl" not in chain[0].attrib
 
 
 def main() -> None:
-    check_winget()
     check_macos()
     check_wix()
     print("update packaging definitions are valid")

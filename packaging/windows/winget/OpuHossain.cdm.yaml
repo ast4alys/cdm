@@ -1,7 +1,0 @@
-# Version manifest for the winget-pkgs submission.
-# The release workflow substitutes @CDM_VERSION@.
-PackageIdentifier: OpuHossain.cdm
-PackageVersion: "@CDM_VERSION@"
-DefaultLocale: en-US
-ManifestType: version
-ManifestVersion: 1.6.0

@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: MIT
-/* TODO(platform): use native private temporary-file and sync APIs on Windows. */
 #include "export.h"
 #include "db.h"
+#include "../platform/file_io.h"
 #include "../platform/ipc_socket.h"
+#include "../platform/paths.h"
 #include "../platform/secrets.h"
 #include "../utils/config.h"
 #include "../utils/url.h"
 #include "../vendor/cJSON.h"
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static bool add_string(cJSON *object, const char *key, const char *value) {
   return cJSON_AddStringToObject(object, key, value) != NULL;
@@ -103,13 +100,32 @@ static bool write_json(FILE *file, cJSON *object) {
   cJSON_free(rendered);
   return ok;
 }
-static bool write_row(FILE *file, const IpcDownloadRecord *row, int sock,
+
+/* URL userinfo can contain a Basic password, which neither archive mode
+ * exports. Keep the path and query since signed download URLs depend on them. */
+static const char *archive_url(const char *url, char out[IPC_MAX_URL_LEN]) {
+  const char *scheme = strstr(url, "://");
+  if (!scheme)
+    return url;
+  const char *authority = scheme + 3, *host = authority;
+  const char *end = authority + strcspn(authority, "/?#");
+  for (const char *p = authority; p < end; ++p)
+    if (*p == '@')
+      host = p + 1;
+  if (host == authority)
+    return url;
+  snprintf(out, IPC_MAX_URL_LEN, "%.*s%s", (int)(authority - url), url, host);
+  return out;
+}
+
+static bool write_row(FILE *file, const IpcDownloadRecord *row, IpcConnection sock,
                       bool secrets) {
   cJSON *item = cJSON_CreateObject();
   if (!item)
     return false;
+  char url[IPC_MAX_URL_LEN];
   bool ok = add_number(item, "id", row->id) &&
-            add_string(item, "url", row->url) &&
+            add_string(item, "url", archive_url(row->url, url)) &&
             add_string(item, "dest_path", row->dest_path) &&
             add_string(item, "status", row->status) &&
             add_number(item, "progress", isfinite(row->progress) ? row->progress : -1) &&
@@ -131,7 +147,7 @@ static bool write_row(FILE *file, const IpcDownloadRecord *row, int sock,
   cJSON_Delete(item);
   return ok;
 }
-static bool write_history(FILE *file, int sock, bool secrets) {
+static bool write_history(FILE *file, IpcConnection sock, bool secrets) {
   IpcDownloadRecord *rows = calloc(IPC_LIST_PAGE_MAX, sizeof(*rows));
   if (!rows)
     return false;
@@ -164,46 +180,31 @@ static bool write_history(FILE *file, int sock, bool secrets) {
   free(rows);
   return ok && fputc(']', file) != EOF;
 }
-int export_json_file(int sock, uint16_t daemon_version,
-                     const char *destination, bool history, bool secrets) {
-  if (sock < 0 || !destination || !destination[0] ||
-      daemon_version < 2 || (history && daemon_version < 13) ||
-      (history && secrets && daemon_version < 3))
-    return -1;
-  size_t length = strlen(destination);
-  if (length > 4000)
-    return -1;
-  char temporary[4096];
-  int n = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", destination);
-  if (n < 0 || (size_t)n >= sizeof(temporary))
-    return -1;
-  int fd = mkstemp(temporary);
-  if (fd < 0)
-    return -1;
-  bool ok = fchmod(fd, 0600) == 0;
-  FILE *file = ok ? fdopen(fd, "wb") : NULL;
-  if (!file)
-    close(fd);
-  cJSON *settings = file ? make_settings(secrets) : NULL;
-  if (file && settings) {
-    ok = fputs("{\"version\":1,\"settings\":", file) != EOF &&
-         write_json(file, settings);
-    if (ok)
-      ok = history ? write_history(file, sock, secrets)
-                   : fputs(",\"downloads\":[]", file) != EOF;
-    if (ok)
-      ok = fputs("}\n", file) != EOF && fflush(file) == 0 &&
-           fsync(fileno(file)) == 0;
-  } else
-    ok = false;
-  cJSON_Delete(settings);
-  if (file && fclose(file) != 0)
-    ok = false;
+typedef struct {
+  IpcConnection socket;
+  bool history, secrets;
+} ArchiveExport;
+
+static bool write_archive(FILE *file, void *context) {
+  const ArchiveExport *archive = context;
+  cJSON *settings = make_settings(archive->secrets);
+  bool ok = settings && fputs("{\"version\":1,\"settings\":", file) != EOF &&
+            write_json(file, settings);
   if (ok)
-    ok = rename(temporary, destination) == 0;
-  if (!ok)
-    unlink(temporary);
-  return ok ? 0 : -1;
+    ok = archive->history ? write_history(file, archive->socket, archive->secrets)
+                          : fputs(",\"downloads\":[]", file) != EOF;
+  cJSON_Delete(settings);
+  return ok && fputs("}\n", file) != EOF;
+}
+
+int export_json_file(IpcConnection sock, uint16_t daemon_version,
+                     const char *destination, bool history, bool secrets) {
+  if (!ipc_connection_valid(sock) || !destination || !destination[0] ||
+      strlen(destination) > 4000 || daemon_version < 2 ||
+      (history && daemon_version < 13) || (history && secrets && daemon_version < 3))
+    return -1;
+  ArchiveExport archive = {sock, history, secrets};
+  return file_write_replace_stream(destination, write_archive, &archive) ? 0 : -1;
 }
 
 static bool known_keys(const cJSON *object, const char *const *names,
@@ -373,6 +374,9 @@ static bool parse_settings(const cJSON *settings, DownloadManagerConfig *config,
   return true;
 }
 static bool safe_import_path(const char *path) {
+#ifdef _WIN32
+  return cdm_path_download_destination_allowed(path);
+#else
   if (path[0] != '/' || strlen(path) >= 900)
     return false;
   const char *basename = strrchr(path, '/') + 1;
@@ -400,6 +404,7 @@ static bool safe_import_path(const char *path) {
   size_t length = strlen(root_resolved);
   return strncmp(parent_resolved, root_resolved, length) == 0 &&
          (parent_resolved[length] == 0 || parent_resolved[length] == '/');
+#endif
 }
 static int compare_rows(const void *left, const void *right) {
   const DbImportRow *a = left, *b = right;
@@ -419,8 +424,8 @@ static bool parse_rows(const cJSON *array, DbImportRow **out, size_t *count) {
       "cookie", "referrer", "extra_headers", "auth_user", "media_kind",
       "site_grab", "requires_browser_context"};
   bool ok = true;
-  for (int i = 0; i < length && ok; i++) {
-    const cJSON *item = cJSON_GetArrayItem(array, i);
+  const cJSON *item = array->child;
+  for (int i = 0; i < length && ok; i++, item = item->next) {
     uint64_t size = 0;
     const cJSON *id = field(item, "id"),
                 *url = field(item, "url"), *path = field(item, "dest_path"),
@@ -497,31 +502,26 @@ static bool parse_rows(const cJSON *array, DbImportRow **out, size_t *count) {
   *count = (size_t)length;
   return true;
 }
+typedef struct {
+  const DownloadManagerConfig *config;
+  bool applied;
+} ImportSettings;
+
+static bool apply_import_settings(void *context) {
+  ImportSettings *settings = context;
+  settings->applied = config_save(settings->config);
+  return settings->applied;
+}
+
 int import_json_file(const char *source, bool replace) {
   if (!source)
     return -1;
-  int fd = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  struct stat st;
-  if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-      st.st_size <= 0 || st.st_size > 64 * 1024 * 1024) {
-    if (fd >= 0)
-      close(fd);
+  size_t length;
+  char *buffer = file_read_bounded_sized(source, 64 * 1024 * 1024, &length);
+  if (!buffer)
     return -1;
-  }
-  size_t length = (size_t)st.st_size;
-  char *buffer = malloc(length + 1);
-  if (!buffer) { close(fd); return -3; }
-  size_t used = 0;
-  while (used < length) {
-    ssize_t got = read(fd, buffer + used, length - used);
-    if (got < 0 && errno == EINTR)
-      continue;
-    if (got <= 0) { free(buffer); close(fd); return -1; }
-    used += (size_t)got;
-  }
-  close(fd);
-  buffer[length] = 0;
-  cJSON *root = cJSON_ParseWithLengthOpts(buffer, length + 1, NULL, true);
+  cJSON *root = memchr(buffer, 0, length) ? NULL :
+      cJSON_ParseWithLengthOpts(buffer, length + 1, NULL, true);
   free(buffer);
   static const char *const keys[] = {"version", "settings", "downloads"};
   int version = 0;
@@ -537,10 +537,6 @@ int import_json_file(const char *source, bool replace) {
       !parse_rows(field(root, "downloads"), &rows, &count))
     goto finish;
   if (replace) {
-    if (queue_manager_count_by_status(DOWNLOAD_ACTIVE) > 0) {
-      result = -2;
-      goto finish;
-    }
     DownloadManagerConfig previous;
     char old_directory[1024];
     config_get(&previous);
@@ -551,13 +547,9 @@ int import_json_file(const char *source, bool replace) {
       goto finish;
     }
     previous.default_download_dir = old_directory;
-    if (!config_save(&config)) {
-      config_save(&previous);
-      result = -3;
-      goto finish;
-    }
-    result = db_import_history(rows, count, true);
-    if (result != 0 && !config_save(&previous))
+    ImportSettings settings = {.config = &config};
+    result = db_replace_history(rows, count, apply_import_settings, &settings);
+    if (result != 0 && settings.applied && !config_save(&previous))
       result = -3;
   } else
     result = db_import_history(rows, count, false);

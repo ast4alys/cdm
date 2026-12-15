@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod config;
 mod config_schema;
 mod daemon;
@@ -14,6 +16,7 @@ fn main() {
     if let Some(arg) = arguments.get(1) {
         match arg.as_str() {
             "--version" | "-V" | "version" => {
+                platform::prepare_command_output();
                 print_version();
                 return;
             }
@@ -21,12 +24,14 @@ fn main() {
             // opens a window. Keep this cheap: it must not initialize logging
             // or the UI.
             "--ipc-version" => {
+                platform::prepare_command_output();
                 println!("{}", ipc::PROTOCOL_VERSION);
                 return;
             }
             "--offer" => {
                 let offer_id = arguments.get(2).and_then(|value| value.parse::<u32>().ok());
                 if arguments.len() != 3 || offer_id.is_none_or(|id| id == 0) {
+                    platform::prepare_command_output();
                     eprintln!("Usage: cdm-gui --offer <positive-offer-id>");
                     std::process::exit(1);
                 }

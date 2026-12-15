@@ -1,34 +1,59 @@
 //! Local stream transport seam for the daemon IPC socket.
 //!
 //! The wire protocol in [`super`] is byte-oriented and identical on every
-//! host; only the local endpoint differs. Unix targets (Linux, macOS, BSD) use
-//! an `AF_UNIX` stream. A Windows build adds a same-user named-pipe or
-//! loopback implementation in this module without changing the protocol
-//! codecs, `daemon.rs`, the model, or the UI.
-//!
-//! Platform code stays here: the UI must never mention `UnixStream`, `$HOME`,
-//! or `sockaddr_un`.
+//! host. Unix uses an `AF_UNIX` stream and Windows uses a same-user named pipe.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+#[cfg(not(windows))]
+use std::path::Path;
+#[cfg(not(windows))]
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(windows))]
+use std::time::Duration;
 
 #[cfg(unix)]
 mod unix;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod unsupported;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::{connect, socket_path};
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) use unsupported::{connect, socket_path};
+#[cfg(windows)]
+pub(crate) use windows::{connect, connect_until, socket_path};
 
-/// A connected byte stream to the local daemon.
-///
-/// The trait keeps [`super::IpcClient`] generic over the endpoint: the client
-/// only needs ordered reads/writes, and the platform module owns connection
-/// setup, timeouts, and path rules.
-pub(crate) trait Transport: Read + Write + Send {}
+// UNIX daemons predate HELLO. The Windows daemon has always negotiated.
+pub(crate) const LEGACY_HELLO_FALLBACK: bool = cfg!(unix);
+const STOP_POLL_MS: u32 = 50;
 
-impl<T: Read + Write + Send> Transport for T {}
+pub(crate) trait Transport: Read + Write + Send {
+    fn begin_frame(&mut self) {}
 
-/// Boxed endpoint used by [`super::IpcClient`].
+    /// Wait for the first byte of an event. The rest uses normal frame I/O.
+    fn read_idle(&mut self, first: &mut [u8; 1], stop: &AtomicBool) -> io::Result<()>;
+
+    fn invalidate(&mut self);
+}
+
 pub(crate) type Stream = Box<dyn Transport>;
+
+#[cfg(not(windows))]
+pub(crate) fn connect_until(
+    path: &Path,
+    timeout: Duration,
+    stop: Arc<AtomicBool>,
+) -> io::Result<Stream> {
+    check_stop(&stop)?;
+    connect(path, timeout)
+}
+
+fn check_stop(stop: &AtomicBool) -> io::Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::Error::other("daemon listener stopped"));
+    }
+    Ok(())
+}

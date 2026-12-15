@@ -259,9 +259,9 @@ Test(youtube_sabr, writes_ordered_tracks_and_rolls_back_bad_response) {
   FILE *video_file = tmpfile(), *audio_file = tmpfile();
   cr_assert_not_null(video_file);
   cr_assert_not_null(audio_file);
-  YoutubeTrackState video = {.fd = fileno(video_file), .itag = 160,
+  YoutubeTrackState video = {.file = fileno(video_file), .itag = 160,
                              .end_segment = 1};
-  YoutubeTrackState audio = {.fd = fileno(audio_file), .itag = 140,
+  YoutubeTrackState audio = {.file = fileno(audio_file), .itag = 140,
                              .end_segment = 1};
   const unsigned char vh[] = {0x08,0x03,0x12,0x0b,
       'f','i','x','t','u','r','e','1','2','3','4',
@@ -293,7 +293,7 @@ Test(youtube_sabr, writes_ordered_tracks_and_rolls_back_bad_response) {
   zero_header[19] = 0;
   FILE *zero_file = tmpfile();
   cr_assert_not_null(zero_file);
-  YoutubeTrackState zero_video = {.fd = fileno(zero_file), .itag = 160};
+  YoutubeTrackState zero_video = {.file = fileno(zero_file), .itag = 160};
   unsigned char zero_data[128]; size_t zero_length = 0;
   append_part(zero_data, &zero_length, 20, zero_header, sizeof(zero_header));
   append_part(zero_data, &zero_length, 21, video_chunk, sizeof(video_chunk));
@@ -308,7 +308,7 @@ Test(youtube_sabr, writes_ordered_tracks_and_rolls_back_bad_response) {
   memcpy(unsized_header + 20, vh + 22, sizeof(vh) - 22);
   FILE *unsized_file = tmpfile();
   cr_assert_not_null(unsized_file);
-  YoutubeTrackState unsized_video = {.fd = fileno(unsized_file), .itag = 160};
+  YoutubeTrackState unsized_video = {.file = fileno(unsized_file), .itag = 160};
   zero_length = 0;
   append_part(zero_data, &zero_length, 20, unsized_header, sizeof(unsized_header));
   append_part(zero_data, &zero_length, 21, video_chunk, sizeof(video_chunk));
@@ -320,8 +320,8 @@ Test(youtube_sabr, writes_ordered_tracks_and_rolls_back_bad_response) {
   append_part(data, &length, 21, bad_chunk, sizeof(bad_chunk));
   cr_assert(!youtube_process_ump(data, length, "fixture1234", &video, &audio));
   cr_assert_eq(video.bytes, 3);
-  cr_assert_eq(lseek(video.fd, 0, SEEK_END), 3);
-  cr_assert_eq(lseek(audio.fd, 0, SEEK_END), 3);
+  cr_assert_eq(lseek(video.file, 0, SEEK_END), 3);
+  cr_assert_eq(lseek(audio.file, 0, SEEK_END), 3);
   fclose(video_file);
   fclose(audio_file);
 }
@@ -349,12 +349,12 @@ Test(youtube_sabr, consumes_media_frames_larger_than_old_response_limit) {
   cr_assert(youtube_response_map(&response));
   FILE *vf = tmpfile(), *af = tmpfile();
   cr_assert(vf && af);
-  YoutubeTrackState video = {.fd=fileno(vf), .itag=160};
-  YoutubeTrackState audio = {.fd=fileno(af), .itag=140};
+  YoutubeTrackState video = {.file=fileno(vf), .itag=160};
+  YoutubeTrackState audio = {.file=fileno(af), .itag=140};
   cr_assert(youtube_process_ump(response.data, response.length, "fixture1234",
                                 &video, &audio));
   cr_assert_eq(video.bytes, 20u * 1024 * 1024);
-  cr_assert_eq(lseek(video.fd, 0, SEEK_END), video.bytes);
+  cr_assert_eq(lseek(video.file, 0, SEEK_END), video.bytes);
   fclose(vf); fclose(af);
   youtube_response_close(&response);
 }

@@ -10,15 +10,18 @@
 #include "../utils/log.h"
 #include "../utils/path.h"
 #include "../vendor/cJSON.h"
+#include "media_assets.h"
 #include <curl/curl.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 static const cJSON *item(const cJSON *parent, const char *key) {
   return cJSON_GetObjectItemCaseSensitive(parent, key);
@@ -412,9 +415,8 @@ static bool fetch_selection(const char *video_id, uint32_t itag,
   return valid;
 }
 
-static bool browser_selection(const RequestOptions *request,
-                              const char *video_id, uint32_t itag,
-                              YoutubeSelection *out) {
+static bool parse_browser_capture(const RequestOptions *request, uint32_t itag,
+                                  SabrCapturedRequest *capture) {
   if (!request || !request->browser_context ||
       !request->youtube_sabr_url[0] ||
       !request->youtube_request_b64[0] ||
@@ -422,14 +424,30 @@ static bool browser_selection(const RequestOptions *request,
       !googlevideo_url(request->youtube_sabr_url)) return false;
   unsigned char raw[16000];
   size_t raw_length = 0;
-  if (!decode_config(request->youtube_request_b64, raw, sizeof(raw),
-                     &raw_length) ||
-      !sabr_parse_captured_request(raw, raw_length, itag,
-                                   &out->browser_capture)) {
-    memset(raw, 0, sizeof(raw));
+  bool valid = decode_config(request->youtube_request_b64, raw, sizeof(raw), &raw_length) &&
+               sabr_parse_captured_request(raw, raw_length, itag, capture);
+  volatile unsigned char *secret = raw;
+  for (size_t i = 0; i < sizeof(raw); ++i) secret[i] = 0;
+  return valid;
+}
+
+#ifdef _WIN32
+bool youtube_browser_offer_valid(const char *url, uint32_t itag,
+                                 const RequestOptions *request) {
+  char video_id[33];
+  SabrCapturedRequest capture = {0};
+  bool valid = video_id_from_watch(url, video_id) &&
+               parse_browser_capture(request, itag, &capture);
+  SecureZeroMemory(&capture, sizeof(capture));
+  return valid;
+}
+#endif
+
+static bool browser_selection(const RequestOptions *request,
+                              const char *video_id, uint32_t itag,
+                              YoutubeSelection *out) {
+  if (!parse_browser_capture(request, itag, &out->browser_capture))
     return false;
-  }
-  memset(raw, 0, sizeof(raw));
   if (!out->browser_capture.video_format_length) {
     YoutubeSelection player = {0};
     if (!fetch_selection(video_id, itag, &player) ||
@@ -461,6 +479,7 @@ static bool stage_path(const char *base, const char *suffix, char *out,
   return n >= 0 && (size_t)n < capacity;
 }
 
+#ifndef _WIN32
 static bool owned_regular(int fd) {
   struct stat st;
   return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
@@ -491,6 +510,7 @@ static bool publish_unique(const char *source, const char *destination,
   }
   return false;
 }
+#endif
 
 static void update_transfer_progress(Download *d, uint64_t bytes,
                                      uint64_t total, uint64_t estimated_total) {
@@ -616,6 +636,76 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
   return stopped(d) ? -1 : -9;
 }
 
+#ifdef _WIN32
+static int download_selected_windows(Download *d, YoutubeSelection *selection) {
+  uint64_t reservation_size;
+  if (!d->reserved_file || !d->has_file_identity ||
+      !media_job_path_allowed(d->dest_path, DOWNLOAD_MEDIA_VIDEO) ||
+      !file_download_size_owned(d->dest_path, &d->file_identity, &reservation_size) ||
+      reservation_size != 0)
+    return -3;
+  MediaStage *stage = media_stage_open(d->id, d->dest_path, &d->file_identity);
+  if (!stage)
+    return -4;
+  const char *video_name = "yt-video.mp4";
+  bool copy_audio = selection->audio_itag == 140;
+  const char *audio_name = copy_audio ? "yt-audio.m4a" : "yt-audio.webm";
+  const char *merged_name = "yt-merged.mp4";
+  FileIdentity vi, ai;
+  FileHandle vf = INVALID_FILE_HANDLE, af = INVALID_FILE_HANDLE;
+  int result = -4;
+  if (media_asset_reset(stage, video_name, 0, &vi) &&
+      media_asset_reset(stage, audio_name, 0, &ai)) {
+    vf = media_stage_open_owned(stage, video_name, &vi);
+    af = media_stage_open_owned(stage, audio_name, &ai);
+  }
+  if (vf != INVALID_FILE_HANDLE && af != INVALID_FILE_HANDLE) {
+    YoutubeTrackState video = {.file = vf, .itag = selection->video_itag};
+    YoutubeTrackState audio = {.file = af, .itag = selection->audio_itag};
+    update_transfer_progress(d, 0, selection->expected_size, 0);
+    result = transfer_selected(d, selection, &video, &audio);
+    if (result == 0) {
+      atomic_store(&d->finishing, true);
+      if (!file_download_flush(vf) || !file_download_flush(af))
+        result = -4;
+    }
+  }
+  file_close(vf);
+  file_close(af);
+  if (result == 0 && stopped(d))
+    result = -1;
+  if (result == 0) {
+    int merge = spawn_ffmpeg_available()
+        ? media_asset_remux(d, stage, video_name, audio_name, merged_name, !copy_audio)
+        : -1;
+    if (merge == SPAWN_FFMPEG_CLEANUP_FAILED) {
+      queue_manager_set_site_error(d->id, "Could not confirm FFmpeg exited");
+      media_stage_close(stage);
+      return -4;
+    }
+    if (stopped(d)) {
+      result = -1;
+    } else if (merge == 0) {
+      result = media_publish_assets(d, stage, merged_name, d->dest_path, NULL, NULL);
+    } else {
+      char companion[IPC_MAX_PATH_LEN];
+      LOG_WARN("YouTube download %u: ffmpeg unavailable or failed; retaining tracks", d->id);
+      result = stage_path(d->dest_path, copy_audio ? ".audio.m4a" : ".audio.webm",
+                          companion, sizeof(companion))
+          ? media_publish_assets(d, stage, video_name, d->dest_path, audio_name, companion)
+          : -4;
+    }
+  }
+  /* SABR restarts at byte zero. Keep assets while publication may need them
+   * for recovery. */
+  DbMediaPublication publication;
+  if (result == 0 || db_load_media_publication(d->id, &publication) == 0)
+    media_discard_assets(stage);
+  media_stage_close(stage);
+  return result;
+}
+#endif
+
 int youtube_run_download(Download *d) {
   if (!d || !d->site_format_id[0]) return -9;
   uint64_t requested = 0;
@@ -639,6 +729,9 @@ int youtube_run_download(Download *d) {
     goto done;
   }
   if (stopped(d)) goto done;
+#ifdef _WIN32
+  result = download_selected_windows(d, selection);
+#else
   char original[1024], video_path[1100] = "", audio_path[1100] = "",
       merged_path[1100] = "", published[1024] = "", companion[1024] = "";
   memcpy(original, d->dest_path, sizeof(original));
@@ -669,8 +762,8 @@ int youtube_run_download(Download *d) {
     close(reserved);
     goto done;
   }
-  YoutubeTrackState video = {.fd = video_fd, .itag = selection->video_itag};
-  YoutubeTrackState audio = {.fd = audio_fd, .itag = selection->audio_itag};
+  YoutubeTrackState video = {.file = video_fd, .itag = selection->video_itag};
+  YoutubeTrackState audio = {.file = audio_fd, .itag = selection->audio_itag};
   update_transfer_progress(d, 0, selection->expected_size, 0);
   result = transfer_selected(d, selection, &video, &audio);
   if (result == 0) atomic_store(&d->finishing, true);
@@ -755,6 +848,7 @@ clean_stage:
   unlink(audio_path);
   unlink(merged_path);
   close(reserved);
+#endif
 done:
   ;
   volatile unsigned char *secret = (volatile unsigned char *)selection;

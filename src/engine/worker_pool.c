@@ -14,7 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
 
 #include "../utils/log.h"
 #include "../utils/redact.h"
@@ -220,30 +224,44 @@ typedef struct {
   uint32_t download_id;
   bool truncated; // stopped early due to rebalance shrink
   bool range_invalidated;
+  bool range_rejected, output_error, disk_full;
   bool range_header_seen, range_header_valid;
   long response_status;
 } WorkerContext;
+
+static bool strict_range(const WorkerContext *ctx) {
+  return !ctx->range.whole_file && ctx->request_ctx &&
+         ctx->request_ctx->required_range_total;
+}
 
 static bool worker_stop_requested(const WorkerContext *ctx) {
   return (ctx->cancel_flag && atomic_load(ctx->cancel_flag)) ||
          (ctx->pause_flag && atomic_load(ctx->pause_flag));
 }
 
-static bool range_header_matches(const WorkerContext *ctx, const char *value,
-                                 size_t length) {
+static bool header_value_matches(const char *value, size_t length,
+                                 const char *expected, size_t expected_length,
+                                 bool ignore_case) {
   while (length && (*value == ' ' || *value == '\t')) {
     value++;
     length--;
   }
   while (length && memchr(" \t\r\n", value[length - 1], 4))
     length--;
+  return length == expected_length &&
+         (ignore_case ? strncasecmp(value, expected, length) == 0
+                      : memcmp(value, expected, length) == 0);
+}
+
+static bool range_header_matches(const WorkerContext *ctx, const char *value,
+                                 size_t length) {
   char expected[96];
   int n = snprintf(expected, sizeof(expected), "bytes %llu-%llu/%llu",
                    (unsigned long long)(ctx->range.start + ctx->range.resume_offset),
                    (unsigned long long)ctx->range.end,
                    (unsigned long long)ctx->request_ctx->required_range_total);
-  return n > 0 && (size_t)n < sizeof(expected) && length == (size_t)n &&
-         strncasecmp(value, expected, length) == 0;
+  return n > 0 && (size_t)n < sizeof(expected) &&
+         header_value_matches(value, length, expected, (size_t)n, true);
 }
 
 static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
@@ -267,12 +285,24 @@ static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
       return 0; // Stop before the full response can overwrite partial data.
     }
   }
-  if (ctx->request_ctx && ctx->request_ctx->required_range_total &&
+  if (strict_range(ctx) &&
       ctx->response_status == 206 && total >= 14 &&
       strncasecmp(data, "Content-Range:", 14) == 0) {
     ctx->range_header_valid =
         !ctx->range_header_seen && range_header_matches(ctx, data + 14, total - 14);
     ctx->range_header_seen = true;
+  }
+  if (strict_range(ctx) && ctx->response_status == 206 &&
+      ctx->request_ctx->if_range && ctx->request_ctx->if_range[0]) {
+    const char *validator = ctx->request_ctx->if_range;
+    const char *header = validator[0] == '"' ? "ETag:" : "Last-Modified:";
+    size_t name_len = strlen(header);
+    if (total >= name_len && strncasecmp(data, header, name_len) == 0 &&
+        !header_value_matches(data + name_len, total - name_len, validator,
+                              strlen(validator), false)) {
+      ctx->range_invalidated = true;
+      return 0;
+    }
   }
   return total;
 }
@@ -286,25 +316,32 @@ static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
 static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
                                     void *userdata) {
   WorkerContext *ctx = (WorkerContext *)userdata;
+  if (size && nmemb > SIZE_MAX / size)
+    return 0;
   size_t total = size * nmemb;
 
   if (worker_stop_requested(ctx)) {
     return 0;
   }
 
-  if (ctx->request_ctx && ctx->request_ctx->required_range_total) {
+  uint64_t done = atomic_load(&ctx->bytes_done);
+  if (!ctx->range.unknown_size) {
     uint64_t length =
         ctx->range.end - ctx->range.start - ctx->range.resume_offset + 1;
-    if (ctx->response_status != 206 || !ctx->range_header_valid ||
-        total > length - atomic_load(&ctx->bytes_done))
+    if (done > length || total > length - done)
       return 0;
   }
+  if (strict_range(ctx) &&
+      (ctx->response_status != 206 || !ctx->range_header_valid))
+    return 0;
 
   if (!bandwidth_acquire((uint64_t)total, ctx->cancel_flag, ctx->pause_flag))
     return 0;
 
-  uint64_t current_offset = ctx->range.start + ctx->range.resume_offset +
-                            atomic_load(&ctx->bytes_done);
+  uint64_t start = ctx->range.start + ctx->range.resume_offset;
+  if (done > (uint64_t)INT64_MAX - start)
+    return 0;
+  uint64_t current_offset = start + done;
 
   size_t writable = total;
   if (ctx->pool) {
@@ -321,8 +358,13 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
     }
   }
 
-  if (file_pwrite(ctx->fd, data, writable, current_offset) != 0)
+  if (file_pwrite(ctx->fd, data, writable, current_offset) != 0) {
+    ctx->output_error = true;
+#ifdef _WIN32
+    ctx->disk_full = file_download_disk_full();
+#endif
     return 0;
+  }
 
   atomic_fetch_add(&ctx->bytes_done, writable);
   if (ctx->pool)
@@ -394,7 +436,8 @@ static void run_one_segment(WorkerContext *ctx) {
     if (ctx->request_ctx->referrer && ctx->request_ctx->referrer[0])
       curl_easy_setopt(curl, CURLOPT_REFERER, ctx->request_ctx->referrer);
     headers = curl_client_build_headers(ctx->request_ctx->extra_headers);
-    if (ctx->request_ctx->required_range_total && !headers) {
+    if (strict_range(ctx) && ctx->request_ctx->extra_headers &&
+        ctx->request_ctx->extra_headers[0] && !headers) {
       curl_easy_cleanup(curl);
       return;
     }
@@ -456,9 +499,13 @@ static void run_one_segment(WorkerContext *ctx) {
   bool ok_200 = (http_status == 200) &&
                 (ctx->range.whole_file ||
                  (ctx->total_workers == 1 && intended_write_offset == 0));
-  bool http_ok = (http_status == 206 || ok_200);
-  if (ctx->request_ctx && ctx->request_ctx->required_range_total)
+  bool http_ok = (http_status == 206 && !ctx->range.whole_file) || ok_200 ||
+                 (http_status == 204 && ctx->range.unknown_size);
+  if (strict_range(ctx)) {
     http_ok = http_status == 206 && ctx->range_header_valid;
+    ctx->range_rejected = http_status == 200 ||
+                          (http_status == 206 && !ctx->range_header_valid);
+  }
   bool exact_bytes = ctx->range.unknown_size ||
                      atomic_load(&ctx->bytes_done) == expected_bytes;
 
@@ -521,7 +568,11 @@ static int worker_thread_function(void *arg) {
 
 WorkerPoolResult
 worker_pool_run(const char *url, const Range *ranges, int n_workers,
-                const char *dest_path, _Atomic uint64_t *total_bytes_downloaded,
+                const char *dest_path,
+#ifdef _WIN32
+                const FileIdentity *identity,
+#endif
+                _Atomic uint64_t *total_bytes_downloaded,
                 _Atomic bool *cancel_flag, _Atomic bool *pause_flag,
                 _Atomic uint64_t **chunk_progress_slots,
                 uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
@@ -529,12 +580,39 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
 
   WorkerPoolResult result = {.all_succeeded = true,
                              .total_bytes_downloaded = 0};
-
-  FileHandle fd = file_open_rw(dest_path);
-  if (fd == INVALID_FILE_HANDLE) {
+  if (n_workers < 1 || n_workers > MAX_WORKERS || total_speed_limit_bps > INT64_MAX) {
     result.all_succeeded = false;
     return result;
   }
+  for (int i = 0; i < n_workers; ++i) {
+    if (ranges[i].end > INT64_MAX || ranges[i].start > ranges[i].end ||
+        ranges[i].resume_offset > ranges[i].end - ranges[i].start) {
+      result.all_succeeded = false;
+      return result;
+    }
+  }
+
+#ifdef _WIN32
+  FileHandle fd = file_download_open_owned(dest_path, identity);
+#else
+  FileHandle fd = file_open_rw(dest_path);
+#endif
+  if (fd == INVALID_FILE_HANDLE) {
+    result.all_succeeded = false;
+    result.output_error = true;
+    return result;
+  }
+#ifdef _WIN32
+  uint64_t length;
+  if (ctx_in && ctx_in->required_range_total &&
+      (!file_download_handle_size(fd, &length) ||
+       length != ctx_in->required_range_total)) {
+    file_close(fd);
+    result.all_succeeded = false;
+    result.output_error = true;
+    return result;
+  }
+#endif
 
   WorkerContext *contexts = calloc((size_t)n_workers, sizeof(WorkerContext));
   dm_thread_t *threads = calloc((size_t)n_workers, sizeof(dm_thread_t));
@@ -591,6 +669,9 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
     }
     if (contexts[i].range_invalidated)
       result.range_invalidated = true;
+    result.range_rejected |= contexts[i].range_rejected;
+    result.output_error |= contexts[i].output_error;
+    result.disk_full |= contexts[i].disk_full;
     if (i < MAX_WORKERS) {
       result.chunk_succeeded[i] = contexts[i].succeeded;
     }
@@ -601,6 +682,14 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
   result.total_bytes_downloaded =
       total_bytes_downloaded ? atomic_load(total_bytes_downloaded) : 0;
 
+#ifdef _WIN32
+  if (!file_download_flush(fd)) {
+    result.all_succeeded = false;
+    result.checkpoint_failed = true;
+    result.output_error = true;
+    result.disk_full |= file_download_disk_full();
+  }
+#endif
   file_close(fd);
   free(contexts);
   free(threads);

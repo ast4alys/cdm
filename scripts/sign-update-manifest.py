@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Sign every asset digest in one or more update manifests with Ed25519.
+"""Sign update manifests and their asset digests with Ed25519.
 
-The cdm verifier (src/update/apply.c) accepts a base64 Ed25519 signature over
+The cdm verifier (src/update/signature.c) accepts a base64 Ed25519 signature over
 the 32 raw SHA-256 digest bytes of each release asset. The public key is embedded
 at build time with -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=<64 hex chars>.
+The detached .json.sig file signs the digest of the UTF-8 manifest prefixed
+with the bytes cdm-update-manifest-v1 followed by a newline.
 
     openssl genpkey -algorithm ED25519 -out update-signing-key.pem
     scripts/sign-update-manifest.py --key update-signing-key.pem \
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -88,7 +91,11 @@ def sign_manifest(path: Path, key: Path, openssl: str) -> int:
         except ValueError as error:
             raise SigningError(f"{path}: asset {index} has an invalid digest") from error
         asset["signature"] = sign_digest(openssl, key, digest)
-    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    body = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+    feed_digest = hashlib.sha256(b"cdm-update-manifest-v1\n" + body).digest()
+    feed_signature = sign_digest(openssl, key, feed_digest)
+    path.write_bytes(body)
+    path.with_suffix(path.suffix + ".sig").write_bytes(feed_signature.encode("ascii") + b"\n")
     return len(assets)
 
 

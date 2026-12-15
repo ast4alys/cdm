@@ -1,0 +1,22 @@
+name: Windows packaging tools
+description: Install the pinned Python, .NET SDK, and WiX packaging tools.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: '3.13.5'
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+      with:
+        dotnet-version: '6.0.428'
+    - name: Install WiX and extensions
+      shell: pwsh
+      run: |
+        $tools = Join-Path $env:RUNNER_TEMP "cdm-wix-$([guid]::NewGuid())"
+        dotnet tool install wix --tool-path $tools --version 4.0.6
+        if ($LASTEXITCODE -ne 0) { throw 'WiX installation failed.' }
+        foreach ($extension in @('WixToolset.Bal.wixext/4.0.6', 'WixToolset.Util.wixext/4.0.6')) {
+          & "$tools/wix.exe" extension add $extension
+          if ($LASTEXITCODE -ne 0) { throw "WiX extension installation failed: $extension" }
+        }
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $tools

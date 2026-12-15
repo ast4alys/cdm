@@ -1,14 +1,11 @@
 # Windows and macOS port plan
 
-Status: design only for the runtime port; update groundwork added 2026-12-04.
-Linux is the supported runtime. This document resolves the blocker list in
-`PROJECT_CONTEXT.md` §6 against the current source; it does not claim a Windows
-or macOS build has passed. Preserve the existing download, database, IPC
-message, and browser JSON formats during a port. Phase 6 of
-[`docs/version.md`](version.md) added the platform-neutral update manifest
-selection, install-source vocabulary, `update_windows.c`/`update_macos.c`
-primitives, and `packaging/windows`/`packaging/macos` definitions, but the C
-update core is still POSIX and the native gates below remain UNKNOWN.
+Linux is released. The native Windows 11 x64 desktop, daemon, CLI, and browser
+host are available for testing. Follow the [Windows VM guide](windows-testing.md)
+for current build and acceptance instructions. The [Windows implementation plan](superpowers/plans/2026-12-12-windows-port.md)
+records the original source review and phase evidence. macOS remains in
+development planning. The architectural boundaries below apply to future
+ports and changes to shared code.
 
 ## 1. Port boundaries and order
 
@@ -136,34 +133,27 @@ Preserve SQLite >=3.24, libcurl >=7.60, libxml2 >=2.9, OpenSSL Crypto, and
 Criterion where available.
 `DOWNLOADMGR_ENABLE_TRAY` is Linux-only already (`CMakeLists.txt:68-72`,
 `:206-212`); a new OS tray backend should be an independent feature option.
-Do not call DEB/RPM/Arch scripts on other OSes. Decide Windows installer and
-macOS app bundle/signing/notarization as separate release work; these are
-`UNKNOWN` until tested with native build agents. Phase 6 defined a per-user WiX
-MSI plus winget manifests under `packaging/windows`, and app-bundle/pkg/signing/
-notarization scripts under `packaging/macos`; both are unbuilt until a native
-runner exists. The update checker selects assets by OS, architecture, and a
-per-platform format preference, so the same manifest feeds the portable tarball,
-AppImage, zip, MSI, and DMG channels.
+Linux distro package scripts run on Linux. Windows uses a per-user WiX Burn
+setup with an embedded MSI. The signed release feed selects the x64 setup
+for Windows and continues to select the appropriate artifacts on Linux.
+macOS app bundle signing and notarization need native qualification.
 
 ## 6. Verification matrix and unresolved decisions
 
 | Gate | Windows | macOS |
 |---|---|---|
-| Configure/build with warnings and `BUILD_TESTING=ON` | UNKNOWN; native CI runner required | UNKNOWN; native CI runner required |
+| Configure/build with warnings and `BUILD_TESTING=ON` | Run the native desktop preset and CTest | Native runner required |
 | Unit tests: thread, file, config, DB, IPC codec, curl, engine | Run all; use 127.0.0.1 fixtures | Run all; use 127.0.0.1 fixtures |
 | Integration: daemon singleton, CLI, GUI, native host | Test under a standard user with non-ASCII/space paths | Test under a standard user with a signed bundle path |
 | Media: HLS/DASH/site resume, ffmpeg, scanner quarantine | Test cancellation and process-tree cleanup | Test cancellation and launchd process ownership |
 | Desktop: autostart, tray, notification, theme | Interactive session required | Interactive session required |
 | Browser registration | Installed Chromium-family and Firefox; confirm absolute host path | Installed Chromium-family and Firefox; confirm bundle host path |
-| Update check | Same manifest/policy core; confirm the x64/arm64 asset and `unknown` install-source fallback | Confirm the universal/arm64 asset and `app-bundle` detection |
-| Update apply/rollback | Versioned directory + directory link; helper waits for daemon exit, swaps, relaunches; expect refusal for `msi`/`winget` | `.app` bundle swap retains the previous bundle; rollback relaunches; expect refusal for `pkg`/`brew` |
-| Signing | Authenticode on the MSI and every executable; verify with `signtool verify /pa` | Developer ID signature, hardened runtime, notarization, and stapled DMG/pkg |
+| Update check | Verify signed x64 setup selection and the `msi` install-source marker | Confirm the universal/arm64 asset and `app-bundle` detection |
+| Update apply/rollback | Run the newer setup for upgrades. Verify Windows Installer rollback on failure and retained queue state. | `.app` bundle swap retains the previous bundle; rollback relaunches; expect refusal for `pkg`/`brew` |
+| Signing | Authenticode on the first-party executables, the MSI, the Burn engine and the final setup | Developer ID signature, hardened runtime, notarization, and stapled DMG/pkg |
 | Packaging | Installer install/upgrade/uninstall and no orphan startup/manifest | Bundle/pkg install/upgrade/uninstall, signing and notarization |
 
-Open design choices: Windows installer format (conventional vs MSIX), GUI and
-daemon process ownership for tray/notifications, macOS sandboxing/signing
-requirements, and whether binary IPC scalar encoding needs an explicit
-endianness migration before cross-architecture support. Record decisions in
-`docs/open-questions.md` before implementation. Keep Linux tests green during
-each platform extraction. Native behavior remains `UNKNOWN` until a runner or
-interactive machine executes the matrix above.
+Open design choices include macOS sandboxing and signing requirements and
+whether binary IPC scalar encoding needs an explicit endianness migration
+before cross-architecture support. Run the Linux regression suite during each
+platform extraction.
