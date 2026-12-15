@@ -151,13 +151,15 @@ extensions in Chrome, Edge, or Firefox. See the
 
 The installer installs the three sibling EXEs, runtime DLLs, browser ZIPs, and
 license notices under `%LOCALAPPDATA%\Programs\cdm`. It adds Start and desktop
-shortcuts and one Installed Apps entry named `cdm`. The entry shows the project
+shortcuts and one entry named `cdm` in Installed Apps and in Control Panel's
+Programs and Features. The entry shows the project
 version, such as `0.4.2-rc1`. Burn and MSI use the numeric version internally
 to order release candidates and stable upgrades. The installer and application
 icons use `resources/cdm.ico`, rasterized from the Linux icon in
 `resources/cdm.svg`. Run a newer setup EXE to upgrade in place.
-To install an older version, uninstall first through Installed Apps. User
-downloads, configuration, and the queue database persist after uninstall.
+To install an older version, uninstall first through Installed Apps or Programs
+and Features. User downloads, configuration, and the queue database persist
+after uninstall.
 Login startup is opt-in. Setup registers the native messaging host for the
 bundled extension copies. Load an extension in each browser profile that
 should use cdm.

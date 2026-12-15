@@ -33,6 +33,8 @@ if ($bundle.GetAttribute('Win64') -ne 'yes' -or $downloads.Count -ne 0 -or
     $registration.GetAttribute('Version') -ne $numericVersion -or
     $registration.GetAttribute('PerMachine') -ne 'no' -or
     $arp.GetAttribute('DisplayName') -cne 'cdm' -or
+    $arp.GetAttribute('DisableModify') -ne 'yes' -or
+    $arp.GetAttribute('DisableRemove') -ne 'yes' -or
     $chain.Count -ne 1 -or $chain[0].LocalName -ne 'MsiPackage' -or
     $chain[0].GetAttribute('Version') -ne $numericVersion -or
     $chain[0].GetAttribute('PerMachine') -ne 'no' -or
@@ -72,6 +74,27 @@ if ($shortcuts.Count -ne 2 -or 'ProgramMenuFolder' -cnotin $shortcuts -or
     'DesktopFolder' -cnotin $shortcuts -or
     @($targets | Where-Object { $_ -cne '[CdmInstallFolder]cdm-gui.exe' }).Count -ne 0) {
     throw 'Expected Start and desktop shortcuts to the CDM GUI.'
+}
+
+$bundleId = $chain[0].SelectSingleNode('b:MsiProperty[@Id="CDM_BUNDLE_ID"]', $ns)
+$bundleFile = $chain[0].SelectSingleNode('b:MsiProperty[@Id="CDM_BUNDLE_FILE"]', $ns)
+if (!$bundleId -or $bundleId.GetAttribute('Value') -cne '[WixBundleProviderKey]' -or
+    $registration.GetAttribute('ProviderKey') -ne $registration.GetAttribute('Id') -or !$bundleFile -or
+    $bundleFile.GetAttribute('Value') -cne $registration.GetAttribute('ExecutableName')) {
+    throw 'Expected the MSI to receive the cached setup executable name and bundle ID.'
+}
+
+$uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\org.cdm'
+$uninstallValues = @{
+    DisplayName = 'cdm'
+    DisplayVersion = $version
+    UninstallString = '"[LocalAppDataFolder]Package Cache\[CDM_BUNDLE_ID]\[CDM_BUNDLE_FILE]" /burn.clean.room /uninstall'
+}
+foreach ($name in $uninstallValues.Keys) {
+    $values = @(Read-Column ('SELECT `Value` FROM `Registry` WHERE `Root` = 1 AND `Key` = ''{0}'' AND `Name` = ''{1}''' -f $uninstallKey, $name))
+    if ($values.Count -ne 1 -or $values[0] -cne $uninstallValues[$name]) {
+        throw "Expected the per-user cdm uninstall registration to contain $name."
+    }
 }
 
 $desktopIcon = @(Read-Column 'SELECT `Icon_` FROM `Shortcut` WHERE `Shortcut` = ''DesktopCdm''')

@@ -7,6 +7,8 @@
           Version="$(var.MsiVersion)"
           UpgradeCode="2C443C61-223A-4865-8615-99BF7850E40F"
           IconSourceFile="$(var.IconSource)"
+          DisableModify="yes"
+          DisableRemove="yes"
           Compressed="yes">
     <BootstrapperApplication>
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
@@ -21,6 +23,7 @@
       <MsiPackage Id="CdmMsi" SourceFile="$(var.MsiSource)"
                   Compressed="yes" Visible="no" Vital="yes">
         <MsiProperty Name="CDM_BUNDLE_ID" Value="[WixBundleProviderKey]" />
+        <MsiProperty Name="CDM_BUNDLE_FILE" Value="$(var.SetupFileName)" />
         <MsiProperty Name="CDM_ADD_TO_PATH" Value="[CdmAddToPath]" />
       </MsiPackage>
     </Chain>

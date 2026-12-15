@@ -54,7 +54,8 @@ def main():
     msi = output / "rollback-fixture.msi"
     bundle = output / "rollback-fixture.exe"
     versions = ["-d", f"MsiVersion={args.numeric_version}",
-                "-d", f"ProductVersion={args.product_version}"]
+                "-d", f"ProductVersion={args.product_version}",
+                "-d", f"IconSource={WINDOWS.parents[1] / 'resources/cdm.ico'}"]
     # wix.cmd is also supported for the locally unpacked pinned WiX tool.
     subprocess.run([wix, "build", "-arch", "x64", *versions,
                     "-d", f"MarkerSource={marker}", "-d", f"LifecycleSource={output / 'cdm-lifecycle.dll'}",
@@ -62,7 +63,7 @@ def main():
     subprocess.run([wix, "build", "-arch", "x64", "-ext", "WixToolset.Bal.wixext/4.0.6",
                     "-ext", "WixToolset.Util.wixext/4.0.6",
                     *versions, "-d", f"MsiSource={msi}",
-                    "-d", f"IconSource={WINDOWS.parents[1] / 'resources/cdm.ico'}",
+                    "-d", f"SetupFileName={bundle.name}",
                     "-d", f"SetupTheme={WINDOWS / 'setup-theme.xml'}",
                     WINDOWS / "bundle.wxs",
                     "-o", bundle], check=True)

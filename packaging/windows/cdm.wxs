@@ -12,6 +12,7 @@
                   DowngradeErrorMessage="A newer version of cdm is already installed." />
     <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
     <Property Id="CDM_BUNDLE_ID" Secure="yes" />
+    <Property Id="CDM_BUNDLE_FILE" Secure="yes" />
     <Property Id="CDM_ADD_TO_PATH" Secure="yes" />
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <MediaTemplate EmbedCab="yes" />
@@ -32,15 +33,6 @@
                  Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
     <CustomAction Id="CdmUninstallCommit" BinaryRef="CdmLifecycle" DllEntry="CdmUninstallCommit"
                   Execute="commit" Impersonate="yes" Return="ignore" />
-    <!-- Burn 4 uses the same authored version for upgrade ordering and ARP.
-         Publish the release string in ARP after the MSI commits. -->
-    <SetProperty Id="CdmPublishDisplayVersion" Value="[CDM_BUNDLE_ID]|$(var.ProductVersion)"
-                 After="InstallValidate" Sequence="execute"
-                 Condition='CDM_BUNDLE_ID AND NOT REMOVE~="ALL"' />
-    <CustomAction Id="CdmPublishDisplayVersion" BinaryRef="CdmLifecycle"
-                  DllEntry="CdmPublishDisplayVersion" Execute="commit"
-                  Impersonate="yes" Return="ignore" />
-
     <InstallExecuteSequence>
       <Custom Action="CdmQuiesce" Before="InstallValidate"
               Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT UPGRADINGPRODUCTCODE" />
@@ -50,8 +42,6 @@
       <Custom Action="CdmCheckFiles" Before="RemoveFiles" />
       <Custom Action="CdmUninstallCommit" After="RemoveFiles"
               Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
-      <Custom Action="CdmPublishDisplayVersion" After="WriteRegistryValues"
-              Condition='CDM_BUNDLE_ID AND NOT REMOVE~="ALL"' />
       <!-- Keep the old product registered throughout the fallible file
            script. Publish the new registration after the related removal. -->
       <RegisterProduct Sequence="6560" />
@@ -63,6 +53,7 @@
       <ComponentGroupRef Id="DesktopPayload" />
       <ComponentRef Id="InstallSourceMarker" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="UninstallRegistration" />
       <ComponentRef Id="DesktopShortcut" />
       <ComponentRef Id="UserPath" />
     </Feature>
@@ -107,6 +98,25 @@
                 WorkingDirectory="CdmInstallFolder" />
       <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="StartMenuShortcut"
                      Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <!-- The MSI keeps this entry with the installed files. Burn's per-bundle
+         registration stays hidden, and the cached setup handles removal. -->
+    <Component Id="UninstallRegistration" Guid="C9D631DB-3F0C-41EF-B88F-9C6C6419E4B3"
+               Directory="CdmInstallFolder" Condition="CDM_BUNDLE_ID AND CDM_BUNDLE_FILE">
+      <RegistryKey Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\org.cdm"
+                   ForceDeleteOnUninstall="yes">
+        <RegistryValue Name="DisplayName" Type="string" Value="cdm" KeyPath="yes" />
+        <RegistryValue Name="DisplayVersion" Type="string" Value="$(var.ProductVersion)" />
+        <RegistryValue Name="Publisher" Type="string" Value="[Manufacturer]" />
+        <RegistryValue Name="DisplayIcon" Type="string" Value="[CdmInstallFolder]cdm-gui.exe" />
+        <RegistryValue Name="InstallLocation" Type="string" Value="[CdmInstallFolder]" />
+        <RegistryValue Name="NoModify" Type="integer" Value="1" />
+        <RegistryValue Name="NoRepair" Type="integer" Value="1" />
+        <RegistryValue Name="UninstallString" Type="string"
+                       Value="&quot;[LocalAppDataFolder]Package Cache\[CDM_BUNDLE_ID]\[CDM_BUNDLE_FILE]&quot; /burn.clean.room /uninstall" />
+        <RegistryValue Name="QuietUninstallString" Type="string"
+                       Value="&quot;[LocalAppDataFolder]Package Cache\[CDM_BUNDLE_ID]\[CDM_BUNDLE_FILE]&quot; /burn.clean.room /uninstall /quiet" />
+      </RegistryKey>
     </Component>
     <Component Id="DesktopShortcut" Guid="ED909F01-CD39-4D17-AB2E-1B418FE316F3"
                Directory="DesktopFolder">

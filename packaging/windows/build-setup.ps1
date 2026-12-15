@@ -26,6 +26,7 @@ $buildOptions = @(
     '-d', "MsiVersion=$($msi.NumericVersion)",
     '-d', "IconSource=$PSScriptRoot/../../resources/cdm.ico",
     '-d', "MsiSource=$($msi.Path)",
+    '-d', "SetupFileName=$name",
     '-d', "SetupTheme=$PSScriptRoot/setup-theme.xml",
     "$PSScriptRoot/bundle.wxs", '-o', $buildOutput
 )

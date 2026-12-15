@@ -39,8 +39,9 @@
    check that the tray icon returns. Test with Windows notifications disabled.
 4. Stop the staged daemon with `cdm.exe daemon stop`. Transfer just the setup
    EXE to the test account and run it. Check that Start and the desktop have
-   CDM shortcuts with the project icon. Verify Installed Apps shows one entry
-   named `cdm` with the project version reported by `cdm.exe --version`.
+   CDM shortcuts with the project icon. Verify that Installed Apps and
+   Control Panel's Programs and Features (`appwiz.cpl`) each show one `cdm`
+   entry with the project version reported by `cdm.exe --version`.
    On a clean install, verify **Options** shows **Add cdm to my PATH** unchecked.
    With it unchecked, compare the user PATH before and after setup. Repeat
    with the checkbox checked and run `cdm --version` from a new terminal.
@@ -64,7 +65,9 @@
 
    Sign out and back in to verify login startup. Then run `& $cdm daemon disable`
    and repeat sign-in to verify the daemon stays stopped until launched.
-   Open Installed Apps to remove the test install after testing.
+   Remove the test install through Programs and Features. Verify that it opens
+   the cdm setup's uninstall dialog. After uninstall, refresh both app lists
+   and verify that the entry is gone.
 
 ## Qualify the signed candidate
 
