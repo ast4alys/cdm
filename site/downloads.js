@@ -202,7 +202,7 @@ function renderWindows(release) {
     link.href = releasesUrl;
     link.textContent = 'Download .exe ↗';
     link.setAttribute('aria-label', 'Find the Windows 11 x64 installer (.exe) on GitHub');
-    if (detail) detail.textContent = 'Unsigned offline setup · Windows 11 x64 · upgrades in place';
+    if (detail) detail.textContent = 'Installer .exe · Windows 11 x64 · unsigned';
     if (status) status.textContent = 'Available';
     return;
   }
@@ -210,8 +210,9 @@ function renderWindows(release) {
   link.textContent = 'Download .exe ↓';
   link.setAttribute('aria-label', `Download ${release.setup.name} for Windows 11 x64`);
   if (detail) {
+    const base = detail.dataset.base ?? (detail.dataset.base = detail.textContent);
     const size = release.setup.size > 0 ? ` · ${(release.setup.size / 1024 ** 2).toFixed(1)} MiB` : '';
-    detail.textContent = `${release.setup.name}${size}`;
+    detail.textContent = `${base}${size}`;
   }
   if (status) status.textContent = release.tag;
 }

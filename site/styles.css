@@ -161,13 +161,8 @@ h2 { margin-top: 12px; font-size: clamp(2.4rem, 4.7vw, 4.3rem); }
 .package-heading span { color: var(--muted); font: .74rem/1.4 var(--mono); }
 .package-row { border-top: 1px solid var(--border); }
 .package-row small { display: block; margin-top: 2px; color: var(--muted); overflow-wrap: anywhere; }
-.package-row code { padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-2); color: var(--text); font: .85em/1.4 var(--mono); }
 .package-row a { flex: none; white-space: nowrap; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; color: var(--accent); font-size: .79rem; text-decoration: none; }
-.windows-heading { min-height: 48px; }
-.windows-row { background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
-.windows-row a { border-color: var(--accent); color: var(--accent-contrast); background: var(--accent); font-weight: 650; }
 .package-row a:hover { background: var(--surface-2); text-decoration: underline; }
-.package-row.windows-row a:hover { color: var(--accent-contrast); background: color-mix(in srgb, var(--accent) 88%, var(--text)); text-decoration: none; }
 .download-info { display: flex; flex-direction: column; justify-content: space-between; gap: 16px; padding: 19px 20px; }
 .platforms dl { margin-top: 10px; }
 .platforms dl div { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--border); font-size: .87rem; }
