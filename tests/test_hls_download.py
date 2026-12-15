@@ -2,6 +2,7 @@
 """Local VOD fixtures exercise the real engine across process restarts."""
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +13,14 @@ import tempfile
 import threading
 
 
-def main(driver):
+def stage_file(dest, posix_suffix, windows_name):
+    if os.name == "nt":
+        return next(dest.parent.glob(f".cdm-media-*/{windows_name}"),
+                    dest.parent / "missing-stage-file")
+    return Path(str(dest) + posix_suffix)
+
+
+def main(driver, tool_fixture=None):
     bodies = {
         "/simple.m3u8": b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n",
         "/master.m3u8": b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=50\nsimple.m3u8\n",
@@ -138,16 +146,20 @@ def main(driver):
         f"http://127.0.0.1:{other.server_port}/foreign.ts\n#EXT-X-ENDLIST\n").encode()
     try:
         with tempfile.TemporaryDirectory(prefix="cdm-hls-http-") as root:
-            root = Path(root)
+            root = Path(root) / "m\u00e9dia"
+            root.mkdir()
             config = root / "config.toml"
             config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 1\n")
 
-            def run(manifest, folder, control=None, filename="output.ts"):
+            def run(manifest, folder, control=None, filename="output.ts", tool_path=None):
                 folder.mkdir(exist_ok=True)
                 dest = folder / filename
                 result = subprocess.run([driver, url + manifest, str(dest),
                                          str(folder / "db.sqlite"), str(config)] + ([control] if control else []),
-                                        env={**os.environ, "DOWNLOADMGR_ROOT": str(root)},
+                                        env={**os.environ, "DOWNLOADMGR_ROOT": str(root),
+                                             "PATH": tool_path if tool_path is not None else str(root / "missing"),
+                                             "CDM_FIXTURE_MODE": "mux"},
+                                        cwd=folder,
                                         capture_output=True, timeout=20)
                 assert result.returncode == 0, result.stderr.decode()
                 return int(result.stdout.decode().splitlines()[-1].split()[0]), dest
@@ -155,7 +167,7 @@ def main(driver):
             rc, dest = run("/master.m3u8", root / "simple")
             assert rc == 0
             assert dest.read_bytes() == bodies["/a.ts"] + bodies["/b.ts"]
-            assert not Path(str(dest) + ".hlsstate").exists()
+            assert not stage_file(dest, ".hlsstate", "hls.hlsstate").exists()
             rc, dest = run("/map.m3u8", root / "map")
             assert rc == 0
             assert dest.read_bytes() == bodies["/init.mp4"] + bodies["/a.ts"] + bodies["/b.ts"]
@@ -173,7 +185,7 @@ def main(driver):
             counts.clear()
             rc, dest = run("/simple.m3u8", root / "resume")
             assert rc != 0
-            assert Path(str(dest) + ".hlsstate").is_file()
+            assert stage_file(dest, ".hlsstate", "hls.hlsstate").is_file()
             assert dest.read_bytes() == b"", "partial output published"
             completed_a = counts.get("/a.ts", 0)
             assert completed_a == 1, counts
@@ -194,24 +206,40 @@ def main(driver):
             fail.add("/b.ts")
             rc, dest = run("/simple.m3u8", root / "corrupt")
             assert rc != 0
-            Path(str(dest) + ".hlsparts/item-0").write_bytes(b"corrupted")
+            stage_file(dest, ".hlsparts/item-0", "hls-item-0").write_bytes(b"corrupted")
+            before = counts["/a.ts"]
             fail.clear()
             rc, dest = run("/simple.m3u8", root / "corrupt")
+            assert counts["/a.ts"] == before + 1
             assert rc == 0 and dest.read_bytes() == bodies["/a.ts"] + bodies["/b.ts"]
+            if os.name == "nt":
+                fail.add("/b.ts")
+                rc, dest = run("/simple.m3u8", root / "replaced-segment")
+                assert rc != 0
+                segment = stage_file(dest, ".hlsparts/item-0", "hls-item-0")
+                segment.rename(segment.with_name("old-segment"))
+                segment.write_bytes(b"unrelated segment")
+                fail.clear()
+                rc, _ = run("/simple.m3u8", root / "replaced-segment")
+                assert rc != 0 and segment.read_bytes() == b"unrelated segment"
+                rc, _ = run("/simple.m3u8", root / "replaced-segment", "cancel")
+                assert rc != 0 and segment.read_bytes() == b"unrelated segment"
             fail.add("/b.ts")
             rc, dest = run("/simple.m3u8", root / "cancel")
             assert rc != 0
             rc, dest = run("/simple.m3u8", root / "cancel", "pause")
-            assert rc != 0 and Path(str(dest) + ".hlsstate").exists()
+            assert rc != 0 and stage_file(dest, ".hlsstate", "hls.hlsstate").exists()
             rc, dest = run("/simple.m3u8", root / "cancel", "cancel")
-            assert rc != 0 and not Path(str(dest) + ".hlsstate").exists()
-            assert not Path(str(dest) + ".hlsparts").exists()
+            assert rc != 0 and not stage_file(dest, ".hlsstate", "hls.hlsstate").exists()
+            assert not stage_file(dest, ".hlsparts", ".lock").exists()
             rc, dest = run("/simple.m3u8", root / "published")
             assert rc != 0
             dest.write_bytes(bodies["/a.ts"] + bodies["/b.ts"])
             fail.clear()
             rc, dest = run("/simple.m3u8", root / "published")
-            assert rc == 0 and not Path(str(dest) + ".hlsstate").exists()
+            # Windows recovers from the publication intent and recorded identity.
+            assert rc == (-3 if os.name == "nt" else 0)
+            assert dest.read_bytes() == bodies["/a.ts"] + bodies["/b.ts"]
             fail.add("/b.ts")
             rc, dest = run("/simple.m3u8", root / "protect")
             assert rc != 0
@@ -235,10 +263,12 @@ def main(driver):
             config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 4\n")
             rc, dest = run("/map.m3u8", root / "parallel")
             assert rc == 0 and dest.read_bytes() == bodies["/init.mp4"] + bodies["/a.ts"] + bodies["/b.ts"]
+            fail.add("/b.ts")
             rc, dest = run("/simple.m3u8", root / "context", "context")
-            assert rc == 0
+            fail.clear()
+            assert rc != 0
             assert ("/simple.m3u8", "synthetic=1") in cookies
-            with sqlite3.connect(root / "context/db.sqlite") as db:
+            with closing(sqlite3.connect(root / "context/db.sqlite")) as db:
                 assert db.execute("select media_kind, requires_browser_context, cookie from downloads").fetchone() == (1, 1, "")
             before = counts.get("/simple.m3u8", 0)
             rc, dest = run("/simple.m3u8", root / "context")
@@ -247,12 +277,22 @@ def main(driver):
             assert rc != 0 and counts.get("/foreign.ts", 0) == 0, "browser context leaked across origins"
             rc, dest = run("/simple.m3u8", root / "checksum", "bad-sha")
             assert rc == -2 and not dest.exists()
-            assert not Path(str(dest) + ".hlsstate").exists()
+            assert not stage_file(dest, ".hlsstate", "hls.hlsstate").exists()
             config.write_text("[retry]\nmax_attempts = 1\nbase_delay_sec = 1\nmax_delay_sec = 1\n[downloads]\nmax_connections_per_download = 1\n")
             fail_once.add("/b.ts")
             before = counts.get("/b.ts", 0)
             rc, dest = run("/simple.m3u8", root / "retry")
             assert rc == 0 and counts["/b.ts"] == before + 2
+            rc, dest = run("/simple.m3u8", root / "missing-tool-mp4",
+                           filename="Required.mp4")
+            assert rc == -9 and dest.read_bytes() == b""
+            if os.name == "nt":
+                tool = root / "tool"
+                tool.mkdir()
+                shutil.copyfile(tool_fixture, tool / "ffmpeg.exe")
+                rc, dest = run("/simple.m3u8", root / "mock-tool",
+                               filename="Required.mp4", tool_path=str(tool))
+                assert rc == 0 and dest.read_bytes() == b"fakeftyp"
             ffmpeg = shutil.which("ffmpeg")
             if ffmpeg:
                 source = root / "fixture.ts"
@@ -264,34 +304,46 @@ def main(driver):
                 folder = root / "remux"
                 folder.mkdir()
                 (folder / "output.mp4").write_bytes(b"existing file")
-                rc, dest = run("/remux.m3u8", folder)
+                rc, dest = run("/remux.m3u8", folder, tool_path=os.environ["PATH"])
                 assert rc == 0
-                with sqlite3.connect(folder / "db.sqlite") as db:
+                with closing(sqlite3.connect(folder / "db.sqlite")) as db:
                     stored = Path(db.execute("select dest_path from downloads").fetchone()[0])
                 assert stored.suffix == ".mp4", stored
                 assert stored.read_bytes()[4:8] == b"ftyp", "not an MP4 container"
                 assert (folder / "output.mp4").read_bytes() == b"existing file"
                 assert not dest.exists(), "TS retained after successful remux"
-                assert not Path(str(dest) + ".hlsparts").exists()
-                assert not Path(str(dest) + ".hlsstate").exists()
+                assert not stage_file(dest, ".hlsparts", ".lock").exists()
+                assert not stage_file(dest, ".hlsstate", "hls.hlsstate").exists()
+                ffprobe = shutil.which("ffprobe")
+                if ffprobe:
+                    streams = subprocess.check_output(
+                        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
+                         "-of", "csv=p=0", str(stored)], text=True, timeout=10,
+                    ).splitlines()
+                    assert streams == ["audio"], streams
+
+                rc, dest = run("/remux.m3u8", root / "remux-no-tool", tool_path="")
+                assert rc == 0 and dest.read_bytes() == source.read_bytes()
 
                 folder = root / "named-mp4"
-                rc, dest = run("/remux.m3u8", folder, filename="My video.mp4")
+                rc, dest = run("/remux.m3u8", folder, filename="My video.mp4",
+                               tool_path=os.environ["PATH"])
                 assert rc == 0 and dest.read_bytes()[4:8] == b"ftyp"
-                with sqlite3.connect(folder / "db.sqlite") as db:
+                with closing(sqlite3.connect(folder / "db.sqlite")) as db:
                     assert db.execute("select dest_path from downloads").fetchone()[0] == str(dest)
-                rc, dest = run("/simple.m3u8", root / "invalid-mp4", filename="Broken.mp4")
+                rc, dest = run("/simple.m3u8", root / "invalid-mp4", filename="Broken.mp4",
+                               tool_path=os.environ["PATH"])
                 assert rc != 0 and dest.read_bytes() == b"", "TS bytes in an MP4 destination"
             else:
                 print("SKIP: real ffmpeg remux fixture (ffmpeg missing)")
             rc, dest = run("/live.m3u8", root / "live")
             assert rc == -9 and dest.read_bytes() == b""
-            with sqlite3.connect(root / "live" / "db.sqlite") as db:
+            with closing(sqlite3.connect(root / "live" / "db.sqlite")) as db:
                 assert "Live HLS" in db.execute(
                     "SELECT last_error FROM downloads").fetchone()[0]
             rc, _ = run("/denied.m3u8", root / "denied")
             assert rc == -10
-            with sqlite3.connect(root / "denied" / "db.sqlite") as db:
+            with closing(sqlite3.connect(root / "denied" / "db.sqlite")) as db:
                 assert "HTTP 403" in db.execute(
                     "SELECT last_error FROM downloads").fetchone()[0]
     finally:
@@ -304,4 +356,4 @@ def main(driver):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

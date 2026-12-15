@@ -18,7 +18,10 @@ installation and per-user host registration. Browser session context requires
 per-site permission. Browser cancellation is best effort. POST, Blob, and
 data URL downloads are outside this integration's current scope. See [browser integration](browser-integration.md).
 
-Windows and macOS are not yet supported.
+The native Windows 11 x64 port is undergoing qualification. See the
+[Windows contributor guide](../packaging/windows/README.md) for building the
+offline setup and the [Windows VM guide](windows-testing.md) for release checks.
+macOS remains on the roadmap.
 
 ## Packaging
 

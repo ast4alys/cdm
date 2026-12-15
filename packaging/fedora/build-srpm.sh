@@ -11,8 +11,14 @@ trap 'rm -rf "$TOPDIR"' EXIT
 
 mkdir -p "$TOPDIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} "$OUT_DIR"
 cp "$SPEC" "$TOPDIR/SPECS/cdm.spec"
-curl -fL --retry 3 -o "$TOPDIR/SOURCES/cdm-${VERSION}.tar.gz" \
-    "https://github.com/opu-hossain/cdm/archive/refs/tags/v${VERSION}.tar.gz"
+source_tarball="$TOPDIR/SOURCES/cdm-${VERSION}.tar.gz"
+if [[ -n "${CDM_SRPM_COMMIT:-}" ]]; then
+    git -C "$ROOT" archive --format=tar --prefix="cdm-${VERSION}/" "$CDM_SRPM_COMMIT" |
+        gzip -n > "$source_tarball"
+else
+    curl -fL --retry 3 -o "$source_tarball" \
+        "https://github.com/opu-hossain/cdm/archive/refs/tags/v${VERSION}.tar.gz"
+fi
 
 rpmbuild --define "_topdir $TOPDIR" -bs "$TOPDIR/SPECS/cdm.spec"
 srpm="$(find "$TOPDIR/SRPMS" -maxdepth 1 -name '*.src.rpm' -print -quit)"

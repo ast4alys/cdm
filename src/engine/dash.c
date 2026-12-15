@@ -391,7 +391,7 @@ static bool timeline(Parse *p, xmlNode *tl, DashTrack *track, uint64_t start,
       } else if (seconds > 0) {
         long double end = (long double)seconds * track->timescale +
                           track->presentation_time_offset;
-        if (end > UINT64_MAX) {
+        if (end >= 0x1p64L) {
           xmlFree(repeat);
           return fail(p, DASH_INVALID, "period timeline overflow");
         }
@@ -574,7 +574,7 @@ static bool fill_track(Parse *p, xmlNode **levels, const char *base,
         ok = fail(
             p, DASH_INVALID,
             "duration template requires finite period and positive duration");
-      else if (ticks > UINT64_MAX)
+      else if (ticks >= 0x1p64L)
         ok = fail(p, DASH_INVALID, "period duration overflow");
       else {
         uint64_t total = (uint64_t)ceill(ticks / d);
@@ -952,16 +952,19 @@ DashResult dash_parse(const char *text, size_t length, const char *base,
 #include "finalize.h"
 #include "hls.h"
 #include <openssl/evp.h>
+#ifdef _WIN32
+#include "media_assets.h"
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#ifndef _WIN32
 #include <sys/file.h>
+#endif
 static bool dash_stopped(Download *d) {
   return atomic_load(&d->cancel_requested) || atomic_load(&d->pause_requested);
 }
+#ifndef _WIN32
 static bool owned_file(int fd) {
   struct stat st;
   return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
@@ -1007,6 +1010,8 @@ static bool reserve_track(const char *path) {
     close(fd);
   return ok;
 }
+#endif
+
 static bool selected_fingerprint(const char root[65], const char *selection,
                                  char output[65]) {
   char identity[192];
@@ -1030,7 +1035,11 @@ static bool selected_fingerprint(const char root[65], const char *selection,
 
 static int download_track(Download *d, const DashTrack *track, const char *path,
                           const char *fingerprint, uint64_t *bytes,
-                          bool last_track) {
+                          bool last_track
+#ifdef _WIN32
+                          , MediaStage *stage
+#endif
+                          ) {
   HlsPlaylist p = {.end_list = true, .segment_count = track->segment_count};
   p.segments = calloc(p.segment_count, sizeof(*p.segments));
   if (!p.segments)
@@ -1051,13 +1060,18 @@ static int download_track(Download *d, const DashTrack *track, const char *path,
         (double)track->segments[i].duration / track->timescale;
     p.segments[i].map_index = p.map_count ? 0 : HLS_NO_MAP;
   }
+#ifdef _WIN32
+  int rc = hls_run_asset_playlist(d, stage, path, &p, fingerprint, bytes, last_track);
+#else
   int rc = reserve_track(path)
                ? hls_run_asset_playlist(d, path, &p, fingerprint, bytes,
                                         last_track)
                : -1;
+#endif
   hls_playlist_free(&p);
   return rc;
 }
+#ifndef _WIN32
 static bool publish_track(const char *source, const char *desired,
                           char *published) {
   for (int i = 0; i < 1000000; i++) {
@@ -1088,10 +1102,18 @@ static bool sync_parent(const char *path) {
     close(fd);
   return ok;
 }
+#endif
+
 int dash_run_download(Download *d) {
   if (d->requires_browser_context &&
       (!d->request || !d->request->browser_context))
     return -5;
+#ifdef _WIN32
+  MediaStage *stage = media_stage_open(d->id, d->dest_path, &d->file_identity);
+  if (!stage)
+    return -1;
+  const char *video = "video.mp4", *audio = "audio.m4a", *merged = "merged.mp4";
+#else
   char original[1024], dir[1200], video[1300], audio[1300], merged[1300],
       lock_path[1300];
   strcpy(original, d->dest_path);
@@ -1120,6 +1142,7 @@ int dash_run_download(Download *d) {
     close(reserved);
     return -1;
   }
+#endif
   int rc = -1;
   DashManifest manifest = {0};
   unsigned char *buffer = malloc(DASH_MAX_MANIFEST_BYTES + 1);
@@ -1167,12 +1190,20 @@ int dash_run_download(Download *d) {
   dm_mutex_unlock(progress_mutex);
   if (manifest.video.present &&
       (rc = download_track(d, &manifest.video, video, track_identity, &vbytes,
-                           !manifest.audio.present)) !=
+                           !manifest.audio.present
+#ifdef _WIN32
+                           , stage
+#endif
+                           )) !=
           0)
     goto finish;
   if (manifest.audio.present &&
       (rc = download_track(d, &manifest.audio, audio, track_identity, &abytes,
-                           true)) !=
+                           true
+#ifdef _WIN32
+                           , stage
+#endif
+                           )) !=
           0)
     goto finish;
   if (dash_stopped(d)) {
@@ -1182,6 +1213,22 @@ int dash_run_download(Download *d) {
   atomic_store(&d->finishing, true);
   const char *primary = manifest.video.present ? video : audio;
   bool muxed = false;
+#ifdef _WIN32
+  if (spawn_ffmpeg_available()) {
+    int status = media_asset_remux(d, stage, primary,
+        manifest.video.present && manifest.audio.present ? audio : NULL, merged, false);
+    if (status == SPAWN_FFMPEG_CLEANUP_FAILED) {
+      queue_manager_set_site_error(d->id, "Could not confirm FFmpeg exited");
+      rc = -4;
+      goto finish;
+    }
+    muxed = status == 0;
+    if (muxed)
+      primary = merged;
+    else
+      LOG_WARN("DASH download %u: ffmpeg failed (%d); retained tracks", d->id, status);
+  }
+#else
   if (spawn_ffmpeg_available() && reserve_track(merged)) {
     DownloadManagerConfig config;
     config_get(&config);
@@ -1205,16 +1252,40 @@ int dash_run_download(Download *d) {
                status);
   } else
     LOG_WARN("DASH download %u: ffmpeg unavailable; retained tracks", d->id);
+#endif
   if (dash_stopped(d)) {
     rc = -1;
     goto finish;
   }
   if (d->request && d->request->expected_sha256[0]) {
+#ifdef _WIN32
+    FileIdentity identity;
+    char path[IPC_MAX_PATH_LEN];
+    if (!media_asset_identity(stage, primary, &identity) ||
+        !media_stage_file_path(stage, primary, &identity, path, sizeof(path)) ||
+        engine_finalize_owned(path, 0, d->request->expected_sha256, &identity) != 0) {
+#else
     if (engine_finalize(primary, 0, d->request->expected_sha256) != 0) {
+#endif
       rc = -2;
       goto finish;
     }
   }
+#ifdef _WIN32
+  char desired[IPC_MAX_PATH_LEN], companion[IPC_MAX_PATH_LEN];
+  bool separate = !muxed && manifest.video.present && manifest.audio.present;
+  const char *suffix = manifest.video.present || muxed ? ".mp4" : ".m4a";
+  rc = -1;
+  if (!media_output_path(d->dest_path, suffix, desired, sizeof(desired)))
+    goto finish;
+  if (separate) {
+    int length = snprintf(companion, sizeof(companion), "%s.audio.m4a", desired);
+    if (length < 0 || (size_t)length >= sizeof(companion))
+      goto finish;
+  }
+  rc = media_publish_assets(d, stage, primary, desired,
+                             separate ? audio : NULL, separate ? companion : NULL);
+#else
   uint64_t total = vbytes + abytes;
   if (muxed) {
     struct stat st;
@@ -1281,9 +1352,13 @@ int dash_run_download(Download *d) {
       LOG_WARN("DASH download %u: could not remove original reservation",
                d->id);
   }
+#endif
 finish:
   free(buffer);
   dash_manifest_free(&manifest);
+#ifdef _WIN32
+  media_close_assets(d, stage, rc);
+#else
   close(reserved);
   flock(lock, LOCK_UN);
   close(lock);
@@ -1291,14 +1366,6 @@ finish:
     dash_discard_state(original);
   if (rc == -2)
     unlink(original);
+#endif
   return rc;
 }
-#else
-/* TODO(platform): secure DASH staging and publication require a Windows port.
- */
-int dash_run_download(struct Download *d) {
-  (void)d;
-  return -1;
-}
-void dash_discard_state(const char *destination) { (void)destination; }
-#endif

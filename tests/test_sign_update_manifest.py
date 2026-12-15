@@ -89,6 +89,14 @@ def main() -> None:
             "-sigfile",
             str(signature_path),
         )
+        digest_path.write_bytes(hashlib.sha256(
+            b"cdm-update-manifest-v1\n" + manifest_path.read_bytes()
+        ).digest())
+        signature_path.write_bytes(base64.b64decode(
+            manifest_path.with_suffix(".json.sig").read_bytes()
+        ))
+        openssl("pkeyutl", "-verify", "-pubin", "-inkey", str(public_key),
+                "-rawin", "-in", str(digest_path), "-sigfile", str(signature_path))
 
         # A manifest without assets must fail instead of producing a silent no-op.
         empty = directory / "empty.json"

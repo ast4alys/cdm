@@ -5,6 +5,9 @@
 #define ENGINE_WORKER_POOL_H
 
 #include "../platform/curl_client.h" // for RequestContext
+#ifdef _WIN32
+#include "../platform/file_io.h"
+#endif
 #include "segmenter.h"               // for Range, MAX_WORKERS
 
 #include <stdatomic.h>
@@ -63,6 +66,10 @@ void rebalance_pool_destroy(RebalancePool *pool);
 typedef struct {
   bool all_succeeded;
   bool range_invalidated; // A conditional range request received HTTP 200.
+  bool range_rejected; // The origin ignored the range or sent a mismatched header.
+  bool output_error;
+  bool disk_full;
+  bool checkpoint_failed;
   bool chunk_succeeded[MAX_WORKERS]; // per‑worker success flag
   uint64_t total_bytes_downloaded;
 } WorkerPoolResult;
@@ -92,7 +99,11 @@ typedef struct {
  */
 WorkerPoolResult
 worker_pool_run(const char *url, const Range *ranges, int n_workers,
-                const char *dest_path, _Atomic uint64_t *total_bytes_downloaded,
+                const char *dest_path,
+#ifdef _WIN32
+                const FileIdentity *identity,
+#endif
+                _Atomic uint64_t *total_bytes_downloaded,
                 _Atomic bool *cancel_flag, _Atomic bool *pause_flag,
                 _Atomic uint64_t **chunk_progress_slots,
                 uint64_t total_speed_limit_bps, const RequestContext *ctx_in,

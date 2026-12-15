@@ -50,6 +50,7 @@ ARCH_NAMES = {
     "universal": "universal",
 }
 FORMATS = (
+    ("-setup.exe", "setup"),
     (".pkg.tar.zst", "pacman"),
     (".tar.gz", "tarball"),
     (".tar.xz", "tarball"),
@@ -140,6 +141,8 @@ def validate(value: object, schema: dict, path: str = "$") -> list[str]:
         if isinstance(items, dict):
             for index, item in enumerate(value):
                 errors.extend(validate(item, items, f"{path}[{index}]"))
+    if "if" in schema and not validate(value, schema["if"], path):
+        errors.extend(validate(value, schema["then"], path))
     return errors
 
 
@@ -191,6 +194,8 @@ def describe_asset(path: Path, expected_version: str, base_url: str) -> dict:
     arch_raw = "-".join(parts[os_index + 1 :])
     if not arch_raw or arch_raw not in ARCH_NAMES:
         raise ManifestError(f"{path.name}: unsupported architecture {arch_raw!r}")
+    if asset_format == "setup" and path.name != f"cdm-{version}-windows-x86_64-setup.exe":
+        raise ManifestError(f"{path.name}: expected cdm-<version>-windows-x86_64-setup.exe")
 
     return {
         "os": OS_NAMES[parts[os_index]],

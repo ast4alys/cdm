@@ -6,13 +6,16 @@
 //! candidate that does not fit falls through to the next one.
 
 use std::env;
-use std::io;
+use std::io::{self, Read};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use super::Stream;
+use super::{STOP_POLL_MS, Stream, Transport, check_stop};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const SUN_PATH_MAX: usize = 108;
@@ -60,4 +63,35 @@ pub(crate) fn socket_path() -> io::Result<PathBuf> {
 
 fn path_fits_sun_path(path: &Path) -> bool {
     path.as_os_str().as_bytes().len() < SUN_PATH_MAX
+}
+
+impl Transport for UnixStream {
+    fn read_idle(&mut self, first: &mut [u8; 1], stop: &AtomicBool) -> io::Result<()> {
+        let mut readiness = libc::pollfd {
+            fd: self.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            check_stop(stop)?;
+            // The poll descriptor stays live for the call and has one entry.
+            match unsafe { libc::poll(&mut readiness, 1, STOP_POLL_MS as i32) } {
+                0 => {}
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+                _ => {
+                    check_stop(stop)?;
+                    return self.read_exact(first);
+                }
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
 }

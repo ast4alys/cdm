@@ -39,6 +39,7 @@ docs/ui/verification/
 /tmp/
 
 # Local task notes
+/.local-docs/
 AGENT_TASK.md
 AGENT_PROMPT.md
 PLAN.md

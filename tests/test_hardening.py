@@ -205,7 +205,21 @@ else:
     assert (destination / rc_manifest.name).read_bytes() == rc_manifest.read_bytes()
 
     stable_manifest = published / "update-stable.json"
-    manifest = json.loads(stable_manifest.read_bytes())
+    original = stable_manifest.read_bytes()
+    manifest = json.loads(original)
+    manifest["assets"][0]["signature"] = "A" * 86 + "=="
+    stable_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    missing_signature = preserve("rc", "0.4.2-rc1")
+    assert missing_signature.returncode != 0
+    assert "require a detached feed signature" in missing_signature.stderr
+    detached = stable_manifest.with_suffix(".json.sig")
+    detached.write_text("invalid", encoding="ascii")
+    assert preserve("rc", "0.4.2-rc1").returncode != 0
+    detached.write_text("A" * 86 + "==\n", encoding="ascii")
+    assert preserve("rc", "0.4.2-rc1").returncode == 0
+    assert (destination / detached.name).read_bytes() == detached.read_bytes()
+    detached.unlink()
+    manifest = json.loads(original)
     del manifest["assets"]
     stable_manifest.write_text(json.dumps(manifest), encoding="utf-8")
     assert preserve("rc", "0.4.2-rc1").returncode != 0

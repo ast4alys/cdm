@@ -1,53 +1,119 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!--
-  Per-user MSI definition for cdm (WiX v4+).
-
-  build-msi.ps1 substitutes Version, SourceDir, and MarkerSource. The package
-  installs under %LOCALAPPDATA%\Programs\cdm and writes
-  %LOCALAPPDATA%\cdm\install-source = "winget" so the updater reports the winget
-  channel instead of guessing from the executable path.
-
-  This definition is not built on Linux and has not been exercised by CI.
--->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="cdm"
            Manufacturer="Opu Hossain"
-           Version="$(var.Version)"
+           Version="$(var.MsiVersion)"
            UpgradeCode="991A46E0-96A6-4A68-A2BF-AD809F80D32A"
            Scope="perUser"
            Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of cdm is already installed." />
+    <!-- Install the new payload before removing the old product. Component
+         GUIDs and key paths are stable for files shared by both releases. -->
+    <MajorUpgrade Schedule="afterInstallExecute"
+                  DowngradeErrorMessage="A newer version of cdm is already installed." />
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
+    <Property Id="CDM_BUNDLE_ID" Secure="yes" />
+    <Property Id="CDM_ADD_TO_PATH" Secure="yes" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <MediaTemplate EmbedCab="yes" />
+    <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostInitialize" Sequence="execute"
+                 Condition="WIX_UPGRADE_DETECTED" />
+
+    <Binary Id="CdmLifecycle" SourceFile="$(var.LifecycleSource)" />
+    <CustomAction Id="CdmQuiesce" BinaryRef="CdmLifecycle" DllEntry="CdmQuiesce"
+                  Execute="immediate" Return="check" />
+    <CustomAction Id="CdmRollbackNotice" BinaryRef="CdmLifecycle" DllEntry="CdmRollbackNotice"
+                  Execute="rollback" Impersonate="yes" Return="ignore" />
+    <SetProperty Id="CdmCheckFiles" Value="[CdmInstallFolder]"
+                 After="InstallValidate" Sequence="execute" />
+    <CustomAction Id="CdmCheckFiles" BinaryRef="CdmLifecycle" DllEntry="CdmCheckFiles"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <SetProperty Id="CdmUninstallCommit" Value="[CdmInstallFolder]"
+                 After="InstallValidate" Sequence="execute"
+                 Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    <CustomAction Id="CdmUninstallCommit" BinaryRef="CdmLifecycle" DllEntry="CdmUninstallCommit"
+                  Execute="commit" Impersonate="yes" Return="ignore" />
+    <!-- Burn 4 uses the same authored version for upgrade ordering and ARP.
+         Publish the release string in ARP after the MSI commits. -->
+    <SetProperty Id="CdmPublishDisplayVersion" Value="[CDM_BUNDLE_ID]|$(var.ProductVersion)"
+                 After="InstallValidate" Sequence="execute"
+                 Condition='CDM_BUNDLE_ID AND NOT REMOVE~="ALL"' />
+    <CustomAction Id="CdmPublishDisplayVersion" BinaryRef="CdmLifecycle"
+                  DllEntry="CdmPublishDisplayVersion" Execute="commit"
+                  Impersonate="yes" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="CdmQuiesce" Before="InstallValidate"
+              Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CdmRollbackNotice" After="InstallInitialize"
+              Condition="CdmShutdownRequested" />
+      <!-- Also runs in the old product's nested removal, when it has these actions. -->
+      <Custom Action="CdmCheckFiles" Before="RemoveFiles" />
+      <Custom Action="CdmUninstallCommit" After="RemoveFiles"
+              Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="CdmPublishDisplayVersion" After="WriteRegistryValues"
+              Condition='CDM_BUNDLE_ID AND NOT REMOVE~="ALL"' />
+      <!-- Keep the old product registered throughout the fallible file
+           script. Publish the new registration after the related removal. -->
+      <RegisterProduct Sequence="6560" />
+      <PublishFeatures Sequence="6570" />
+      <PublishProduct Sequence="6580" />
+    </InstallExecuteSequence>
 
     <Feature Id="ProductFeature" Title="cdm" Level="1">
-      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="DesktopPayload" />
       <ComponentRef Id="InstallSourceMarker" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+      <ComponentRef Id="UserPath" />
     </Feature>
   </Package>
 
   <Fragment>
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="cdm" />
+        <Directory Id="CdmInstallFolder" Name="cdm">
+          <Directory Id="InstallShare" Name="share">
+            <Directory Id="InstallShareCdm" Name="cdm" />
+          </Directory>
+        </Directory>
       </Directory>
-      <Directory Id="CdmDataFolder" Name="cdm" />
     </StandardDirectory>
-  </Fragment>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+    <Icon Id="cdm.ico" SourceFile="$(var.IconSource)" />
 
-  <Fragment>
-    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
-      <Files Include="$(var.SourceDir)\**" />
-    </ComponentGroup>
-  </Fragment>
+    <Component Id="UserPath" Guid="DB7C044B-4CE6-4FC5-A249-E378230DEA4B"
+               Directory="CdmInstallFolder" Condition='CDM_ADD_TO_PATH = "1"'>
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="AddToPath"
+                     Type="integer" Value="1" KeyPath="yes" />
+      <Environment Id="CdmUserPath" Name="PATH" Action="set" Part="last"
+                   Value="[CdmInstallFolder]" System="no" Permanent="no" />
+    </Component>
 
-  <Fragment>
-    <DirectoryRef Id="CdmDataFolder">
-      <Component Id="InstallSourceMarker"
-                 Guid="5C8501BF-9758-42BD-9D95-5A8D92CB4B37">
-        <File Id="InstallSourceFile"
-              Name="install-source"
-              Source="$(var.MarkerSource)" />
-      </Component>
-    </DirectoryRef>
+    <Component Id="InstallSourceMarker" Guid="4BC8802F-F200-4B2F-99AA-EC34DE3FAEA8"
+               Directory="InstallShareCdm">
+      <File Id="InstallSourceFile" Name="install-source" Source="$(var.MarkerSource)" />
+      <RemoveFolder Id="RemoveInstallShareCdm" On="uninstall" />
+      <RemoveFolder Id="RemoveInstallShare" Directory="InstallShare" On="uninstall" />
+      <!-- Windows Installer removes Programs only when it is empty. -->
+      <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="InstallSourceMarker"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="StartMenuShortcut" Guid="1B65C9DF-2ACF-4D85-AC59-3B9F424DE197"
+               Directory="ProgramMenuFolder">
+      <Shortcut Id="StartCdm" Name="cdm" Target="[CdmInstallFolder]cdm-gui.exe"
+                WorkingDirectory="CdmInstallFolder" />
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="StartMenuShortcut"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="DesktopShortcut" Guid="ED909F01-CD39-4D17-AB2E-1B418FE316F3"
+               Directory="DesktopFolder">
+      <Shortcut Id="DesktopCdm" Name="cdm" Target="[CdmInstallFolder]cdm-gui.exe"
+                WorkingDirectory="CdmInstallFolder" Icon="cdm.ico" IconIndex="0" />
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="DesktopShortcut"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
   </Fragment>
 </Wix>

@@ -1,4 +1,4 @@
-//! Client for the cdm daemon's Unix-socket IPC protocol.
+//! Client for the cdm daemon's local IPC protocol.
 //!
 //! The wire format is defined by `src/platform/ipc_protocol.h` and
 //! `src/platform/ipc_socket.c`. It is deliberately a *local, same-ABI*
@@ -23,8 +23,8 @@
 //! # Version negotiation
 //!
 //! [`IpcClient::connect`] performs the `MSG_HELLO` exchange and remembers the
-//! daemon's [`PROTOCOL_VERSION`]. If HELLO fails (an old daemon closes the
-//! connection), it reconnects and assumes protocol v1, mirroring
+//! daemon's protocol version. On Unix, a failed HELLO can indicate an old
+//! daemon, so the client reconnects and assumes protocol v1, mirroring
 //! `ipc_client_connect_compatible()` in the C client. Higher-level requests
 //! select the newest message variant the daemon understands.
 //!
@@ -45,6 +45,7 @@ use serde_json::{Map, Value};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 /// Protocol version advertised by this client's build of the daemon.
@@ -1115,11 +1116,7 @@ pub fn decode_category_records(count: u32, bytes: &[u8]) -> Result<Vec<CategoryR
 // Socket location and client
 // ---------------------------------------------------------------------------
 
-/// Resolve the daemon socket using the same precedence as `get_socket_path()`:
-/// `$XDG_RUNTIME_DIR/cdm.sock`, then `$HOME/.local/share/cdm/ipc.sock`, then
-/// `/tmp/cdm_<uid>.sock`. A path that does not fit `sockaddr_un::sun_path`
-/// falls through to the next candidate. The per-target details live in
-/// [`transport`] so the protocol and UI stay platform-neutral.
+/// Resolve the local daemon endpoint using the platform's naming policy.
 pub fn socket_path() -> Result<PathBuf> {
     transport::socket_path().map_err(IpcError::Io)
 }
@@ -1130,6 +1127,7 @@ pub struct IpcClient {
     version: u16,
     path: PathBuf,
     timeout: Duration,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl IpcClient {
@@ -1140,20 +1138,24 @@ impl IpcClient {
 
     /// Connect with an explicit read/write timeout.
     pub fn connect_with_timeout(timeout: Duration) -> Result<Self> {
+        Self::connect_with_stop(timeout, None)
+    }
+
+    fn connect_with_stop(timeout: Duration, stop: Option<Arc<AtomicBool>>) -> Result<Self> {
         let path = socket_path()?;
-        let (stream, version) = open_and_negotiate(&path, timeout)?;
+        let (stream, version) = open_and_negotiate(&path, timeout, stop.clone())?;
         Ok(Self {
             stream,
             version,
             path,
             timeout,
+            stop,
         })
     }
 
-    /// Connect a blocking listener socket (no read timeout), matching the C
-    /// GUI's listener connection.
-    pub fn connect_listener() -> Result<Self> {
-        Self::connect_with_timeout(Duration::ZERO)
+    /// Bound negotiation and subscription I/O, then wait for events until stopped.
+    pub fn connect_listener_until(stop: Arc<AtomicBool>) -> Result<Self> {
+        Self::connect_with_stop(DEFAULT_TIMEOUT, Some(stop))
     }
 
     /// Protocol version reported by the daemon (`1` for pre-HELLO daemons).
@@ -1168,7 +1170,8 @@ impl IpcClient {
 
     /// Drop the current stream and perform a fresh HELLO negotiation.
     pub fn reconnect(&mut self) -> Result<()> {
-        let (stream, version) = open_and_negotiate(&self.path, self.timeout)?;
+        self.stream.invalidate();
+        let (stream, version) = open_and_negotiate(&self.path, self.timeout, self.stop.clone())?;
         self.stream = stream;
         self.version = version;
         Ok(())
@@ -1251,11 +1254,7 @@ impl IpcClient {
     /// Read the next event frame from a subscribed socket. This blocks until
     /// an event arrives or the daemon closes the connection.
     pub fn next_event(&mut self) -> Result<EventRead> {
-        let mut header_bytes = [0u8; 8];
-        self.stream.read_exact(&mut header_bytes)?;
-        let header = decode_header(&header_bytes)?;
-        let mut payload = vec![0u8; header.length as usize];
-        self.stream.read_exact(&mut payload)?;
+        let (header, payload) = self.read_event_frame()?;
         match decode_event(header, &payload)? {
             Some(event) => Ok(EventRead::Event(event)),
             None => Ok(EventRead::Ignored),
@@ -1456,7 +1455,29 @@ impl IpcClient {
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<()> {
+        self.stream.begin_frame();
         self.stream.write_all(frame).map_err(IpcError::Io)
+    }
+
+    fn read_event_frame(&mut self) -> Result<(MsgHeader, Vec<u8>)> {
+        let result = (|| {
+            let mut bytes = [0u8; 8];
+            if let Some(stop) = &self.stop {
+                let (first, remaining) = bytes.split_first_chunk_mut::<1>().unwrap();
+                self.stream.read_idle(first, stop)?;
+                self.stream.read_exact(remaining)?;
+            } else {
+                self.stream.read_exact(&mut bytes)?;
+            }
+            let header = decode_header(&bytes)?;
+            let mut payload = vec![0; header.length as usize];
+            self.stream.read_exact(&mut payload)?;
+            Ok((header, payload))
+        })();
+        if result.is_err() {
+            self.stream.invalidate();
+        }
+        result
     }
 
     /// Send an id-only command and read its one-byte `IpcResult`.
@@ -1480,23 +1501,45 @@ impl IpcClient {
     }
 }
 
-fn open_stream(path: &Path, timeout: Duration) -> Result<transport::Stream> {
-    transport::connect(path, timeout).map_err(IpcError::Io)
-}
-
-/// Connect and exchange `MSG_HELLO`. On failure, reconnect once and assume
-/// protocol v1, matching `ipc_client_connect_compatible()`.
-fn open_and_negotiate(path: &Path, timeout: Duration) -> Result<(transport::Stream, u16)> {
-    let mut stream = open_stream(path, timeout)?;
-    if stream.write_all(&encode_hello()).is_ok()
-        && let Ok(version) = read_u16(&mut stream)
+/// Connect and exchange `MSG_HELLO`. Unix supports pre-HELLO daemons.
+fn open_and_negotiate(
+    path: &Path,
+    timeout: Duration,
+    stop: Option<Arc<AtomicBool>>,
+) -> Result<(transport::Stream, u16)> {
+    let open = || match &stop {
+        Some(stop) => transport::connect_until(path, timeout, stop.clone()),
+        None => transport::connect(path, timeout),
+    };
+    let mut stream = open()?;
+    match stream
+        .write_all(&encode_hello())
+        .map_err(IpcError::Io)
+        .and_then(|()| read_u16(&mut stream))
     {
-        return Ok((stream, version));
+        Ok(0) => Err(IpcError::Protocol(
+            "invalid daemon protocol version 0".into(),
+        )),
+        Ok(version) if !transport::LEGACY_HELLO_FALLBACK && version != PROTOCOL_VERSION => {
+            Err(IpcError::Protocol(format!(
+                "daemon protocol is v{version}, expected v{PROTOCOL_VERSION}"
+            )))
+        }
+        Ok(version) => Ok((stream, version)),
+        Err(IpcError::Io(error))
+            if transport::LEGACY_HELLO_FALLBACK
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+        {
+            drop(stream);
+            Ok((open()?, 1))
+        }
+        Err(error) => Err(error),
     }
-
-    // An old daemon closes the connection instead of answering HELLO.
-    let stream = open_stream(path, timeout)?;
-    Ok((stream, 1))
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,6 +1983,7 @@ mod tests {
             version: 1,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         let rows = ipc.list_all().unwrap();
         assert_eq!(rows.len(), 1);
@@ -1974,6 +2018,7 @@ mod tests {
             version: 1,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         assert_eq!(ipc.pause(77).unwrap(), IpcResult::Ok);
         server_thread.join().unwrap();
@@ -1987,6 +2032,7 @@ mod tests {
             version: 3,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
 
         assert!(matches!(
@@ -2159,6 +2205,7 @@ mod tests {
             version: 2,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         match ipc.next_event().unwrap() {
             EventRead::Event(IpcEvent::ProgressV2(event)) => {
@@ -2200,6 +2247,7 @@ mod tests {
             version: 2,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         let details = ipc.get_details(7).unwrap().expect("details exist");
         assert_eq!(details.cookie, "session=abc");
@@ -2229,6 +2277,7 @@ mod tests {
             version: 2,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         assert_eq!(ipc.get_details(99).unwrap(), None);
         server_thread.join().unwrap();
@@ -2268,6 +2317,7 @@ mod tests {
             version: 18,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         let value = ipc.config_get().unwrap();
         assert_eq!(value["version"], 4);
@@ -2282,6 +2332,7 @@ mod tests {
             version: 17,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         match ipc.config_get() {
             Err(IpcError::Unsupported { required, .. }) => assert_eq!(required, 18),
@@ -2311,6 +2362,7 @@ mod tests {
             version: 18,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         match ipc.next_event().unwrap() {
             EventRead::Event(IpcEvent::ConfigChanged(value)) => {
@@ -2362,6 +2414,7 @@ mod tests {
             version: 19,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         let value = ipc.update_status().unwrap();
         assert_eq!(value["available"], false);
@@ -2373,6 +2426,7 @@ mod tests {
             version: 18,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         match old.update_status() {
             Err(IpcError::Unsupported { required, .. }) => assert_eq!(required, 19),
@@ -2402,6 +2456,7 @@ mod tests {
             version: 19,
             path: PathBuf::new(),
             timeout: Duration::from_secs(2),
+            stop: None,
         };
         match ipc.next_event().unwrap() {
             EventRead::Event(IpcEvent::UpdateAvailable(value)) => {

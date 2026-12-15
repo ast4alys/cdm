@@ -24,6 +24,7 @@ rsync -a \
   --exclude='.cache' \
   --exclude='PLAN.md' \
   --exclude='PROJECT_CONTEXT.md' \
+  --exclude='/.local-docs/' \
   --exclude='docs/agent-log.md' \
   --exclude='docs/agent-task-brief-template.md' \
   --exclude='docs/agent-task-queue.md' \

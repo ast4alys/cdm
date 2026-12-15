@@ -332,27 +332,30 @@ fn resolve_state_dir(
     match platform {
         Platform::Linux => {
             if let Some(xdg) = xdg_state {
-                Some(xdg.join("cdm"))
+                Some(join_platform(platform, xdg, "cdm"))
             } else {
-                home.map(|home| home.join(".local/state/cdm"))
+                home.map(|home| join_platform(platform, home, ".local/state/cdm"))
             }
         }
-        Platform::Macos => home.map(|home| home.join("Library/Logs/cdm")),
+        Platform::Macos => home.map(|home| join_platform(platform, home, "Library/Logs/cdm")),
         Platform::Windows => appdata.map(|appdata| join_platform(platform, appdata, "cdm")),
     }
 }
 
 /// Join with the separator of the target platform, so the shared path fixture
-/// can compare Windows rows on a Linux test host too.
+/// can compare rows for every platform on the same test host.
 fn join_platform(platform: Platform, base: &Path, suffix: &str) -> PathBuf {
-    if platform == Platform::Windows {
-        let mut value = base.as_os_str().to_string_lossy().into_owned();
-        value.push('\\');
-        value.push_str(suffix);
-        PathBuf::from(value)
-    } else {
-        base.join(suffix)
+    if platform == current_platform() {
+        return base.join(suffix);
     }
+    let mut value = base.as_os_str().to_os_string();
+    value.push(if platform == Platform::Windows {
+        "\\"
+    } else {
+        "/"
+    });
+    value.push(suffix);
+    PathBuf::from(value)
 }
 
 /// `Arc<Mutex<Sink>>` plus the stderr preference; shared by every event writer.
@@ -1013,9 +1016,8 @@ fn timestamp_utc(seconds: libc::time_t, millis: u32) -> String {
 fn timestamp_windows() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    use windows_sys::Win32::System::Time::{
-        GetTimeZoneInformation, TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_INFORMATION,
-    };
+    use windows_sys::Win32::System::SystemServices::TIME_ZONE_ID_DAYLIGHT;
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
     let mut now: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe {

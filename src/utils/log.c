@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+#include "../platform/file_io.h"
 #include "../platform/log_sink.h"
 #include "../platform/paths.h"
 #include "../platform/thread.h"
@@ -372,7 +373,7 @@ static LogLevel role_default_level(const char *role) {
 
 static bool role_default_stderr(const char *role) {
   if (role && strcmp(role, "daemon") == 0) {
-    return isatty(STDIN_FILENO) || getenv("CDM_FOREGROUND") != NULL;
+    return file_stdin_is_terminal() || getenv("CDM_FOREGROUND") != NULL;
   }
   return true;
 }
@@ -384,9 +385,7 @@ const char *log_default_path(const char *role, char *out, size_t out_size) {
   const char *name = role_file_name(role);
   if (!name)
     return out;
-  char directory[1024];
-  cdm_path_dir(CDM_PATH_STATE, directory, sizeof(directory));
-  snprintf(out, out_size, "%s/%s", directory, name);
+  cdm_path_state_file(name, out, out_size);
   return out;
 }
 
@@ -526,17 +525,7 @@ static void ensure_parent_directory(const char *path) {
 static FILE *open_log_file(const char *path) {
   ensure_parent_directory(path);
 #ifdef _WIN32
-  int fd = _open(path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY,
-                _S_IREAD | _S_IWRITE);
-  if (fd < 0)
-    return NULL;
-  FILE *file = _fdopen(fd, "a");
-  if (!file) {
-    int saved = errno;
-    _close(fd);
-    errno = saved;
-    return NULL;
-  }
+  FILE *file = file_fopen(path, "ab");
 #else
   int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
   if (fd < 0)
@@ -550,8 +539,14 @@ static FILE *open_log_file(const char *path) {
   }
   (void)fchmod(fd, 0600);
 #endif
-  if (file)
+  if (file) {
+#ifdef _WIN32
+    /* Keep log records visible immediately with the Windows CRT. */
+    setvbuf(file, NULL, _IONBF, 0);
+#else
     setvbuf(file, NULL, _IOLBF, 0);
+#endif
+  }
   return file;
 }
 
@@ -587,20 +582,20 @@ static bool rotate_locked(void) {
   bool rename_ok = true;
 
   if (target == 0) {
-    (void)remove(g_path);
+    (void)file_remove(g_path);
   } else {
     snprintf(to, sizeof(to), "%s.%u", g_path, target);
-    (void)remove(to);
+    (void)file_remove(to);
     for (unsigned i = target; i > 1; i--) {
       snprintf(from, sizeof(from), "%s.%u", g_path, i - 1);
       snprintf(to, sizeof(to), "%s.%u", g_path, i);
-      (void)remove(to);
-      if (rename(from, to) != 0 && errno != ENOENT)
+      (void)file_remove(to);
+      if (file_rename(from, to) != 0 && errno != ENOENT)
         rename_ok = false;
     }
     snprintf(to, sizeof(to), "%s.1", g_path);
-    (void)remove(to);
-    if (rename(g_path, to) != 0 && errno != ENOENT)
+    (void)file_remove(to);
+    if (file_rename(g_path, to) != 0 && errno != ENOENT)
       rename_ok = false;
   }
 
@@ -613,7 +608,7 @@ static bool rotate_locked(void) {
     /* Files above the current limit can be left over from a larger setting. */
     for (unsigned n = target + 1; n <= target + 64; n++) {
       snprintf(to, sizeof(to), "%s.%u", g_path, n);
-      if (remove(to) != 0)
+      if (file_remove(to) != 0)
         break;
     }
   }
@@ -621,6 +616,7 @@ static bool rotate_locked(void) {
   return rename_ok && g_file != NULL;
 }
 
+#ifndef _WIN32
 /**
  * Reopen the active file without rotating it. Used by SIGHUP so logrotate can
  * move the file. On failure the existing handle stays open.
@@ -640,6 +636,8 @@ static bool reopen_locked(void) {
   g_console = g_stderr_copy;
   return true;
 }
+
+#endif
 
 /* Record rendering ------------------------------------------------------- */
 

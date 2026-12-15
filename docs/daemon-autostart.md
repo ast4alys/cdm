@@ -1,5 +1,29 @@
 # Daemon startup at login
 
+## Windows
+
+Autostart is off by default. Run these commands from the installed directory
+as the Windows user who wants the daemon to start at sign-in.
+
+```powershell
+.\cdm.exe daemon status
+.\cdm.exe daemon enable
+.\cdm.exe daemon disable
+```
+
+`enable` verifies the `cdm-daemon` value it writes under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. The value contains
+the quoted absolute path to `cdm.exe` followed by `daemon`. Run `enable`
+again from the new location if you move the executable. Windows limits Run
+commands to 260 characters. [Windows Run registry keys](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys)
+
+`disable` removes the `cdm-daemon` value for future sign-ins. Use
+`cdm.exe daemon stop` to stop a running daemon. `status` shows the Run
+entry state and the serving daemon's PID when reachable. The daemon's
+per-user singleton remains in effect across Windows login sessions.
+
+## Linux packages and source installs
+
 The DEB, RPM, Arch, and system-wide source install put
 `cdm-daemon.desktop` in `/etc/xdg/autostart`. A graphical session that
 implements XDG autostart starts `cdm daemon` at the next login. This starts
@@ -78,11 +102,8 @@ The systemd backend manages only its user unit. Do not combine it with the
 system-wide `/etc/xdg/autostart` entry unless you accept that both login paths
 can attempt to start the singleton daemon.
 
-On macOS the same commands manage a per-user LaunchAgent
-(`~/Library/LaunchAgents/com.cdm.daemon.plist`). On Windows they write the
-per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\cdm-daemon`
-value. Those adapters live behind `src/platform/daemon_autostart.c`; Linux is
-the supported runtime and the only one covered by CTest.
+The macOS adapter uses a per-user LaunchAgent
+(`~/Library/LaunchAgents/com.cdm.daemon.plist`).
 
 ## Other sessions
 

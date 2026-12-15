@@ -32,7 +32,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 /* Internal helpers */
 
@@ -41,21 +43,16 @@ static bool g_data_dir_migrated = false;
 static bool g_daemon_log_migrated = false;
 static char g_daemon_log_path[1024] = {0};
 static char g_old_daemon_log_path[1024] = {0};
-/* Tray callbacks run on a separate GLib thread; the daemon loop owns actions. */
+/* The daemon loop owns actions requested by tray menu callbacks. */
 enum { TRAY_NONE, TRAY_PAUSE_ALL, TRAY_RESUME_ALL, TRAY_QUIT };
 static _Atomic int g_tray_request = TRAY_NONE;
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 /* Update checks are daemon-owned and run on a separate, low-priority thread so
  * a slow feed never blocks scheduler_tick(). */
 static _Atomic bool g_update_stop = false;
 static dm_thread_t g_update_thread;
 static bool g_update_thread_started = false;
-
-static int64_t monotonic_ms(void) {
-  struct timespec now = {0};
-  clock_gettime(CLOCK_MONOTONIC, &now);
-  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
 
 static void broadcast_update(const CdmUpdateResult *result, const char *json) {
   if (!result->available || !result->notify)
@@ -120,6 +117,7 @@ static void stop_update_thread(void) {
   (void)dm_thread_join(&g_update_thread, NULL);
   g_update_thread_started = false;
 }
+#endif
 
 static void request_tray_action(void *user_data) {
   atomic_store(&g_tray_request, (int)(intptr_t)user_data);
@@ -175,8 +173,27 @@ static void request_shutdown(int sig) {
   g_shutdown_requested = 1;
 }
 
-/** Create a directory if it doesn't already exist. */
-static void ensure_data_dir(const char *dir) { file_ensure_directory(dir); }
+#ifdef _WIN32
+static bool prepare_state_dirs(void) {
+  const struct {
+    CdmPathKind kind;
+    const char *name;
+  } directories[] = {
+      {CDM_PATH_STATE, "state"}, {CDM_PATH_CONFIG, "config"},
+      {CDM_PATH_DATA, "data"}, {CDM_PATH_CACHE, "cache"},
+  };
+  for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
+    char path[1024];
+    cdm_path_dir(directories[i].kind, path, sizeof(path));
+    if (cdm_path_create(path) != 0) {
+      fprintf(stderr, "cdm daemon: could not prepare %s directory: %s\n",
+              directories[i].name, path[0] ? path : "(unresolved path)");
+      return false;
+    }
+  }
+  return true;
+}
+#else
 
 /**
  * Return the daemon's data directory (normally ~/.local/share/cdm, or the
@@ -197,7 +214,7 @@ static const char *get_data_dir(void) {
           g_data_dir_migrated = true;
       }
     }
-    ensure_data_dir(path);
+    (void)file_ensure_directory(path);
   }
   return path;
 }
@@ -302,6 +319,7 @@ static bool migrate_daemon_log(const char *new_path) {
   unlink(old_path);
   return true;
 }
+#endif
 
 /** Stage 1: console-only bootstrap before any configuration is loaded. */
 static void init_logging_bootstrap(void) {
@@ -316,12 +334,14 @@ static void init_logging_bootstrap(void) {
  */
 static void init_daemon_logging(void) {
   log_default_path("daemon", g_daemon_log_path, sizeof(g_daemon_log_path));
+#ifndef _WIN32
   g_daemon_log_migrated = migrate_daemon_log(g_daemon_log_path);
   if (g_daemon_log_migrated)
     cdm_path_data_file("daemon.log", g_old_daemon_log_path,
                        sizeof(g_old_daemon_log_path));
+#endif
 
-  bool stderr_copy = isatty(STDIN_FILENO) || getenv("CDM_FOREGROUND") != NULL;
+  bool stderr_copy = file_stdin_is_terminal() || getenv("CDM_FOREGROUND") != NULL;
   LogConfig config = {.stderr_copy = stderr_copy};
   LogInitOptions options = {.role = "daemon", .config = &config};
   (void)log_init(&options);
@@ -331,15 +351,15 @@ static void init_daemon_logging(void) {
 
 int run_daemon(void) {
   init_logging_bootstrap();
-  int lock_fd = -1;
+  IpcDaemonLock lock_fd = IPC_INVALID_DAEMON_LOCK;
   int lock_result = ipc_daemon_lock_acquire(&lock_fd);
   if (lock_result == 1) {
-    pid_t existing_pid = 0;
+    IpcProcessId existing_pid = 0;
     int probe = ipc_server_get_pid(&existing_pid);
     LOG_DEBUG("Daemon lock is held; IPC probe result=%d", probe);
     if (probe == 1)
-      fprintf(stderr, "cdm daemon: already running (pid %ld)\n",
-              (long)existing_pid);
+      fprintf(stderr, "cdm daemon: already running (pid %lu)\n",
+              (unsigned long)existing_pid);
     else if (probe == 0)
       fprintf(stderr, "cdm daemon: already starting\n");
     else
@@ -353,36 +373,49 @@ int run_daemon(void) {
     return 1;
   }
 
-  pid_t existing_pid = 0;
+  IpcProcessId existing_pid = 0;
   int probe = ipc_server_get_pid(&existing_pid);
   if (probe == 1) {
-    fprintf(stderr, "cdm daemon: already running (pid %ld)\n",
-            (long)existing_pid);
-    close(lock_fd);
+    fprintf(stderr, "cdm daemon: already running (pid %lu)\n",
+            (unsigned long)existing_pid);
+    ipc_daemon_lock_release(lock_fd);
     return 1;
   }
   if (probe < 0) {
     LOG_DEBUG("Could not inspect the IPC listener: %s", strerror(errno));
     fprintf(stderr, "cdm daemon: could not inspect IPC listener: %s\n",
             strerror(errno));
-    close(lock_fd);
+    ipc_daemon_lock_release(lock_fd);
     return 1;
   }
 
+#ifdef _WIN32
+  if (!prepare_state_dirs()) {
+    log_close();
+    ipc_daemon_lock_release(lock_fd);
+    return 1;
+  }
+#else
   /* Resolve/migrate the data directory first so the old daemon.log, if any,
      is visible to the log migration below. */
   (void)get_data_dir();
+#endif
 
   /* Open the role log file before daemonize() redirects stderr. */
   init_daemon_logging();
 
   /* Daemonise if stdin is not a terminal. Service managers that supervise a
      foreground process set CDM_FOREGROUND=1 and keep the PID they launched. */
-  if (!isatty(STDIN_FILENO) && !getenv("CDM_FOREGROUND"))
+#ifndef _WIN32
+  if (!file_stdin_is_terminal() && !getenv("CDM_FOREGROUND"))
     daemonize();
+#endif
 
   config_init(NULL);
-  spawn_media_tools_init();
+  DownloadManagerConfig media_config;
+  config_get(&media_config);
+  spawn_media_tools_init_with_path(media_config.ffmpeg_path_configured
+                                      ? media_config.ffmpeg_path : NULL);
 
   if (g_daemon_log_migrated)
     LOG_INFO("Migrated daemon log from %s to %s", g_old_daemon_log_path,
@@ -394,7 +427,7 @@ int run_daemon(void) {
   /* Guard against multiple instances. */
   if (ipc_server_is_running()) {
     LOG_ERROR("Daemon is already running");
-    close(lock_fd);
+    ipc_daemon_lock_release(lock_fd);
     return 1;
   }
 
@@ -402,8 +435,13 @@ int run_daemon(void) {
   char db_path[1024];
   cdm_path_data_file("downloads.db", db_path, sizeof(db_path));
   if (db_init(db_path) != 0) {
+#ifdef _WIN32
+    if (!file_stdin_is_terminal() && !getenv("CDM_FOREGROUND"))
+      fprintf(stderr, "cdm daemon: Failed to initialize database at %s\n", db_path);
+#endif
     LOG_ERROR("Failed to initialize database at %s", db_path);
-    close(lock_fd);
+    log_close();
+    ipc_daemon_lock_release(lock_fd);
     return 1;
   }
 
@@ -418,10 +456,12 @@ int run_daemon(void) {
     LOG_ERROR("Failed to start IPC server");
     curl_global_cleanup();
     db_close();
-    close(lock_fd);
+    ipc_daemon_lock_release(lock_fd);
     return 1;
   }
+#ifndef CDM_WINDOWS_LIFECYCLE
   start_update_thread();
+#endif
 
   signal(SIGINT, request_shutdown);
   signal(SIGTERM, request_shutdown);
@@ -434,19 +474,21 @@ int run_daemon(void) {
     active_log = g_daemon_log_path;
   LOG_INFO("Daemon started, listening on socket, logging to %s", active_log);
 
+  bool tray_started = tray_init("folder-download") == 0;
+  if (tray_started) {
+    const TrayMenuItem items[] = {
+        {"Pause all", true, request_tray_action, (void *)(intptr_t)TRAY_PAUSE_ALL},
+        {"Resume all", true, request_tray_action, (void *)(intptr_t)TRAY_RESUME_ALL},
+        {"Quit", true, request_tray_action, (void *)(intptr_t)TRAY_QUIT},
+    };
+    tray_set_menu(items, sizeof(items) / sizeof(items[0]));
+  }
+
   /* Main event loop (tick ≈ 200 ms). */
   int iteration = 0;
-  bool tray_started = false;
-  while (!g_shutdown_requested) {
-    if (iteration == 0 && tray_init("folder-download") == 0) {
-      const TrayMenuItem items[] = {
-          {"Pause all", true, request_tray_action, (void *)(intptr_t)TRAY_PAUSE_ALL},
-          {"Resume all", true, request_tray_action, (void *)(intptr_t)TRAY_RESUME_ALL},
-          {"Quit", true, request_tray_action, (void *)(intptr_t)TRAY_QUIT},
-      };
-      tray_set_menu(items, sizeof(items) / sizeof(items[0]));
-      tray_started = true;
-    }
+  while (!g_shutdown_requested && !ipc_daemon_shutdown_requested()) {
+    if (tray_started)
+      tray_poll();
     int action = atomic_exchange(&g_tray_request, TRAY_NONE);
     if (action == TRAY_QUIT) {
       g_shutdown_requested = 1;
@@ -458,27 +500,30 @@ int run_daemon(void) {
       LOG_DEBUG("Daemon heartbeat: iter %d", iteration);
     iteration++;
 
-    int64_t next_tick = monotonic_ms() + 200;
+    int64_t next_tick = dm_monotonic_ms() + 200;
     scheduler_tick();
     scheduler_report_progress();
     bandwidth_tick();
-    int64_t remaining = next_tick - monotonic_ms();
+    int64_t remaining = next_tick - dm_monotonic_ms();
     do {
       ipc_server_poll(remaining > 0 ? (int)remaining : 0);
-      remaining = next_tick - monotonic_ms();
-    } while (remaining > 0 && !g_shutdown_requested);
+      remaining = next_tick - dm_monotonic_ms();
+    } while (remaining > 0 && !g_shutdown_requested &&
+             !ipc_daemon_shutdown_requested());
   }
 
   LOG_INFO("Received shutdown signal, cleaning up");
   if (tray_started)
     tray_shutdown();
+#ifndef CDM_WINDOWS_LIFECYCLE
   stop_update_thread();
+#endif
   ipc_server_stop();
   scheduler_shutdown();
   db_close();
   curl_global_cleanup();
   dm_notify_shutdown();
   log_close();
-  close(lock_fd);
+  ipc_daemon_lock_release(lock_fd);
   return 0;
 }

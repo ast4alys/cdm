@@ -9,14 +9,18 @@
 
 #include <ctype.h>
 #include <curl/curl.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#else
+#include <errno.h>
+#include <fcntl.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #define CDM_UPDATE_MAX_REDIRECTS 5
 #define CDM_UPDATE_CONNECT_TIMEOUT_SEC 5L
@@ -108,6 +112,23 @@ static bool parse_url(const char *url, ParsedUrl *out) {
 static bool host_is_loopback(const char *host) {
   return strcmp(host, "127.0.0.1") == 0 || strcmp(host, "localhost") == 0 ||
          strcmp(host, "[::1]") == 0;
+}
+
+static bool feed_redirect_allowed(const char *origin, const ParsedUrl *base,
+                                  const ParsedUrl *target) {
+  if (strcmp(base->host, target->host) == 0)
+    return true;
+#ifdef _WIN32
+  static const char release_prefix[] = "https://github.com/opu-hossain/cdm/releases/";
+  return strncmp(origin, release_prefix, sizeof(release_prefix) - 1) == 0 &&
+         strcmp(base->authority, "github.com") == 0 &&
+         strcmp(base->scheme, "https") == 0 &&
+         strcmp(target->authority, "release-assets.githubusercontent.com") == 0 &&
+         strcmp(target->scheme, "https") == 0;
+#else
+  (void)origin;
+  return false;
+#endif
 }
 
 bool cdm_update_url_allowed(const char *url) {
@@ -419,7 +440,7 @@ CdmUpdateFetchResult cdm_update_fetch(
         snprintf(error, error_size, "redirect target is not a valid URL");
         return CDM_UPDATE_FETCH_ERROR;
       }
-      if (strcmp(base.host, target.host) != 0) {
+      if (!feed_redirect_allowed(url, &base, &target)) {
         snprintf(error, error_size,
                  "redirect to a different host is not allowed");
         return CDM_UPDATE_FETCH_ERROR;
@@ -438,6 +459,7 @@ CdmUpdateFetchResult cdm_update_fetch(
 
 /* Asset download --------------------------------------------------------- */
 
+#ifndef _WIN32
 typedef struct {
   int fd;
   unsigned long long written;
@@ -720,3 +742,5 @@ CdmUpdateFetchResult cdm_update_download(
   }
   return outcome;
 }
+
+#endif /* !_WIN32 */

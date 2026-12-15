@@ -40,6 +40,12 @@ bool spawn_find_in_path(const char *name, char *buf, size_t buf_size);
  */
 int spawn_query_ipc_protocol(const char *path, int timeout_ms);
 
+#ifdef _WIN32
+/* Resolve the explicit absolute GUI override, or the sibling cdm-gui.exe. */
+bool spawn_find_gui(char *out, size_t size);
+int spawn_gui_detached(const char *path);
+#endif
+
 /**
  * Launch a fully detached daemon process.
  *
@@ -52,9 +58,14 @@ int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id);
 
 /* Cache the ffmpeg executable path once, before daemon workers start. */
 void spawn_media_tools_init(void);
+/* NULL discovers FFmpeg on PATH. An explicit value must be an absolute
+ * executable path. Pass an empty string to mark invalid configuration. */
+void spawn_media_tools_init_with_path(const char *configured_path);
 bool spawn_ffmpeg_available(void);
-/* Fixed argv, local input/output only; child is reaped on every path.
- * 0 success; -2 interrupted; -1 spawn failure; positive exit/timeout status. */
+#define SPAWN_FFMPEG_CLEANUP_FAILED (-3)
+/* Fixed argv, local input/output only.
+ * 0 success, -2 interrupted, -1 spawn failure, positive exit/timeout status.
+ * Windows returns SPAWN_FFMPEG_CLEANUP_FAILED if tree exit is unconfirmed. */
 int spawn_ffmpeg_remux(const char *input, const char *output,
                        const _Atomic bool *cancel, const _Atomic bool *pause,
                        int timeout_sec);
@@ -73,7 +84,8 @@ int spawn_scanner(const char *command, const char *scanner_args,
                   const char *file_path, const _Atomic bool *cancel,
                   const _Atomic bool *pause, int timeout_sec);
 
-/* Launch an explicitly enabled queue action without an implicit shell. */
+/* Launch an explicitly enabled queue action without an implicit shell.
+ * Returns 0 on success, a Win32 error code on Windows, or -1 on POSIX failure. */
 int spawn_post_action(const char *action, const char *argument);
 
 #ifdef __cplusplus

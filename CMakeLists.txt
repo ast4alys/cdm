@@ -19,7 +19,13 @@ set_property(CACHE DOWNLOADMGR_SANITIZER PROPERTY STRINGS "" address undefined t
 # with SOURCE_DATE_EPOCH this makes the compiled binaries byte-reproducible;
 # package archives still depend on their packager's deterministic mode.
 if(DOWNLOADMGR_REPRODUCIBLE_BUILD)
-    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        add_compile_options(
+            "/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
+            "/clang:-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=."
+            "/clang:-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=.")
+        add_link_options("/Brepro")
+    elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
         add_compile_options(
             "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
             "-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=."
@@ -75,6 +81,38 @@ include(CTest)
 set(FETCHCONTENT_QUIET OFF)
 
 include(FetchContent)
+
+option(DOWNLOADMGR_FOUNDATION_ONLY "Build portable components and their tests" ${WIN32})
+set(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX "" CACHE STRING
+    "Ed25519 public key (64 hex chars) used to verify update signatures")
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT DOWNLOADMGR_FOUNDATION_ONLY)
+    # Run before any install rule, including the Rust GUI install.
+    install(CODE "
+        if(NOT EXISTS \"$<TARGET_FILE:cdm>\")
+            message(FATAL_ERROR \"Build cdm before installing it.\")
+        endif()
+    ")
+    set(CDM_STOP_DAEMON_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stop-installed-daemon.py")
+    configure_file(cmake/StopInstalledDaemon.cmake.in
+                   StopInstalledDaemon.cmake @ONLY)
+    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/StopInstalledDaemon.cmake")
+endif()
+
+# Vendor (third‑party) static library
+add_library(cdm_vendor STATIC
+    src/vendor/cJSON.c
+    src/vendor/tomlc17.c
+)
+target_include_directories(cdm_vendor PUBLIC src/vendor)
+
+include(cmake/ClientAssets.cmake)
+
+# Windows shares the foundation dependencies and fixtures with its lifecycle build.
+if(WIN32 OR DOWNLOADMGR_FOUNDATION_ONLY)
+    include(cmake/Foundation.cmake)
+    return()
+endif()
 
 # System dependencies (pkg-config)
 find_package(PkgConfig REQUIRED)
@@ -144,13 +182,6 @@ add_library(cdm_sqlite INTERFACE)
 target_include_directories(cdm_sqlite INTERFACE ${SQLite3_INCLUDE_DIRS})
 target_link_libraries(cdm_sqlite INTERFACE ${SQLite3_LIBRARIES})
 
-# Vendor (third‑party) static library
-add_library(cdm_vendor STATIC
-    src/vendor/cJSON.c
-    src/vendor/tomlc17.c
-)
-target_include_directories(cdm_vendor PUBLIC src/vendor)
-
 # Project source groups
 set(PLATFORM_SOURCES
     src/platform/bandwidth.c
@@ -159,6 +190,7 @@ set(PLATFORM_SOURCES
     src/platform/diskspace.c
     src/platform/file_io.c
     src/platform/install_source.c
+    src/platform/ipc_framing.c
     src/platform/ipc_socket.c
     src/platform/log_sink.c
     src/platform/open_path.c
@@ -174,9 +206,11 @@ set(PLATFORM_SOURCES
 # versioned-directory + symlink adapter; macOS adds app-bundle swapping and
 # Windows uses Win32 rename/symlink primitives.
 if(WIN32)
-    list(APPEND PLATFORM_SOURCES src/platform/update_windows.c)
+    list(APPEND PLATFORM_SOURCES src/platform/ipc_transport_windows.c
+         src/platform/update_windows.c)
 else()
-    list(APPEND PLATFORM_SOURCES src/platform/update_posix.c)
+    list(APPEND PLATFORM_SOURCES src/platform/ipc_transport_unix.c
+         src/platform/update_posix.c)
     if(APPLE)
         list(APPEND PLATFORM_SOURCES src/platform/update_macos.c)
     endif()
@@ -223,6 +257,7 @@ set(UPDATE_SOURCES
     src/update/policy.c
     src/update/state.c
     src/update/apply.c
+    src/update/signature.c
     src/update/service.c
     src/update/helper.c
 )
@@ -241,8 +276,6 @@ downloadmgr_enable_sanitizer(downloadmgr_core)
 
 # Optional Ed25519 public key (64 hex characters) for signed update manifests.
 # Release builds set this so `cdm update download` can verify asset signatures.
-set(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX "" CACHE STRING
-    "Ed25519 public key (64 hex chars) used to verify update signatures")
 if(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX)
     target_compile_definitions(downloadmgr_core PRIVATE
         CDM_UPDATE_PUBLIC_KEY_HEX="${DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX}")
@@ -287,7 +320,7 @@ endif()
 
 if(WIN32)
     target_link_libraries(downloadmgr_core PUBLIC
-        ws2_32 comdlg32 ole32 shell32 advapi32)
+        ws2_32 comdlg32 ole32 shell32 advapi32 bcrypt)
 elseif(UNIX)
     target_link_libraries(downloadmgr_core PUBLIC pthread)
 endif()
@@ -315,42 +348,6 @@ target_include_directories(cdm PRIVATE
 
 target_link_libraries(cdm PRIVATE downloadmgr_core)
 
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Run before any install rule, including the Rust GUI install.
-    install(CODE "
-        if(NOT EXISTS \"$<TARGET_FILE:cdm>\")
-            message(FATAL_ERROR \"Build cdm before installing it.\")
-        endif()
-    ")
-    set(CDM_STOP_DAEMON_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stop-installed-daemon.py")
-    configure_file(cmake/StopInstalledDaemon.cmake.in
-                   StopInstalledDaemon.cmake @ONLY)
-    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/StopInstalledDaemon.cmake")
-endif()
-
-# Rust/GPUI frontend. `cdm gui` execs a sibling `cdm-gui` binary; there is no
-# C desktop fallback. Keep this opt-in so the daemon/CLI-only build still works
-# without a cargo toolchain, and install `cdm-gui` separately when disabled.
-option(DOWNLOADMGR_BUILD_RUST_GUI
-       "Build the Rust/GPUI frontend (cdm-gui) with cargo" OFF)
-if(DOWNLOADMGR_BUILD_RUST_GUI)
-    find_program(CARGO_EXECUTABLE cargo REQUIRED)
-    set(CDM_GUI_BINARY "${CMAKE_CURRENT_BINARY_DIR}/cdm-gui")
-    add_custom_target(cdm_gui ALL
-        COMMAND "${CMAKE_COMMAND}"
-                "-DCARGO_EXECUTABLE=${CARGO_EXECUTABLE}"
-                "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/Cargo.toml"
-                "-DSOURCE_BINARY=${CMAKE_CURRENT_SOURCE_DIR}/cdm-gui/target/release/cdm-gui"
-                "-DDESTINATION=${CDM_GUI_BINARY}"
-                "-DLOG_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildRustGui.cmake"
-        COMMENT "Building Rust/GPUI frontend (cdm-gui)"
-        VERBATIM
-    )
-    install(PROGRAMS "${CDM_GUI_BINARY}" DESTINATION ${CMAKE_INSTALL_BINDIR})
-endif()
-
 # Browser native host executable
 add_executable(cdm_native_host
     src/native_host/main_host.c
@@ -361,62 +358,6 @@ target_include_directories(cdm_native_host PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 target_link_libraries(cdm_native_host PRIVATE downloadmgr_core)
-
-add_custom_target(browser_extension_validate ALL
-    COMMAND "${CMAKE_COMMAND}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ValidateBrowserExtensions.cmake"
-    DEPENDS browser/chromium/manifest.json browser/chromium/service_worker.js
-            browser/firefox/manifest.json browser/firefox/background.js
-            browser/chromium/filters.js browser/firefox/filters.js
-            browser/chromium/options.js browser/firefox/options.js
-            browser/chromium/media_overlay.js browser/firefox/media_overlay.js
-            browser/chromium/youtube_probe.js browser/firefox/youtube_probe.js
-            browser/chromium/youtube_sabr_capture.js
-            browser/firefox/youtube_sabr_capture.js
-            browser/chromium/background.js browser/firefox/background.js
-            browser/chromium/media_manifest.js browser/firefox/media_manifest.js
-            browser/chromium/popup.html browser/firefox/popup.html
-            browser/chromium/popup.js browser/firefox/popup.js
-            browser/chromium/popup.css browser/firefox/popup.css
-    VERBATIM
-)
-
-set(_browser_bundle_dir "${CMAKE_CURRENT_BINARY_DIR}/browser")
-foreach(_browser IN ITEMS chromium firefox)
-    set(_browser_zip "${_browser_bundle_dir}/cdm-${_browser}.zip")
-    if(_browser STREQUAL "chromium")
-        set(_browser_script service_worker.js)
-    else()
-        set(_browser_script background.js)
-    endif()
-    add_custom_command(OUTPUT "${_browser_zip}"
-        COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BundleBrowserExtension.py"
-                "${CMAKE_CURRENT_SOURCE_DIR}/browser/${_browser}"
-                "${_browser_zip}"
-        DEPENDS browser/${_browser}/manifest.json
-                browser/${_browser}/${_browser_script}
-                browser/${_browser}/README.md
-                browser/${_browser}/options.html
-                browser/${_browser}/filters.js
-                browser/${_browser}/options.js
-                browser/${_browser}/media_overlay.js
-                browser/${_browser}/youtube_probe.js
-                browser/${_browser}/youtube_sabr_capture.js
-                browser/${_browser}/background.js
-                browser/${_browser}/media_manifest.js
-                browser/${_browser}/popup.html
-                browser/${_browser}/popup.js
-                browser/${_browser}/popup.css
-                cmake/BundleBrowserExtension.py
-        VERBATIM
-    )
-    list(APPEND _browser_bundles "${_browser_zip}")
-    install(DIRECTORY "browser/${_browser}"
-            DESTINATION "${CMAKE_INSTALL_DATADIR}/cdm/browser")
-endforeach()
-add_custom_target(browser_extension_bundle ALL DEPENDS ${_browser_bundles})
-add_dependencies(browser_extension_bundle browser_extension_validate)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

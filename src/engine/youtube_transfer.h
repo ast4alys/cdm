@@ -6,8 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "../platform/file_io.h"
 
-/* One bounded server response, backed by an unlinked temporary file. */
+/* One bounded server response, backed by private temporary storage. */
 typedef struct {
   FILE *file;
   const unsigned char *data;
@@ -25,7 +26,7 @@ bool youtube_response_map(YoutubeResponseFile *response);
 void youtube_response_close(YoutubeResponseFile *response);
 
 typedef struct {
-  int fd;
+  FileHandle file;
   uint32_t itag, first_segment, last_segment, end_segment;
   uint64_t end_ms, bytes;
   bool initialized, has_segment, has_end;

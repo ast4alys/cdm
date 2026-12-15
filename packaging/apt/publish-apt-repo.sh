@@ -101,7 +101,7 @@ mapfile -t architectures < <(
 for arch in "${architectures[@]}"; do
     binary_dir="$REPO_DIR/dists/$SUITE/$COMPONENT/binary-$arch"
     mkdir -p "$binary_dir"
-    apt-ftparchive packages "$REPO_DIR/pool/$COMPONENT" \
+    (cd "$REPO_DIR" && apt-ftparchive packages "pool/$COMPONENT") \
         | awk -v want="$arch" '
             BEGIN { RS = ""; ORS = "\n\n" }
             {

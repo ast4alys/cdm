@@ -60,6 +60,10 @@ int dm_thread_detach(dm_thread_t *thread) {
 }
 
 void dm_thread_sleep_ms(unsigned int ms) { Sleep((DWORD)ms); }
+int64_t dm_monotonic_ms(void) { return (int64_t)GetTickCount64(); }
+bool dm_local_time(time_t stamp, struct tm *out) {
+  return localtime_s(out, &stamp) == 0;
+}
 
 int dm_mutex_init(dm_mutex_t *mutex) {
   InitializeCriticalSection(&mutex->cs);
@@ -130,6 +134,16 @@ void dm_thread_sleep_ms(unsigned int ms) {
   ts.tv_sec = ms / 1000;
   ts.tv_nsec = (ms % 1000) * 1000000L;
   nanosleep(&ts, NULL);
+}
+
+int64_t dm_monotonic_ms(void) {
+  struct timespec now = {0};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+bool dm_local_time(time_t stamp, struct tm *out) {
+  return localtime_r(&stamp, out) != NULL;
 }
 
 int dm_thread_detach(dm_thread_t *thread) {

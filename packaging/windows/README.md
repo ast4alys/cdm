@@ -1,72 +1,198 @@
-# Windows packaging (Phase 6 groundwork)
+# Windows contributor guide
 
-Linux remains the supported runtime. This directory defines the per-user MSI
-and winget channel so the update manifest, install-source marker, and refusal
-policy match the Linux design when the Windows port lands. It requires Windows
-with WiX v4 and has not been exercised by CI.
+The Windows port targets Windows 11 x64 on local NTFS. The release candidate
+uses one offline per-user setup EXE. Run the commands below from the
+repository root in x64 PowerShell. Use the [VM test guide](../../docs/windows-testing.md)
+for interactive smoke tests and release acceptance.
 
-## Install classes
-
-| Channel | Marker | Updater |
-| --- | --- | --- |
-| Per-user MSI | `%LOCALAPPDATA%\cdm\install-source` = `winget` | `winget upgrade --id OpuHossain.cdm` |
-| Portable zip | `cdm.portable` beside `cdm.exe` | cdm replaces the versioned tree |
-| Unmarked | none | `unknown`; cdm refuses to self-update |
-
-The MSI marker is deliberately `winget` because winget is the supported upgrade
-channel. A manually installed MSI therefore reports the same guidance as a
-winget install; ship it through winget when possible.
-
-## Build
+If you are starting from a fresh checkout, clone the repository after
+installing Git for Windows.
 
 ```powershell
-dotnet tool install --global wix
-./build-msi.ps1 -Version 0.4.0 -SourceDir build\stage -Out dist
+git clone https://github.com/opu-hossain/cdm.git
+Set-Location cdm
 ```
 
-`build-msi.ps1` creates `cdm-<version>-windows-x86_64.msi` and signs it with
-`signtool` when `SIGNTOOL_CERT`, `SIGNTOOL_PASSWORD`, and
-`SIGNTOOL_TIMESTAMP_URL` are set. Authenticode-sign both the MSI and the
-executables before publishing.
+## Build prerequisites
 
-## winget
+- Visual Studio 2022 Build Tools with **Desktop development with C++**,
+  x64 MSVC 14.44, its x64 C++ Redistributable files, and Windows SDK
+  10.0.26100.0. Install LLVM with `clang-cl.exe` and `llvm-readobj.exe` on PATH.
+- CMake, Ninja, Git for Windows, Python 3, and Rust with cargo, rustfmt and
+  Clippy for `x86_64-pc-windows-msvc`. Node.js enables the browser JavaScript
+  tests. The managed update test also uses the OpenSSL CLI from Git for Windows.
+- For installer builds, install the .NET 6 SDK and WiX 4.0.6 with the extensions
+  listed below. [Package CI](../../.github/workflows/package-checks.yml) records
+  the CMake, Ninja, Python, Node, and Rust versions used in automated builds.
 
-`winget/OpuHossain.cdm*.yaml` is the three-file manifest set. Replace
-`@CDM_VERSION@`, `@CDM_RELEASE_DATE@`, `@CDM_SHA256_X64@`, and
-`@CDM_SHA256_ARM64@`, then validate and submit:
+In a fresh PowerShell, initialize the x64 build environment before configuring
+CMake. If execution policy blocks the repository scripts, start the shell
+with `powershell.exe -NoProfile -ExecutionPolicy Bypass` or
+`pwsh -NoProfile -ExecutionPolicy Bypass` for that process.
 
 ```powershell
-winget validate --manifest packaging/windows/winget
-winget install --manifest packaging/windows/winget
+. .\packaging\windows\enter-build-shell.ps1
+$env:VSCMD_ARG_TGT_ARCH
+(Get-Command rc.exe).Source
 ```
 
-The product code is the MSI UpgradeCode so winget can correlate upgrades.
-Update the `PackageVersion` and installer hashes on every release; do not reuse
-a version entry.
+Expect `x64` and an SDK path ending in `x64\rc.exe`. Use the same shell for
+CMake, Cargo, staging, and WiX. The initializer sets `GPUI_FXC_PATH` to the
+selected SDK's x64 shader compiler for CMake and direct Cargo builds.
 
-## Release assets
+Bootstrap the manifest's pinned vcpkg revision once. Run the bootstrap after
+selecting the x64 toolchain since the Visual Studio initializer can supply a
+different `VCPKG_ROOT`.
 
-Asset names must match `scripts/gen-update-manifest.py`:
-
-```text
-cdm-<version>-windows-x86_64.msi
-cdm-<version>-windows-x86_64.zip
-cdm-<version>-windows-aarch64.msi
-cdm-<version>-windows-aarch64.zip
+```powershell
+$env:VCPKG_ROOT = Join-Path $env:LOCALAPPDATA 'cdm-tools\vcpkg'
+$baseline = (Get-Content -Raw packaging/windows/vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+if (!(Test-Path "$env:VCPKG_ROOT\vcpkg.exe")) {
+    git init $env:VCPKG_ROOT
+    if ($LASTEXITCODE) { throw 'Could not create the vcpkg checkout.' }
+    git -C $env:VCPKG_ROOT fetch --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+    if ($LASTEXITCODE) { throw 'Could not fetch the vcpkg baseline.' }
+    git -C $env:VCPKG_ROOT checkout --detach FETCH_HEAD
+    if ($LASTEXITCODE) { throw 'Could not check out the vcpkg baseline.' }
+    & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+    if ($LASTEXITCODE) { throw 'Could not bootstrap vcpkg.' }
+}
+git -C $env:VCPKG_ROOT rev-parse HEAD
 ```
 
-The manifest core prefers the zip for self-update and reports winget for MSI
-installs.
+The printed revision should match the manifest baseline. When the baseline
+changes, fetch the new revision, check it out, and rerun bootstrap. Reassign
+`VCPKG_ROOT` after initializing each new PowerShell session.
 
-## Verification gate (native runner required)
+## Clean desktop build and tests
 
-1. Install the MSI as a standard user; confirm `%LOCALAPPDATA%\cdm\install-source`
-   is `winget` and `cdm update apply` refuses.
-2. Upgrade N-1 to N through winget; confirm the uninstall entry, startup
-   registration, and browser manifests survive.
-3. Uninstall; confirm no `%LOCALAPPDATA%\Programs\cdm`, marker, startup entry,
-   or native-host manifest remains.
-4. Apply a signed zip update from N-1 to N in a temp prefix; confirm the helper
-   waits for the daemon, swaps the version, and relaunches.
-5. Verify Authenticode on the MSI, `cdm.exe`, `cdm-gui.exe`, and
-   `cdm_native_host.exe`.
+Run the Windows tests from a test account with its cdm daemon stopped. Use a
+new `-B` directory when changing CMake toolchains, moving the checkout, or
+rebuilding without cached configuration. This also fixes stale x86 compiler
+settings that can cause `undefined symbol: mainCRTStartup` in an x64 build.
+CMake and Cargo can reuse their downloaded dependencies and compiler caches.
+
+The public RFC 8032 test key below enables the loopback managed update
+test. If Git is installed elsewhere, locate its `usr\bin\openssl.exe` and
+adjust the path.
+
+```powershell
+$env:PATH = "$env:PATH;$env:ProgramFiles\Git\usr\bin"
+$testKey = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+$testBuild = "build-windows-dev-$([guid]::NewGuid().ToString('n').Substring(0, 8))"
+cmake --preset windows-x64-desktop -B $testBuild "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
+cmake --build $testBuild --parallel
+ctest --test-dir $testBuild --output-on-failure
+python -B tests/test_ipc_protocol_sync.py "$testBuild\cdm-gui.exe"
+python -B tests/test_windows_stage_desktop.py
+python -B tests/test_windows_package_version.py
+$env:CDM_TEST_WINDOWS_BINARY = (Resolve-Path "$testBuild\cdm.exe").Path
+Push-Location cdm-gui
+try {
+    cargo fmt --check
+    cargo clippy --all-targets --locked -- -D warnings
+    cargo test --locked
+    cargo test --locked daemon::windows_tests:: -- --ignored --test-threads=1
+} finally {
+    Pop-Location
+}
+```
+
+Use the same `$testBuild` for incremental builds. The protocol check validates
+the built GUI's response against the daemon header.
+CTest writes `Testing\Temporary\LastTest.log` inside the selected build
+directory. If the CMake-driven Rust build fails, inspect `cargo-gui.log` and
+`cargo-gui.err` there.
+
+## Build and inspect the unsigned setup
+
+Install WiX and the matching Burn and registry-search extensions on each
+packaging machine. Open a new shell and reinitialize the x64 toolchain if the
+.NET global tool directory is missing from PATH.
+
+```powershell
+dotnet tool install --global wix --version 4.0.6
+wix extension add -g WixToolset.Bal.wixext/4.0.6
+wix extension add -g WixToolset.Util.wixext/4.0.6
+wix --version
+```
+
+Use a separate build directory with tests disabled and the test key cleared.
+Release builds supply the release verification key through the same option.
+Stop at any failed build or packaging command before proceeding.
+
+```powershell
+$packageBuild = "build-windows-package-$([guid]::NewGuid().ToString('n').Substring(0, 8))"
+cmake --preset windows-x64-desktop -B $packageBuild -DBUILD_TESTING=OFF -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=
+cmake --build $packageBuild --parallel
+.\packaging\windows\stage-desktop.ps1 -BuildDir $packageBuild -StageDir "$packageBuild\stage"
+.\packaging\windows\build-setup.ps1 -SourceDir "$packageBuild\stage" -Out "$packageBuild\setup"
+.\packaging\windows\check-setup.ps1 -Out "$packageBuild\setup"
+Get-ChildItem "$packageBuild\setup" -Filter '*-setup.exe'
+```
+
+Use `cdm-<version>-windows-x86_64-setup.exe` for installer testing. The setup
+includes its MSI and cabinet. Build intermediates are under `setup\internal`.
+Use the [VM test guide](../../docs/windows-testing.md) to verify the installed
+app, CLI, and browser handoff. Generated `build-windows-*` directories and
+`cdm-gui\target` are ignored by Git. Remove individual build directories once
+you have saved the setup EXE and any logs you need.
+
+## Install and use the test build
+
+In setup, open **Options** to choose **Add cdm to my PATH**. It starts off
+unchecked on a fresh install. The checkbox controls the current user's PATH,
+and later installers start with the installed choice. Open a new terminal
+after setup to run `cdm` from any directory.
+
+Choose **Browser setup** on the completion screen to load the installed
+extensions in Chrome, Edge, or Firefox. See the
+[Windows browser instructions](../../docs/browser-integration.md#register-on-windows).
+
+The installer installs the three sibling EXEs, runtime DLLs, browser ZIPs, and
+license notices under `%LOCALAPPDATA%\Programs\cdm`. It adds Start and desktop
+shortcuts and one Installed Apps entry named `cdm`. The entry shows the project
+version, such as `0.4.2-rc1`. Burn and MSI use the numeric version internally
+to order release candidates and stable upgrades. The installer and application
+icons use `resources/cdm.ico`, rasterized from the Linux icon in
+`resources/cdm.svg`. Run a newer setup EXE to upgrade in place.
+To install an older version, uninstall first through Installed Apps. User
+downloads, configuration, and the queue database persist after uninstall.
+Login startup is opt-in. Setup registers the native messaging host for the
+bundled extension copies. Load an extension in each browser profile that
+should use cdm.
+
+## Release signing and publication
+
+Use a dedicated x64 Windows runner with the labels `self-hosted`, `windows`,
+`x64`, and `cdm-windows-signing`. Match the Visual Studio and Windows SDK
+prerequisites above. Restrict runner access to trusted release workflows.
+Provision a trusted Authenticode code-signing certificate in
+`Cert:\CurrentUser\My` for the runner account, with access to its associated
+hardware-backed or managed signing key. In the protected `windows-signing`
+environment, set the secret `CDM_WINDOWS_SIGNING_THUMBPRINT` and the variable
+`CDM_WINDOWS_TIMESTAMP_URL` for the RFC 3161 endpoint. Configure required
+reviewers for `windows-signing` and `windows-qualification`. The existing
+`UPDATE_SIGNING_KEY` supplies the Ed25519 release feed key.
+
+1. Push the matching release tag from a commit on `main`, or dispatch
+   **Release** at that revision with both candidate inputs empty.
+2. Download `windows-signed-candidate` from the successful run. It also runs
+   the Linux regression workflow. Keep
+   `candidate.json` and `build.json` with the evidence. The signing job
+   timestamps and verifies the three first-party programs, the lifecycle DLL,
+   the MSI, the detached Burn engine, and the final setup before recording the
+   SHA-256. The MSI stays in the bundle.
+3. Run the [qualification matrix](../../docs/windows-testing.md#qualify-the-signed-candidate).
+   Retain installer logs, platform and browser details, and Linux test logs
+   with the completed qualification JSON.
+4. Dispatch **Release** again at the same tag or its exact commit. Supply that
+   run ID as `candidate_run` and the completed JSON as `qualification`.
+   Approve the qualification environment after reviewing the record and logs.
+   Publication verifies the candidate SHA-256 again, adds it to the Linux
+   release assets and checksums, and checks the signed feed against that file.
+   If the update signing key changes between steps 1 and 4, build and qualify
+   a new candidate so the installer trusts the key used for publication.
+
+References for [WiX Bundle signing](https://docs.firegiant.com/wix/tools/signing/)
+and [SignTool verification](https://learn.microsoft.com/windows/win32/seccrypto/using-signtool-to-verify-a-file-signature).

@@ -3,17 +3,17 @@
 
 #include "install_source.h"
 
-#include "spawn.h"
-
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
-#include <io.h>
-#define cdm_access _access
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "file_io_windows.h"
 #else
+#include "spawn.h"
 #include <unistd.h>
 #define cdm_access access
 #endif
@@ -67,6 +67,7 @@ static CdmInstallSource parse_marker(const char *value) {
   return CDM_INSTALL_SOURCE_UNKNOWN;
 }
 
+#ifndef _WIN32
 static CdmInstallSource read_marker(const char *path) {
   if (!path || !path[0])
     return CDM_INSTALL_SOURCE_UNKNOWN;
@@ -84,30 +85,11 @@ static CdmInstallSource read_marker(const char *path) {
  * Marker locations installed by packaging:
  *   Linux   /usr/share/cdm/install-source
  *   macOS   /Library/Application Support/cdm/install-source
- *   Windows %ProgramData%\cdm\install-source (or %LOCALAPPDATA%)
  * A per-user macOS install can also drop the marker under
  * ~/Library/Application Support/cdm/.
  */
 static CdmInstallSource read_default_marker(void) {
-#ifdef _WIN32
-  const char *program_data = getenv("ProgramData");
-  if (program_data && program_data[0]) {
-    char path[1200];
-    if (snprintf(path, sizeof(path), "%s\\cdm\\install-source",
-                 program_data) < (int)sizeof(path)) {
-      CdmInstallSource source = read_marker(path);
-      if (source != CDM_INSTALL_SOURCE_UNKNOWN)
-        return source;
-    }
-  }
-  const char *local = getenv("LOCALAPPDATA");
-  if (local && local[0]) {
-    char path[1200];
-    if (snprintf(path, sizeof(path), "%s\\cdm\\install-source", local) <
-        (int)sizeof(path))
-      return read_marker(path);
-  }
-#elif defined(__APPLE__)
+#ifdef __APPLE__
   CdmInstallSource source =
       read_marker("/Library/Application Support/cdm/install-source");
   if (source != CDM_INSTALL_SOURCE_UNKNOWN)
@@ -139,11 +121,7 @@ static char separator_for(const char *path) {
     return '\\';
   if (slash)
     return '/';
-#ifdef _WIN32
-  return '\\';
-#else
   return '/';
-#endif
 }
 
 static bool executable_directory(const char *exe_path, char *out,
@@ -263,7 +241,6 @@ CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
   if (source != CDM_INSTALL_SOURCE_UNKNOWN)
     return source;
 
-#ifndef _WIN32
   if (getenv("APPIMAGE") && getenv("APPIMAGE")[0])
     return CDM_INSTALL_SOURCE_APPIMAGE;
   if ((getenv("SNAP") && getenv("SNAP")[0]) ||
@@ -272,7 +249,6 @@ CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
   if ((getenv("FLATPAK_ID") && getenv("FLATPAK_ID")[0]) ||
       cdm_access("/.flatpak-info", F_OK) == 0)
     return CDM_INSTALL_SOURCE_FLATPAK;
-#endif
 
   if (portable_marker_exists(exe_path))
     return CDM_INSTALL_SOURCE_PORTABLE;
@@ -282,14 +258,55 @@ CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
     return CDM_INSTALL_SOURCE_APP_BUNDLE;
 #endif
 
-#ifdef _WIN32
-  /* An installer-managed Windows build always drops a marker; without one we
-   * cannot tell an MSI from an unpacked zip, so do not guess. */
-  return CDM_INSTALL_SOURCE_UNKNOWN;
-#else
   return CDM_INSTALL_SOURCE_SOURCE;
-#endif
 }
+#else
+static CdmInstallSource read_wide_marker(const wchar_t *path) {
+  FILE *file = _wfopen(path, L"rb");
+  if (!file)
+    return CDM_INSTALL_SOURCE_UNKNOWN;
+  char buffer[CDM_INSTALL_MARKER_MAX];
+  size_t size = fread(buffer, 1, sizeof(buffer), file);
+  bool valid = !ferror(file) && size < sizeof(buffer) && !memchr(buffer, '\0', size);
+  fclose(file);
+  if (!valid)
+    return CDM_INSTALL_SOURCE_UNKNOWN;
+  buffer[size] = '\0';
+  return parse_marker(buffer);
+}
+
+CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
+                                                const char *exe_path) {
+  if (marker_path) {
+    wchar_t *marker = file_wide_path(marker_path);
+    CdmInstallSource source = marker ? read_wide_marker(marker) : CDM_INSTALL_SOURCE_UNKNOWN;
+    free(marker);
+    return source;
+  }
+
+  wchar_t path[4096];
+  DWORD length = exe_path
+      ? (DWORD)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, exe_path, -1,
+                                   path, _countof(path))
+      : GetModuleFileNameW(NULL, path, _countof(path));
+  if (!length || length >= _countof(path))
+    return CDM_INSTALL_SOURCE_UNKNOWN;
+  wchar_t *name = wcsrchr(path, L'\\');
+  if (!name)
+    return CDM_INSTALL_SOURCE_UNKNOWN;
+  ++name;
+  size_t remaining = _countof(path) - (size_t)(name - path);
+  if (swprintf(name, remaining, L"share\\cdm\\install-source") >= 0 &&
+      read_wide_marker(path) == CDM_INSTALL_SOURCE_MSI)
+    return CDM_INSTALL_SOURCE_MSI;
+  if (swprintf(name, remaining, L"cdm.portable") >= 0) {
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+      return CDM_INSTALL_SOURCE_PORTABLE;
+  }
+  return CDM_INSTALL_SOURCE_UNKNOWN;
+}
+#endif
 
 CdmInstallSource cdm_install_source_detect(void) {
   return cdm_install_source_detect_from(NULL, NULL);
@@ -351,6 +368,10 @@ const char *cdm_install_source_update_command(CdmInstallSource source) {
   case CDM_INSTALL_SOURCE_SNAP:
     return "sudo snap refresh cdm";
   case CDM_INSTALL_SOURCE_MSI:
+#ifdef _WIN32
+    return "download and run the newer Windows x64 setup.exe from "
+           "https://github.com/opu-hossain/cdm/releases";
+#endif
   case CDM_INSTALL_SOURCE_WINGET:
     return "winget upgrade --id OpuHossain.cdm";
   case CDM_INSTALL_SOURCE_PKG:

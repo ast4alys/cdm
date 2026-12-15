@@ -1,30 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "youtube_transfer.h"
 #include "youtube_sabr.h"
-#include <errno.h>
-#include <fcntl.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 bool youtube_response_open(YoutubeResponseFile *response, const char *destination) {
   if (!response) return false;
   *response = (YoutubeResponseFile){0};
-  if (destination) {
-    char path[1100];
-    int count = snprintf(path, sizeof(path), "%s.cdm-response-XXXXXX", destination);
-    if (count < 0 || (size_t)count >= sizeof(path)) return false;
-    int fd = mkstemp(path);
-    if (fd < 0) return false;
-    if (unlink(path) != 0) { close(fd); return false; }
-    response->file = fdopen(fd, "w+b");
-    if (!response->file) close(fd);
-  } else response->file = tmpfile();
-  if (response->file && fcntl(fileno(response->file), F_SETFD, FD_CLOEXEC) == -1) {
-    fclose(response->file);
-    response->file = NULL;
-  }
+  response->file = file_open_scratch(destination);
   return response->file != NULL;
 }
 
@@ -66,18 +48,15 @@ bool youtube_response_append(YoutubeResponseFile *response, const void *data,
 }
 
 bool youtube_response_map(YoutubeResponseFile *response) {
-  if (!response || !response->file || !response->length || response->data ||
-      fflush(response->file) != 0) return false;
-  void *data = mmap(NULL, response->length, PROT_READ, MAP_PRIVATE,
-                    fileno(response->file), 0);
-  if (data == MAP_FAILED) return false;
-  response->data = data;
-  return true;
+  if (!response || !response->file || !response->length || response->data)
+    return false;
+  response->data = file_map_readonly(response->file, response->length);
+  return response->data != NULL;
 }
 
 void youtube_response_close(YoutubeResponseFile *response) {
   if (!response) return;
-  if (response->data) munmap((void *)response->data, response->length);
+  if (response->data) file_unmap_readonly(response->data, response->length);
   if (response->file) fclose(response->file);
   *response = (YoutubeResponseFile){0};
 }
@@ -88,17 +67,6 @@ typedef struct {
   uint32_t segment;
   bool active, skip, initialization;
 } Pending;
-
-static bool write_all(int fd, const unsigned char *data, size_t length) {
-  while (length) {
-    ssize_t count = write(fd, data, length);
-    if (count < 0 && errno == EINTR) continue;
-    if (count <= 0) return false;
-    data += count;
-    length -= (size_t)count;
-  }
-  return true;
-}
 
 static long double track_estimated_size(const YoutubeTrackState *track) {
   if (!track->has_end || !track->has_segment || !track->bytes ||
@@ -122,13 +90,23 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
                          const char *video_id, YoutubeTrackState *video,
                          YoutubeTrackState *audio, const char **error) {
   if (error) *error = "Invalid YouTube media response";
-  if (!data || !video_id || !video || !audio || video->fd < 0 || audio->fd < 0 ||
-      video->itag == audio->itag || !video->itag || !audio->itag) return false;
-  off_t video_start = lseek(video->fd, 0, SEEK_END);
-  off_t audio_start = lseek(audio->fd, 0, SEEK_END);
-  if (video_start < 0 || audio_start < 0) return false;
-  YoutubeTrackState saved_video = *video, saved_audio = *audio;
+  if (!data || !video_id || !video || !audio ||
+      video->file == INVALID_FILE_HANDLE || audio->file == INVALID_FILE_HANDLE ||
+      video->file == audio->file || video->itag == audio->itag ||
+      !video->itag || !audio->itag) return false;
+  uint64_t video_start, audio_start;
+  if (!file_handle_size(video->file, &video_start) ||
+      !file_handle_size(audio->file, &audio_start) ||
+      video_start > INT64_MAX || audio_start > INT64_MAX) {
+    if (error) *error = "Cannot read YouTube track offsets";
+    return false;
+  }
+  uint64_t video_offset = video_start, audio_offset = audio_start;
+  YoutubeTrackState saved_video, saved_audio;
+  memcpy(&saved_video, video, sizeof(saved_video));
+  memcpy(&saved_audio, audio, sizeof(saved_audio));
   Pending pending[256] = {0};
+  Pending *video_writer = NULL, *audio_writer = NULL;
   bool valid = true;
   for (size_t offset = 0; valid && offset < length;) {
     SabrPart part;
@@ -169,26 +147,39 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
       if (!track || (!header.is_initialization &&
                      (!header.end_ms ||
                       (track->has_segment ?
-                       header.segment_number > track->last_segment + 1 :
+                       (uint64_t)header.segment_number > (uint64_t)track->last_segment + 1 :
                        header.segment_number > 1)))) {
         if (error) *error = "YouTube returned an unexpected track or segment gap";
         valid = false; break;
       }
-      pending[header.header_id] = (Pending){
+      Pending *p = &pending[header.header_id];
+      *p = (Pending){
           .track = track, .expected = header.segment_length,
           .end_ms = header.end_ms, .segment = header.segment_number,
           .active = true, .initialization = header.is_initialization,
           .skip = header.is_initialization ? track->initialized :
                   track->has_segment && header.segment_number <= track->last_segment};
+      if (!p->skip) {
+        Pending **writer = track == video ? &video_writer : &audio_writer;
+        if (*writer) {
+          if (error) *error = "YouTube returned overlapping segments for one track";
+          valid = false;
+          break;
+        }
+        *writer = p;
+      }
     } else if (part.type == 21) {
       if (part.length < 1) { valid = false; break; }
       Pending *p = &pending[part.data[0]];
       size_t chunk = part.length - 1;
+      uint64_t *position = p->track == video ? &video_offset : &audio_offset;
       if (!p->active || (p->expected && chunk > p->expected - p->received) ||
-          (!p->skip && !write_all(p->track->fd, part.data + 1, chunk))) {
+          (!p->skip && (chunk > INT64_MAX - *position ||
+           (chunk && file_pwrite(p->track->file, part.data + 1, chunk, *position) != 0)))) {
         if (error) *error = "YouTube segment payload is invalid or cannot be written";
         valid = false; break;
       }
+      if (!p->skip) *position += chunk;
       p->received += chunk;
     } else if (part.type == 22) {
       if (part.length != 1) { valid = false; break; }
@@ -199,7 +190,13 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
         valid = false; break;
       }
       if (!p->skip) {
+        if (p->received > UINT64_MAX - p->track->bytes) {
+          valid = false;
+          break;
+        }
         p->track->bytes += p->received;
+        if (p->track == video) video_writer = NULL;
+        else audio_writer = NULL;
         if (p->initialization) p->track->initialized = true;
         else {
           if (!p->track->has_segment) p->track->first_segment = p->segment;
@@ -211,18 +208,18 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
       p->active = false;
     }
   }
-  for (size_t i = 0; i < 256; i++)
+  for (size_t i = 0; valid && i < 256; i++)
     if (pending[i].active) {
       if (error) *error = "YouTube response ended with an incomplete segment";
       valid = false;
     }
   if (!valid) {
-    ftruncate(video->fd, video_start);
-    ftruncate(audio->fd, audio_start);
-    lseek(video->fd, video_start, SEEK_SET);
-    lseek(audio->fd, audio_start, SEEK_SET);
-    *video = saved_video;
-    *audio = saved_audio;
+    bool video_restored = file_handle_resize(video->file, video_start);
+    bool audio_restored = file_handle_resize(audio->file, audio_start);
+    memcpy(video, &saved_video, sizeof(*video));
+    memcpy(audio, &saved_audio, sizeof(*audio));
+    if ((!video_restored || !audio_restored) && error)
+      *error = "Cannot roll back YouTube track files";
   }
   return valid;
 }

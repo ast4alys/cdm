@@ -10,7 +10,7 @@
 # verified before anything is extracted or installed.
 set -euo pipefail
 
-CDM_VERSION_DEFAULT="0.4.1-rc2"
+CDM_VERSION_DEFAULT="0.4.2-rc1"
 CDM_REPO_DEFAULT="https://github.com/opu-hossain/cdm"
 
 VERSION="${CDM_VERSION:-$CDM_VERSION_DEFAULT}"

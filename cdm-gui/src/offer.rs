@@ -1,5 +1,7 @@
 //! Pure state for the standalone browser-offer window.
 
+use std::path::Path;
+
 use crate::ipc::browser::{
     BrowserMediaInfo, BrowserMediaKind, BrowserOffer, BrowserProgress, MediaSelection, OfferTrack,
 };
@@ -148,15 +150,9 @@ impl OfferModel {
         self.phase == OfferPhase::Review && self.offer.offer_id != 0
     }
 
-    pub fn validate(&self) -> Result<String, &'static str> {
+    pub fn validate(&self) -> Result<String, String> {
         if !is_http_url(&self.offer.url) {
-            return Err("The download URL is not valid.");
-        }
-        if self.folder.is_empty() {
-            return Err("Choose a destination folder.");
-        }
-        if !filename_valid(&self.filename) {
-            return Err("Choose a valid filename.");
+            return Err("The download URL is not valid.".into());
         }
         join_path(&self.folder, &self.filename)
     }
@@ -173,7 +169,7 @@ impl OfferModel {
                         "The daemon rejected this offer. Check site exclusions and filters."
                     }
                     _ => {
-                        "The daemon could not reserve the destination or enqueue the download. Check the daemon log and destination permissions."
+                        "The daemon could not reserve the destination or enqueue the download. Choose an allowed download folder or check the daemon log."
                     }
                 }
                 .into(),
@@ -356,7 +352,8 @@ pub fn filename_valid(filename: &str) -> bool {
     !filename.is_empty()
         && filename != "."
         && filename != ".."
-        && !filename.contains(['/', '\\'])
+        && !filename.contains(['/', '\\', '\0'])
+        && Path::new(filename).file_name() == Some(filename.as_ref())
         && filename.len() < 512
 }
 
@@ -376,13 +373,19 @@ pub fn normalized_filename(filename: &str, kind: BrowserMediaKind) -> String {
     format!("{stem}{extension}")
 }
 
-pub fn join_path(folder: &str, filename: &str) -> Result<String, &'static str> {
-    let separator = if folder.ends_with('/') { "" } else { "/" };
-    let path = format!("{folder}{separator}{filename}");
-    if path.len() >= 1024 {
-        return Err("The destination path is too long.");
+pub fn join_path(folder: &str, filename: &str) -> Result<String, String> {
+    if folder.is_empty() {
+        return Err("Choose a destination folder.".into());
     }
-    Ok(path)
+    if !filename_valid(filename) {
+        return Err("Choose a valid filename.".into());
+    }
+    let folder = Path::new(folder);
+    crate::platform::validate_download_path(folder)?;
+    let path = folder.join(filename);
+    crate::platform::validate_download_path(&path)?;
+    // Both input strings already contain valid UTF-8.
+    Ok(path.to_string_lossy().into_owned())
 }
 
 pub fn track_choices(tracks: &[OfferTrack], default_label: Option<&str>) -> Vec<OfferTrack> {
@@ -414,7 +417,7 @@ mod tests {
             0,
             BrowserMediaKind::Hls,
             None,
-            "/tmp".into(),
+            crate::platform::test_download_directory().into(),
         )
     }
 
@@ -422,13 +425,21 @@ mod tests {
     fn validates_names_and_paths() {
         let mut model = model();
         assert_eq!(model.filename, "master.ts");
-        assert_eq!(model.validate().unwrap(), "/tmp/master.ts");
+        assert_eq!(
+            Path::new(&model.validate().unwrap()),
+            Path::new(&model.folder).join("master.ts")
+        );
         for invalid in ["", ".", "..", "a/b", "a\\b"] {
             model.filename = invalid.into();
             assert!(!filename_valid(invalid));
             assert!(model.validate().is_err());
         }
-        assert_eq!(join_path("/", "file").unwrap(), "/file");
+        let folder = Path::new(&model.folder);
+        let root = folder.ancestors().last().unwrap();
+        assert_eq!(
+            Path::new(&join_path(root.to_str().unwrap(), "file").unwrap()),
+            root.join("file")
+        );
     }
 
     #[test]

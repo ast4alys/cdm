@@ -1,5 +1,6 @@
 """Loopback-only DASH dispatch, retained-track persistence and merge smoke."""
 import http.server
+from contextlib import closing
 import os
 from pathlib import Path
 import shutil
@@ -10,7 +11,7 @@ import tempfile
 import threading
 
 
-def main(driver):
+def main(driver, tool_fixture=None):
     bodies = {"/video.mp4": b"synthetic-video", "/audio.m4a": b"synthetic-audio"}
     bodies["/main.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><SegmentList><SegmentURL media="video.mp4"/></SegmentList></Representation></AdaptationSet><AdaptationSet contentType="audio"><Representation bandwidth="20"><SegmentList><SegmentURL media="audio.m4a"/></SegmentList></Representation></AdaptationSet></Period></MPD>"""
     bodies["/live.mpd"] = b"""<MPD type="dynamic"><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><SegmentList><SegmentURL media="video.mp4"/></SegmentList></Representation></AdaptationSet></Period></MPD>"""
@@ -45,33 +46,35 @@ def main(driver):
     thread.start()
     try:
         with tempfile.TemporaryDirectory(prefix="cdm-dash-") as temp:
-            root = Path(temp)
+            root = Path(temp) / "m\u00e9dia"
+            root.mkdir()
             config = root / "config.toml"
             config.write_text("[downloads]\nmax_connections_per_download = 2\n[retry]\nmax_attempts = 0\n")
             def attempt(folder, path, control="dash", manifest="/main.mpd"):
                 folder.mkdir(exist_ok=True)
                 env = os.environ.copy()
                 env["PATH"] = path
+                env["CDM_FIXTURE_MODE"] = "partial"
                 env["DOWNLOADMGR_ROOT"] = str(root)
-                result = subprocess.run([driver, f"http://127.0.0.1:{server.server_port}{manifest}", str(folder / "output.mp4"), str(folder / "db.sqlite"), str(config), control], env=env, check=True, text=True, capture_output=True, timeout=30)
+                result = subprocess.run([driver, f"http://127.0.0.1:{server.server_port}{manifest}", str(folder / "output.mp4"), str(folder / "db.sqlite"), str(config), control], env=env, cwd=folder, check=True, text=True, capture_output=True, timeout=30)
                 return int(result.stdout.split()[0]), result.stderr
             def run(folder, path):
                 rc, error = attempt(folder, path)
                 assert rc == 0, error
-                with sqlite3.connect(folder / "db.sqlite") as db:
+                with closing(sqlite3.connect(folder / "db.sqlite")) as db:
                     row = db.execute("select dest_path, companion_path, total_size, status, media_kind from downloads").fetchone()
                 assert row[3:] == ("QUEUED", 2), row
                 return row
             missing = root / "missing"
             rc, _ = attempt(root / "live", "/definitely/missing", manifest="/live.mpd")
             assert rc == -9, "dynamic DASH must fail without scheduler retries"
-            with sqlite3.connect(root / "live" / "db.sqlite") as db:
+            with closing(sqlite3.connect(root / "live" / "db.sqlite")) as db:
                 assert "dynamic MPD" in db.execute(
                     "SELECT last_error FROM downloads").fetchone()[0]
             rc, _ = attempt(root / "denied", "/definitely/missing",
                             manifest="/denied.mpd")
             assert rc == -10
-            with sqlite3.connect(root / "denied" / "db.sqlite") as db:
+            with closing(sqlite3.connect(root / "denied" / "db.sqlite")) as db:
                 assert "HTTP 403" in db.execute(
                     "SELECT last_error FROM downloads").fetchone()[0]
             row = run(missing, "/definitely/missing")
@@ -79,13 +82,23 @@ def main(driver):
             assert Path(row[1]).read_bytes() == bodies["/audio.m4a"]
             assert row[2] == len(bodies["/video.mp4"]) + len(bodies["/audio.m4a"])
             assert not (missing / "output.mp4.dashparts").exists()
+            if os.name == "nt":
+                occupied = root / "occupied"
+                occupied.mkdir()
+                sentinel = occupied / "output.mp4.audio.m4a"
+                sentinel.write_bytes(b"unrelated companion")
+                row = run(occupied, "/definitely/missing")
+                assert Path(row[1]) != sentinel
+                assert Path(row[1]).read_bytes() == bodies["/audio.m4a"]
+                assert sentinel.read_bytes() == b"unrelated companion"
             # A completed video remains resumable while audio failed.
             partial = root / "partial"
             fail_audio = True
             before = counts.get("/video.mp4", 0)
             rc, _ = attempt(partial, "/definitely/missing")
             assert rc != 0
-            assert (partial / "output.mp4.dashparts/video.mp4.hlsstate").exists()
+            assert (any(partial.glob(".cdm-media-*/video.mp4.hlsstate")) if os.name == "nt"
+                    else (partial / "output.mp4.dashparts/video.mp4.hlsstate").exists())
             assert counts["/video.mp4"] == before + 1
             fail_audio = False
             row = run(partial, "/definitely/missing")
@@ -101,19 +114,25 @@ def main(driver):
                 else:
                     run(folder, "/definitely/missing")
             context = root / "context"
+            fail_audio = True
             rc, _ = attempt(context, "/definitely/missing", "dash-context")
-            assert rc == 0
-            with sqlite3.connect(context / "db.sqlite") as db:
+            fail_audio = False
+            assert rc != 0
+            with closing(sqlite3.connect(context / "db.sqlite")) as db:
                 assert db.execute("select cookie, requires_browser_context from downloads").fetchone() == ("", 1)
             before = counts["/main.mpd"]
             rc, _ = attempt(context, "/definitely/missing")
             assert rc == -5 and counts["/main.mpd"] == before
             tool = root / "tools"
             tool.mkdir()
-            (tool / "ffmpeg").write_text("#!/bin/sh\nexit 7\n")
-            (tool / "ffmpeg").chmod(0o700)
+            if os.name == "nt":
+                shutil.copyfile(tool_fixture, tool / "ffmpeg.exe")
+            else:
+                (tool / "ffmpeg").write_text("#!/bin/sh\nexit 7\n")
+                (tool / "ffmpeg").chmod(0o700)
             row = run(root / "failed-tool", str(tool))
             assert Path(row[0]).read_bytes() == bodies["/video.mp4"] and Path(row[1]).read_bytes() == bodies["/audio.m4a"]
+            assert not list((root / "failed-tool").glob(".cdm-media-*"))
             ffmpeg = shutil.which("ffmpeg")
             if ffmpeg:
                 v, a = root / "video.mp4", root / "audio.m4a"
@@ -124,6 +143,16 @@ def main(driver):
                 assert row[1] == ""
                 assert Path(row[0]).read_bytes()[4:8] == b"ftyp"
                 assert row[2] == Path(row[0]).stat().st_size
+                ffprobe = shutil.which("ffprobe")
+                if ffprobe:
+                    streams = subprocess.check_output(
+                        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
+                         "-of", "csv=p=0", row[0]], text=True, timeout=10,
+                    ).splitlines()
+                    assert sorted(streams) == ["audio", "video"], streams
+                row = run(root / "real-tracks-no-tool", "/definitely/missing")
+                assert Path(row[0]).read_bytes() == v.read_bytes()
+                assert Path(row[1]).read_bytes() == a.read_bytes()
             else:
                 print("SKIP real DASH merge: ffmpeg missing")
     finally:
@@ -133,4 +162,4 @@ def main(driver):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

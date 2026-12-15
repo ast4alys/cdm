@@ -29,5 +29,10 @@ bool youtube_sequence_url(const char *base, unsigned sequence,
 
 struct Download;
 int youtube_run_download(struct Download *download);
+#ifdef _WIN32
+struct RequestOptions;
+bool youtube_browser_offer_valid(const char *url, uint32_t itag,
+                                 const struct RequestOptions *request);
+#endif
 
 #endif

@@ -113,7 +113,7 @@ def main() -> None:
         assert (invalid.returncode, invalid.stdout, invalid.stderr) == (
             2,
             "",
-            "Usage: cdm daemon [enable|disable|status]\n",
+            "Usage: cdm daemon [enable|disable|status|stop|restart]\n",
         ), invalid
         print(
             f"unknown start: exit={invalid.returncode}, stdout={invalid.stdout!r}, stderr={invalid.stderr.rstrip()!r}"

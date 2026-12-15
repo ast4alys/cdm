@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="CDM is an open-source download manager with resumable transfers, download queues, browser handoff, and media capture.">
+  <meta name="theme-color" content="#13171c" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f7f8f9" media="(prefers-color-scheme: light)">
+  <meta property="og:title" content="CDM · Core Download Manager">
+  <meta property="og:description" content="A download manager for large files, browser media, and everything in your queue.">
+  <title>CDM — Core Download Manager</title>
+  <link rel="icon" href="assets/cdm.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="downloads.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap topbar">
+      <a class="brand" href="#main" aria-label="CDM home"><img src="assets/cdm.svg" alt="" width="34" height="34"><strong>cdm<span>.</span></strong></a>
+      <nav aria-label="Main navigation">
+        <a href="#features">Features</a>
+        <a href="#downloads">Downloads</a>
+        <a href="#roadmap">Roadmap</a>
+      </nav>
+      <a class="github" href="https://github.com/opu-hossain/cdm">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="title">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="signal"></span> OPEN SOURCE DOWNLOAD MANAGER</p>
+          <h1 id="title">Your downloads,<br> <em>in one place.</em></h1>
+          <p class="lede">Queue large files, capture browser media, and pick up interrupted transfers. Manage them all from the Linux desktop or your terminal.</p>
+          <div class="hero-actions">
+            <a class="button primary" id="primary-download" href="#downloads"><span class="download-icon" aria-hidden="true">↓</span><span id="primary-label">Download for Linux</span></a>
+            <a class="button secondary" href="#downloads">All packages <span aria-hidden="true">↘</span></a>
+          </div>
+          <div class="hero-meta" aria-live="polite">
+            <a id="release-version" href="https://github.com/opu-hossain/cdm/releases">GitHub Releases ↗</a>
+            <span id="platform-note">Linux · x86-64</span>
+          </div>
+        </div>
+
+        <figure class="preview">
+          <figcaption><span class="signal"></span> Linux desktop</figcaption>
+          <fieldset class="preview-modes">
+            <legend>Preview theme</legend>
+            <label><input type="radio" name="preview-theme" value="system" checked>System</label>
+            <label><input type="radio" name="preview-theme" value="light">Light</label>
+            <label><input type="radio" name="preview-theme" value="dark">Dark</label>
+          </fieldset>
+          <a class="screen light-screen" href="screens/cdm-light.png" aria-label="Open full-size light desktop screenshot">
+            <img src="screens/cdm-light.png" width="1047" height="1038" alt="CDM in light mode with the downloads sidebar, searchable history, and file status.">
+            <span>View full size ↗</span>
+          </a>
+          <a class="screen dark-screen" href="screens/cdm-dark.png" aria-label="Open full-size dark desktop screenshot">
+            <img src="screens/cdm-dark.png" width="1052" height="1046" alt="CDM in dark mode showing the download library, file types, and completion status.">
+            <span>View full size ↗</span>
+          </a>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section wrap" id="features" aria-labelledby="features-title">
+      <p class="eyebrow">FEATURES</p>
+      <h2 id="features-title">Inside the download manager.</h2>
+      <div class="feature-grid">
+        <article><span class="feature-icon" aria-hidden="true">⇩</span><h3>Resumable transfers</h3><p>Download over HTTP(S) in parallel segments when supported. Resume interrupted transfers with server validation and automatic retries.</p></article>
+        <article><span class="feature-icon" aria-hidden="true">▤</span><h3>Queues on your schedule</h3><p>Name and schedule queues, set completion actions, and route files into category folders. Search your download history later.</p></article>
+        <article><span class="feature-icon" aria-hidden="true">↗</span><h3>Browser handoff</h3><p>Send supported downloads from Chromium or Firefox to CDM with filters, context menus, and optional per-site session sharing.</p><a href="https://github.com/opu-hossain/cdm/blob/main/docs/browser-integration.md">Browser setup ↗</a></article>
+        <article><span class="feature-icon" aria-hidden="true">▷</span><h3>Video and audio capture</h3><p>Discover downloadable media in the browser, choose available YouTube resolutions, and save supported HLS and DASH streams.</p><a href="https://github.com/opu-hossain/cdm/blob/main/docs/media.md">Supported media ↗</a></article>
+        <article><span class="feature-icon" aria-hidden="true">&gt;_</span><h3>Desktop and terminal</h3><p>Add URLs in batches, watch live speed and ETA, or manage downloads from the CLI. Import and export settings and history as JSON.</p></article>
+        <article><span class="feature-icon" aria-hidden="true">≋</span><h3>Bandwidth and proxies</h3><p>Set speed limits and connect through HTTP or SOCKS5 proxies when your network requires them.</p></article>
+        <article><span class="feature-icon" aria-hidden="true">✓</span><h3>Verification and updates</h3><p>Check downloads with SHA-256 and use an optional external antivirus scanner. Portable and AppImage installs support updates and rollback.</p></article>
+        <article><span class="feature-icon" aria-hidden="true">◐</span><h3>Fits your desktop</h3><p>Choose a light, dark, or system theme. Enable notifications, tray controls, clipboard review, and on-demand or login daemon startup.</p></article>
+      </div>
+    </section>
+
+    <section class="download-band" id="downloads" aria-labelledby="downloads-title">
+      <div class="section wrap">
+        <p class="eyebrow">DOWNLOADS</p>
+        <h2 id="downloads-title">Get CDM.</h2>
+        <div class="download-layout">
+          <div class="packages">
+            <div class="package-heading"><h3>Linux packages</h3><span id="package-arch">x86-64</span></div>
+            <div class="package-row" data-package="appimage"><div><strong>AppImage</strong><small>Standalone application</small></div><a aria-label="Find AppImage on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="deb"><div><strong>Debian / Ubuntu</strong><small>DEB package</small></div><a aria-label="Find the DEB package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="rpm"><div><strong>Fedora / RHEL</strong><small>RPM package</small></div><a aria-label="Find the RPM package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="arch"><div><strong>Arch Linux</strong><small>Pacman package</small></div><a aria-label="Find the Arch package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="tar"><div><strong>Portable archive</strong><small>Compressed tarball</small></div><a aria-label="Find the portable archive on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-heading"><h3>Windows 11</h3><span>x64</span></div>
+            <div class="package-row"><div><strong>Offline setup</strong><small>Run a newer setup EXE to upgrade your installation.</small></div><a id="windows-setup" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+          </div>
+          <aside class="download-info" aria-label="Release information">
+            <div class="platforms"><h3>Platform support</h3><dl><div><dt>Linux</dt><dd class="available">Available</dd></div><div><dt>macOS</dt><dd>Planned</dd></div><div><dt>Windows</dt><dd id="windows-status">Pending release</dd></div></dl></div>
+            <p id="release-status" role="status">Packages are hosted on GitHub Releases.</p>
+            <div class="download-resources">
+              <a id="release-notes" href="https://github.com/opu-hossain/cdm/releases">Release notes ↗</a>
+              <a id="checksums" href="https://github.com/opu-hossain/cdm/releases">Checksums on GitHub ↗</a>
+              <a href="https://github.com/opu-hossain/cdm#install-a-release">Install guide ↗</a>
+              <a href="https://github.com/opu-hossain/cdm/releases">All releases ↗</a>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="section wrap" id="roadmap" aria-labelledby="roadmap-title">
+      <p class="eyebrow">ROADMAP</p>
+      <h2 id="roadmap-title">What’s next for CDM.</h2>
+      <div class="roadmap-grid">
+        <article><h3>Native macOS</h3><p>Adapt local IPC, daemon startup, filesystem and process utilities, and desktop integration for macOS.</p></article>
+        <article><h3>Browser extension stores</h3><p>Publish the Chromium and Firefox extensions through their browser stores.</p></article>
+      </div>
+      <a class="text-link" href="https://github.com/opu-hossain/cdm/blob/main/docs/platform-port.md">Read the platform port plan ↗</a>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <a class="brand" href="#main" aria-label="CDM home"><img src="assets/cdm.svg" alt="" width="28" height="28"><strong>cdm<span>.</span></strong></a>
+      <span>Core Download Manager</span>
+      <nav aria-label="Footer"><a href="https://github.com/opu-hossain/cdm">Source ↗</a><a href="https://github.com/opu-hossain/cdm/issues">Issues ↗</a><a href="https://github.com/opu-hossain/cdm/blob/main/LICENSE">MIT License ↗</a></nav>
+    </div>
+  </footer>
+</body>
+</html>

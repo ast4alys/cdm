@@ -14,14 +14,15 @@
 #include "../update/version.h"
 
 #include <ctype.h>
-#include <fcntl.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <threads.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 /* Marker written to config.toml when the proxy password lives in the
  * keyring. Keep it in sync with docs/config.md. */
@@ -70,6 +71,8 @@ static char g_ui_theme[8] = "system";
 /* Config reload writes and engine workers read under g_network_mutex. */
 static char g_scanner_command[1024];
 static char g_scanner_args[2048];
+static char g_ffmpeg_path[4096];
+static bool g_ffmpeg_path_configured;
 /* Logging settings are applied to the logger after the snapshot swap. */
 static char g_log_level[16] = CDM_CONFIG_LOG_LEVEL_DEFAULT;
 static char g_log_categories[1024] = CDM_CONFIG_LOG_CATEGORIES_DEFAULT;
@@ -121,13 +124,11 @@ static bool string_fits(const char *value, size_t capacity,
 
 static void default_download_dir(char *out, size_t out_size) {
 #ifdef _WIN32
-  const char *home = getenv("USERPROFILE");
-  const char sep = '\\';
+  cdm_path_windows_download_dir(out, out_size);
 #else
   const char *home = getenv("HOME");
-  const char sep = '/';
+  snprintf(out, out_size, "%s/Downloads", home ? home : ".");
 #endif
-  snprintf(out, out_size, "%s%cDownloads", home ? home : ".", sep);
   file_ensure_directory(out);
 }
 
@@ -176,9 +177,11 @@ static void get_config_path(char *out, size_t out_size) {
   cdm_path_config_file(out, out_size);
 }
 
+#ifndef CDM_WINDOWS_LIFECYCLE
 static void get_legacy_config_path(char *out, size_t out_size) {
   cdm_path_legacy_config_file(out, out_size);
 }
+#endif
 
 /* Helpers */
 
@@ -250,6 +253,9 @@ static bool default_dir_is_usable(const char *path) {
   if (!path || path[0] == '\0')
     return false;
 
+#ifdef _WIN32
+  return cdm_path_windows_download_dir_allowed(path);
+#else
   const char *home = getenv("HOME");
   if (!home || home[0] == '\0')
     return false;
@@ -268,6 +274,7 @@ static bool default_dir_is_usable(const char *path) {
     return false;
   free(resolved);
   return true;
+#endif
 }
 
 /* Public API */
@@ -355,6 +362,8 @@ static void apply_config(const char *path,
   copy_string(g_scanner_command, sizeof(g_scanner_command),
               config->scanner_command);
   copy_string(g_scanner_args, sizeof(g_scanner_args), config->scanner_args);
+  copy_string(g_ffmpeg_path, sizeof(g_ffmpeg_path), config->ffmpeg_path);
+  g_ffmpeg_path_configured = config->ffmpeg_path_configured;
   copy_string(g_log_level, sizeof(g_log_level), config->log_level);
   copy_string(g_log_categories, sizeof(g_log_categories),
               config->log_categories);
@@ -421,9 +430,17 @@ static ConfigReadResult config_read_file(const char *path,
   if (file_version)
     *file_version = 0;
 
-  FILE *fp = fopen(path, "r");
-  if (!fp)
+  FILE *fp = file_fopen(path, "r");
+  if (!fp) {
+#ifdef _WIN32
+    if (errno != ENOENT) {
+      if (error && error_size)
+        snprintf(error, error_size, "Could not open config: %s", strerror(errno));
+      return CONFIG_READ_INVALID;
+    }
+#endif
     return CONFIG_READ_MISSING;
+  }
 
   toml_result_t result = toml_parse_file(fp);
   fclose(fp);
@@ -507,6 +524,18 @@ static ConfigReadResult config_read_file(const char *path,
               sizeof(loaded->scanner_command));
   read_string(security, "scanner_args", loaded->scanner_args,
               sizeof(loaded->scanner_args));
+
+  toml_datum_t tools = toml_get(root, "tools");
+  if (tools.type == TOML_TABLE) {
+    toml_datum_t ffmpeg = toml_get(tools, "ffmpeg_path");
+    loaded->ffmpeg_path_configured = ffmpeg.type != TOML_UNKNOWN &&
+        (ffmpeg.type != TOML_STRING || ffmpeg.u.str.len != 0);
+    if (ffmpeg.type == TOML_STRING &&
+        (size_t)ffmpeg.u.str.len < sizeof(loaded->ffmpeg_path) &&
+        strlen(ffmpeg.u.str.ptr) == (size_t)ffmpeg.u.str.len) {
+      copy_string(loaded->ffmpeg_path, sizeof(loaded->ffmpeg_path), ffmpeg.u.str.ptr);
+    }
+  }
 
   toml_datum_t timeouts = toml_get(root, "timeouts");
   read_int(timeouts, "connect_sec", &loaded->connect_timeout_sec);
@@ -651,7 +680,9 @@ static void set_load_error(const char *error) {
 
 void config_init(const char *path) {
   char resolved_path[1024];
+#ifndef CDM_WINDOWS_LIFECYCLE
   const bool explicit_path = path != NULL;
+#endif
   if (!path) {
     get_config_path(resolved_path, sizeof(resolved_path));
     path = resolved_path;
@@ -664,6 +695,7 @@ void config_init(const char *path) {
   ConfigReadResult result =
       config_read_file(path, &loaded, directory, sizeof(directory), error,
                        sizeof(error), &file_version);
+#ifndef CDM_WINDOWS_LIFECYCLE
   bool migrated = false;
   if (result == CONFIG_READ_MISSING && !explicit_path) {
     char legacy[1024];
@@ -675,6 +707,8 @@ void config_init(const char *path) {
     }
   }
 
+#endif
+
   ensure_network_mutex();
   dm_mutex_lock(&g_network_mutex);
   const bool initialized = g_config_initialized;
@@ -684,12 +718,14 @@ void config_init(const char *path) {
     set_load_error("");
     apply_config(path, &loaded);
     LOG_INFO("Loaded config from %s", path);
+#ifndef CDM_WINDOWS_LIFECYCLE
     /* The writer migrates the parsed document and adds the version marker. */
     if (!explicit_path &&
         (migrated || file_version < CDM_CONFIG_SCHEMA_VERSION) &&
         write_config_atomic(&loaded, path))
       LOG_INFO("Migrated settings to %s (config_version %d)", path,
                CDM_CONFIG_SCHEMA_VERSION);
+#endif
     return;
   }
 
@@ -845,6 +881,8 @@ void config_get(DownloadManagerConfig *out) {
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
+  copy_string(out->ffmpeg_path, sizeof(out->ffmpeg_path), g_ffmpeg_path);
+  out->ffmpeg_path_configured = g_ffmpeg_path_configured;
   out->proxy_mode = g_proxy_mode;
   copy_string(out->proxy_url, sizeof(out->proxy_url), g_proxy_url);
   copy_string(out->proxy_username, sizeof(out->proxy_username),
@@ -901,6 +939,8 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
+  copy_string(out->ffmpeg_path, sizeof(out->ffmpeg_path), g_ffmpeg_path);
+  out->ffmpeg_path_configured = g_ffmpeg_path_configured;
   out->proxy_mode = g_proxy_mode;
   copy_string(out->proxy_url, sizeof(out->proxy_url), g_proxy_url);
   copy_string(out->proxy_username, sizeof(out->proxy_username),
@@ -1094,9 +1134,9 @@ static void migrate_document(cJSON *document, int from_version) {
  * A missing or unparseable file starts from an empty document.
  */
 static cJSON *read_existing_document(const char *path) {
-  FILE *fp = fopen(path, "r");
+  FILE *fp = file_fopen(path, "r");
   if (!fp)
-    return cJSON_CreateObject();
+    return errno == ENOENT ? cJSON_CreateObject() : NULL;
   toml_result_t result = toml_parse_file(fp);
   fclose(fp);
   if (!result.ok)
@@ -1140,16 +1180,22 @@ static void merge_known(cJSON *document, const cJSON *known) {
  * lose a password on a headless system; the file remains 0600. A value that
  * came from CDM_PROXY_PASSWORD is never persisted.
  */
-static bool persist_proxy_password(cJSON *known,
-                                   const DownloadManagerConfig *config) {
+typedef struct {
+  const DownloadManagerConfig *config;
+  cJSON *document;
+  char previous_password[256];
+  bool had_password;
+  bool keyring_changed;
+} ConfigWrite;
+
+static bool persist_proxy_password(cJSON *known, ConfigWrite *write) {
+  const DownloadManagerConfig *config = write->config;
   cJSON *proxy = cJSON_GetObjectItemCaseSensitive(known, "proxy");
   if (!cJSON_IsObject(proxy))
     return false;
 
   const char *stored = "";
-  if (config->proxy_password_cleared) {
-    (void)cdm_secret_erase(CDM_SECRET_PROXY_PASSWORD);
-  } else if (config->proxy_password[0] != '\0') {
+  if (!config->proxy_password_cleared && config->proxy_password[0] != '\0') {
     if (config->proxy_password_from_env) {
       /* An environment override must never migrate into the file. */
       stored = config->proxy_password_managed ? CDM_PROXY_PASSWORD_KEYRING : "";
@@ -1158,11 +1204,16 @@ static bool persist_proxy_password(cJSON *known,
       /* Already keyring-backed; avoid a needless keyring round trip. */
       stored = CDM_PROXY_PASSWORD_KEYRING;
     } else {
-      bool saved = cdm_secret_store(CDM_SECRET_PROXY_PASSWORD,
-                                    config->proxy_password) == 0;
-      stored = saved ? CDM_PROXY_PASSWORD_KEYRING : config->proxy_password;
+      int previous = cdm_secret_load(CDM_SECRET_PROXY_PASSWORD,
+                                     write->previous_password,
+                                     sizeof(write->previous_password));
+      write->had_password = previous == 0;
+      write->keyring_changed = previous >= 0 &&
+          cdm_secret_store(CDM_SECRET_PROXY_PASSWORD, config->proxy_password) == 0;
+      stored = write->keyring_changed ? CDM_PROXY_PASSWORD_KEYRING
+                                      : config->proxy_password;
     }
-  } else if (config->proxy_password_managed) {
+  } else if (!config->proxy_password_cleared && config->proxy_password_managed) {
     stored = CDM_PROXY_PASSWORD_KEYRING;
   }
 
@@ -1175,77 +1226,62 @@ static bool persist_proxy_password(cJSON *known,
   return cJSON_AddItemToObject(proxy, "password", value) != 0;
 }
 
-/**
- * Write config.toml through a same-directory temporary file, fsync, and
- * rename. A crash leaves either the old file or the new one, never a torn
- * file. The file is created 0600 because it can hold proxy credentials when
- * no keyring is available.
- */
+static bool write_config_document(FILE *file, void *context) {
+  ConfigWrite *write = context;
+  cJSON *known = config_json_object(write->config, true);
+  bool ok = known && persist_proxy_password(known, write);
+  if (ok) {
+    merge_known(write->document, known);
+    ok = config_json_write_toml(file, write->document);
+  }
+  cJSON_Delete(known);
+  return ok;
+}
+
+/** Publish config.toml through a flushed, same-directory temporary file. */
 static bool write_config_atomic(const DownloadManagerConfig *config,
                                 const char *path) {
   char directory[1024];
   snprintf(directory, sizeof(directory), "%s", path);
   char *slash = strrchr(directory, '/');
+#ifdef _WIN32
+  char *backslash = strrchr(directory, '\\');
+  if (backslash && (!slash || backslash > slash))
+    slash = backslash;
+  if (slash == directory + 2 && directory[1] == ':')
+    ++slash; /* Keep the separator in a drive root. */
+#endif
   if (!slash)
     return false;
   *slash = '\0';
   if (cdm_path_create(directory) != 0)
     return false;
 
-  char temporary[1200];
-  int written = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
-  if (written < 0 || (size_t)written >= sizeof(temporary))
-    return false;
-
-  int fd = mkstemp(temporary);
-  if (fd < 0)
-    return false;
-  (void)fchmod(fd, S_IRUSR | S_IWUSR);
-
-  FILE *fp = fdopen(fd, "w");
-  if (!fp) {
-    close(fd);
-    unlink(temporary);
-    return false;
-  }
-
   cJSON *document = read_existing_document(path);
-  cJSON *known = config_json_object(config, true);
-  bool ok = document && known && persist_proxy_password(known, config);
-  if (ok) {
-    int from_version = document_version(document);
-    if (from_version > CDM_CONFIG_SCHEMA_VERSION) {
-      /* Never downgrade a file written by a newer build. */
-      ok = false;
-    } else {
-      migrate_document(document, from_version);
-      merge_known(document, known);
-    }
-  }
-
-  if (ok && !config_json_write_toml(fp, document))
-    ok = false;
-  cJSON_Delete(known);
-  cJSON_Delete(document);
-  if (ok && fflush(fp) != 0)
-    ok = false;
-  if (ok && fsync(fileno(fp)) != 0)
-    ok = false;
-  if (fclose(fp) != 0)
-    ok = false;
-  if (ok && rename(temporary, path) != 0)
-    ok = false;
-  if (!ok) {
-    unlink(temporary);
+  if (!document)
     return false;
+  int from_version = document_version(document);
+  bool ok = from_version <= CDM_CONFIG_SCHEMA_VERSION;
+  ConfigWrite write = {.config = config, .document = document};
+  if (ok) {
+    migrate_document(document, from_version);
+    ok = file_write_replace_stream(path, write_config_document, &write);
   }
-
-  int dirfd = open(directory, O_RDONLY);
-  if (dirfd >= 0) {
-    (void)fsync(dirfd);
-    close(dirfd);
+  cJSON_Delete(document);
+  if (ok && config->proxy_password_cleared)
+    (void)cdm_secret_erase(CDM_SECRET_PROXY_PASSWORD);
+  if (!ok && write.keyring_changed) {
+    int restored = write.had_password
+                       ? cdm_secret_store(CDM_SECRET_PROXY_PASSWORD,
+                                          write.previous_password)
+                       : cdm_secret_erase(CDM_SECRET_PROXY_PASSWORD);
+    if (restored != 0)
+      LOG_ERROR("Could not restore the proxy credential after a failed save");
   }
-  return true;
+  volatile char *previous = write.previous_password;
+  for (size_t i = 0; i < sizeof(write.previous_password); ++i)
+    previous[i] = 0;
+  return ok;
 }
 
 bool config_save(const DownloadManagerConfig *config) {

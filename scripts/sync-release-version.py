@@ -95,6 +95,7 @@ def bump(kind, requested=None):
     original = {name: (ROOT / name).read_text(encoding="utf-8") for name in FILES}
     current = version_service.load_release(ROOT / ".release.toml")
     new = next_release(kind, current, requested)
+    msi_version = new.windows_msi
 
     updated = dict(original)
     updated[".release.toml"] = version_service.update_release_text(
@@ -232,7 +233,7 @@ def bump(kind, requested=None):
     finally:
         for temporary, _ in pending:
             temporary.unlink(missing_ok=True)
-    print(f"release version: {new.product} (package {new.package})")
+    print(f"release version: {new.product} (package {new.package}, Windows MSI {msi_version})")
 
 
 if __name__ == "__main__":

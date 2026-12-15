@@ -150,16 +150,26 @@ A general type 34 subscriber gets **type 33 then type 6** on each status broadca
 
 ### Browser context extension (protocol v8)
 
-Type 56 (`MSG_BROWSER_OFFER_V2`) uses the type 12 JSON keys plus optional
-`cookie` (4096 UTF-8 bytes), `user_agent` (256), and `referer` (2048). Header
-values reject NUL/CR/LF and invalid UTF-8; the total request remains capped at
-16384 bytes. Its reply remains raw `IpcBrowserOffer`, with empty `referrer`.
+Type 56 (`MSG_BROWSER_OFFER_V2`) accepts the type 12 JSON keys and optional
+context fields `cookie`, `user_agent`, `referer`, `origin`, `accept`, and
+`authorization`. Cookie, User-Agent, and Referer are limited to 4096, 256,
+and 2048 bytes respectively. The three extra headers share a 4095-byte limit
+including their names and separators. Header values reject NUL, CR, LF,
+and invalid UTF-8. The total request is capped
+at `IPC_MAX_FRAME_SIZE` (32768 bytes). The reply uses the existing
+`IpcBrowserOffer` layout and excludes the captured Referer.
 Type 57 (`MSG_BROWSER_CONTEXT_INFO_V1`) takes a native `uint32_t offer_id`
 and replies with native `uint32_t` presence bits (Cookie=1, User-Agent=2,
-Referer=4; zero if absent/cleared). Neither response exposes captured values.
-Types 56/57 were introduced in v8; use them only after negotiation. Types 1–55
-retain their existing layouts. See `docs/browser-context.md` for ownership,
-restart, and cleanup rules.
+Referer=4, extra headers=8, Authorization=16, Origin=32, Accept=64, zero if
+absent or cleared). Types 56 and 57 were introduced in v8 and require negotiation.
+
+The daemon owns pending context in memory. Confirmation transfers it to the
+download's request options. Dismissal, expiration, confirmation, or daemon
+shutdown clears the pending copy. A download can retain context across a pause
+or retry in the same daemon process. SQLite stores only the
+`requires_browser_context` marker for these captured fields. After restart,
+resuming a marked download requires a fresh confirmed offer for the same URL.
+Contextual requests keep captured headers scoped to the offered URL.
 
 Type 12 JSON accepts `request_id` (required string, max 127 bytes), `url` (required HTTP(S) string, max 2047), `filename` (optional string, max 511), `mime` (optional string, max 127), `referrer` (optional string, max 2047), and `total_bytes` (optional nonnegative JSON number up to 2^53−1, bytes). The raw `IpcBrowserOffer` reply (`src/platform/ipc_socket.h:28`) has `uint32_t offer_id` (`0` means absent/failure), `uint32_t download_id` (`0` until confirmed), `uint64_t total_bytes` (bytes; `0` unknown), `IpcBrowserOfferState state` (`WAITING=0`, `CONFIRMED=1`, `DISMISSED=2`), and NUL-terminated arrays `request_id[128]`, `url[2048]`, `filename[512]`, `mime[128]`, `referrer[2048]`. Offers are held in 64 in-memory slots for 600 seconds; the same `request_id`/URL retrieves the same offer. Confirming a waiting offer queues once; repeat confirm returns its download ID. Dismiss is idempotent for a dismissed offer (`src/platform/ipc_socket.c:34`, `src/platform/ipc_socket.c:242`, `src/platform/ipc_socket.c:571`).
 

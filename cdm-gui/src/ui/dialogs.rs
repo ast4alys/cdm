@@ -9,6 +9,8 @@
 //! behavior belong to the component. The Add form keeps the C UI's validation,
 //! advanced request options, clipboard paste, and reset-after-submit rules.
 
+use std::path::Path;
+
 use crate::ipc::{AddOptions, DownloadDetails};
 use crate::model::{AddDownloadDraft, Dialog, format_bytes, is_http_url};
 use gpui_kit::component::{
@@ -82,23 +84,12 @@ impl BrowserConfirmState {
         }
     }
 
-    /// Checks whether the proposed filename is valid.
-    pub(crate) fn filename_valid(&self) -> bool {
-        filename_valid(&self.offer.filename)
-    }
-
     /// Returns the joined destination path, or the error shown under the form.
-    pub(crate) fn validate(&self) -> Result<String, &'static str> {
+    pub(crate) fn validate(&self) -> Result<String, String> {
         if !is_http_url(&self.offer.url) {
-            return Err("The download URL is not valid.");
+            return Err("The download URL is not valid.".into());
         }
-        if self.folder.is_empty() {
-            return Err("Choose a destination folder.");
-        }
-        if !self.filename_valid() {
-            return Err("Choose a valid filename.");
-        }
-        Ok(join_folder(&self.folder, &self.offer.filename))
+        crate::offer::join_path(&self.folder, &self.offer.filename)
     }
 }
 
@@ -206,9 +197,7 @@ impl RootView {
                     }
                     Some(Ok(outcome)) if outcome.result.is_ok() => {
                         if outcome.id != 0 {
-                            self.model
-                                .downloads
-                                .add_local_row(outcome.id, url, dest_path);
+                            self.show_new_download(outcome.id, url, dest_path, window, cx);
                         }
                         self.finish_add_success();
                         window.close_dialog(cx);
@@ -225,7 +214,7 @@ impl RootView {
                     }
                     None => {
                         let id = self.next_local_id();
-                        self.model.downloads.add_local_row(id, url, dest_path);
+                        self.show_new_download(id, url, dest_path, window, cx);
                         self.finish_add_success();
                         window.close_dialog(cx);
                     }
@@ -323,7 +312,7 @@ impl RootView {
             Ok(dest_path) => (state.offer.url.clone(), dest_path),
             Err(message) => {
                 if let Some(state) = self.browser_confirm.as_mut() {
-                    state.error = Some(message.to_string());
+                    state.error = Some(message);
                 }
                 cx.notify();
                 return;
@@ -342,9 +331,7 @@ impl RootView {
             }
             Some(Ok(outcome)) if outcome.result.is_ok() => {
                 if outcome.id != 0 {
-                    self.model
-                        .downloads
-                        .add_local_row(outcome.id, url, dest_path);
+                    self.show_new_download(outcome.id, url, dest_path, window, cx);
                 }
                 self.browser_confirm = None;
                 window.close_dialog(cx);
@@ -367,7 +354,7 @@ impl RootView {
             }
             None => {
                 let id = self.next_local_id();
-                self.model.downloads.add_local_row(id, url, dest_path);
+                self.show_new_download(id, url, dest_path, window, cx);
                 self.browser_confirm = None;
                 window.close_dialog(cx);
             }
@@ -1169,15 +1156,6 @@ fn detail_line(label: &'static str, value: &str, cx: &App) -> Div {
 // Shared widgets and pure helpers
 // ---------------------------------------------------------------------------
 
-/// `filename_valid()`: a plain file name, never `.`/`..` or a path.
-pub(crate) fn filename_valid(filename: &str) -> bool {
-    !filename.is_empty()
-        && filename != "."
-        && filename != ".."
-        && !filename.contains('/')
-        && !filename.contains('\\')
-}
-
 /// `path_filename_from_url()`: the last URL path segment, percent-decoded,
 /// with unsafe names replaced by a generic file name.
 pub(crate) fn filename_from_url(url: &str) -> String {
@@ -1252,17 +1230,16 @@ fn truncate_utf8(text: String, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
-fn join_folder(folder: &str, filename: &str) -> String {
-    let folder = folder.trim_end_matches('/');
-    if folder.is_empty() {
-        filename.to_string()
-    } else {
-        format!("{folder}/{filename}")
-    }
-}
-
 fn destination_path(folder: &str, url: &str) -> String {
-    join_folder(folder, &filename_from_url(url))
+    let filename = filename_from_url(url);
+    // A Windows drive prefix in a URL-derived name must not replace the chosen folder.
+    let filename = Path::new(&filename)
+        .file_name()
+        .unwrap_or("download.bin".as_ref());
+    Path::new(folder)
+        .join(filename)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Normalize an optional request field: empty input becomes `None`.
@@ -1320,6 +1297,7 @@ fn file_size_label(total_bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::model::DraftError;
+    use crate::offer::filename_valid;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Modifiers, TestAppContext, px};
 
@@ -1499,8 +1477,33 @@ mod tests {
             assert_eq!(view.model.total_count(), 11);
             let row = &view.model.downloads.rows()[0];
             assert_eq!(row.url, "https://example.com/files/report.pdf");
-            assert_eq!(row.dest_path, format!("{default_folder}/report.pdf"));
+            assert_eq!(
+                Path::new(&row.dest_path),
+                Path::new(&default_folder).join("report.pdf")
+            );
         });
+    }
+
+    #[gpui_kit::test]
+    fn add_download_is_visible_before_completion_from_completed_view(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        let completed =
+            cx.update(|window, _| window.within("sidebar").find_by_label("Completed").bounds());
+        cx.simulate_click(completed.center(), Modifiers::none());
+        draw(cx);
+        click(cx, "action-add");
+        cx.simulate_input("https://example.com/new-download.zip");
+        draw(cx);
+        click(cx, "add-download-submit");
+
+        view.read_with(cx, |view, _| {
+            let row = &view.model.downloads.rows()[0];
+            assert_eq!(row.id, 11);
+            assert_eq!(row.filename(), "new-download.zip");
+            assert_eq!(row.status, crate::model::Status::Queued);
+        });
+        assert!(cx.debug_bounds("download-11").is_some());
     }
 
     #[gpui_kit::test]
@@ -1558,10 +1561,11 @@ mod tests {
             context_flags: BROWSER_HAS_COOKIE | BROWSER_HAS_USER_AGENT,
             media_kind: 0,
         };
-        let mut state = BrowserConfirmState::new(offer, "/home/me/Downloads");
+        let folder = crate::platform::test_download_directory();
+        let mut state = BrowserConfirmState::new(offer, folder);
         assert_eq!(
-            state.validate(),
-            Ok("/home/me/Downloads/core-tool.tar.zst".to_string())
+            Path::new(&state.validate().unwrap()),
+            Path::new(folder).join("core-tool.tar.zst")
         );
 
         state.offer.url = "ftp://example.com/file".to_string();

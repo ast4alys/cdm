@@ -1,6 +1,6 @@
 pkgbase = cdm-bin
 	pkgdesc = Core Download Manager with optional browser integration (binary release)
-	pkgver = 0.4.1rc2
+	pkgver = 0.4.2rc1
 	pkgrel = 1
 	url = https://github.com/opu-hossain/cdm
 	install = cdm-bin.install
@@ -28,9 +28,9 @@ pkgbase = cdm-bin
 	provides = cdm-gui
 	conflicts = cdm
 	backup = etc/xdg/autostart/cdm-daemon.desktop
-	source_x86_64 = cdm-0.4.1-rc2-linux-x86_64.pkg.tar.zst::https://github.com/opu-hossain/cdm/releases/download/v0.4.1-rc2/cdm-0.4.1-rc2-linux-x86_64.pkg.tar.zst
+	source_x86_64 = cdm-0.4.2-rc1-linux-x86_64.pkg.tar.zst::https://github.com/opu-hossain/cdm/releases/download/v0.4.2-rc1/cdm-0.4.2-rc1-linux-x86_64.pkg.tar.zst
 	sha256sums_x86_64 = SKIP
-	source_aarch64 = cdm-0.4.1-rc2-linux-aarch64.pkg.tar.zst::https://github.com/opu-hossain/cdm/releases/download/v0.4.1-rc2/cdm-0.4.1-rc2-linux-aarch64.pkg.tar.zst
+	source_aarch64 = cdm-0.4.2-rc1-linux-aarch64.pkg.tar.zst::https://github.com/opu-hossain/cdm/releases/download/v0.4.2-rc1/cdm-0.4.2-rc1-linux-aarch64.pkg.tar.zst
 	sha256sums_aarch64 = SKIP
 
 pkgname = cdm-bin

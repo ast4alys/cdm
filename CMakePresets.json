@@ -43,6 +43,43 @@
         "DOWNLOADMGR_REPRODUCIBLE_BUILD": "ON"
       },
       "generator": "Unix Makefiles"
+    },
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x64 port foundation",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-windows-x64",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-cl",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_MANIFEST_MODE": "ON",
+        "VCPKG_MANIFEST_DIR": "${sourceDir}/packaging/windows",
+        "DOWNLOADMGR_FOUNDATION_ONLY": "ON",
+        "BUILD_TESTING": "ON",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
+      },
+      "description": "Native Phase 1 tests and desktop client on a Windows x64 developer machine."
+    },
+    {
+      "name": "windows-x64-lifecycle",
+      "displayName": "Windows x64 daemon and CLI lifecycle",
+      "inherits": "windows-x64",
+      "cacheVariables": {
+        "DOWNLOADMGR_FOUNDATION_ONLY": "OFF",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "OFF"
+      }
+    },
+    {
+      "name": "windows-x64-desktop",
+      "displayName": "Windows x64 desktop and browser integration",
+      "inherits": "windows-x64-lifecycle",
+      "cacheVariables": {
+        "DOWNLOADMGR_FOUNDATION_ONLY": "OFF",
+        "BUILD_TESTING": "ON",
+        "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -57,12 +94,52 @@
     {
       "name": "package",
       "configurePreset": "package"
+    },
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64"
+    },
+    {
+      "name": "windows-x64-lifecycle",
+      "configurePreset": "windows-x64-lifecycle"
+    },
+    {
+      "name": "windows-x64-desktop",
+      "configurePreset": "windows-x64-desktop"
+    },
+    {
+      "name": "windows-x64-core-check",
+      "displayName": "Build Phase 1 C tests and browser bundles",
+      "configurePreset": "windows-x64",
+      "targets": [
+        "cdm_windows_lifecycle_compile",
+        "test_foundation",
+        "test_diskspace",
+        "test_file_io_windows",
+        "test_ipc_windows",
+        "browser_extension_bundle"
+      ]
     }
   ],
   "testPresets": [
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "windows-x64-desktop",
+      "inherits": "windows-x64",
+      "configurePreset": "windows-x64-desktop"
     }
   ]
 }

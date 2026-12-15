@@ -5,6 +5,9 @@
 #define CORE_QUEUE_MANAGER_H
 
 #include "download_record.h"
+#ifdef _WIN32
+#include "../platform/file_io.h"
+#endif
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -29,7 +32,7 @@ typedef enum {
 } DownloadMediaKind;
 
 /* Request options (supplied by the user) */
-typedef struct {
+typedef struct RequestOptions {
   DownloadMediaKind media_kind;
   bool site_grab; // legacy persisted external-site flag; execution is disabled
   bool site_grab_public; // legacy persisted consent flag
@@ -104,6 +107,11 @@ typedef struct Download {
   DownloadChunk chunks[QM_MAX_CHUNKS];
   int chunk_count;
   bool reserved_file;
+#ifdef _WIN32
+  bool has_file_identity;
+  bool media_pending_scan; // queue mutex; committed media can resume without browser context
+  FileIdentity file_identity;
+#endif
   bool schedule_paused; // queue mutex; persisted so only scheduled pauses resume
   _Atomic bool auto_filename; // daemon may replace URL-derived name after probe
   int retry_count;
@@ -159,12 +167,17 @@ void queue_manager_seed_next_id(uint32_t min_next_id);
 
 /** Remove a download from the queue (thread‑safe). */
 void queue_manager_remove(uint32_t id);
+#ifdef _WIN32
+/* Caller owns the download or has stopped it and prevents another worker. */
+int queue_manager_remove_owned_output(Download *download);
+#endif
 /* Caller holds queue_manager_get_mutex(). Removes only a non-ACTIVE entry and
  * leaves its destination file untouched. Returns true if an entry was freed. */
 bool queue_manager_forget_locked(uint32_t id);
 /* Caller holds queue_manager_get_mutex(); missing entries are safe to delete
  * from persistent history. */
 bool queue_manager_can_forget_locked(uint32_t id);
+bool queue_manager_has_workers_locked(void);
 
 /* Named queues persist in SQLite. queue_list allocates *out; caller frees it. */
 int queue_list(Queue **out, size_t *count);
