@@ -70,6 +70,9 @@ def check_release_workflow() -> None:
         "SOURCE_DATE_EPOCH",
         "DOWNLOADMGR_REPRODUCIBLE_BUILD",
         "--kill-switch",
+        "CDM_WINDOWS_MODE",
+        "stage-unsigned-windows",
+        "--allow-unsigned",
     ):
         assert needle in workflow, f"release workflow missing {needle!r}"
     assert '--min-supported "$RELEASE_VERSION"' not in workflow, (

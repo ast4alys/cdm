@@ -151,6 +151,10 @@ class WindowsPackageVersionTest(unittest.TestCase):
             }
             feed.write_text(json.dumps({"assets": [asset]}), encoding="utf-8")
             gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
+            # Per-OS update manifests share the release directory and must not
+            # count as a second Windows installer.
+            (public / "update-rc-windows-x86_64.json").write_text("{}", encoding="utf-8")
+            gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
             (public / "unexpected.msi").touch()
             with self.assertRaisesRegex(ValueError, "only one Windows installer"):
                 gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
@@ -159,6 +163,65 @@ class WindowsPackageVersionTest(unittest.TestCase):
             feed.write_text(json.dumps({"assets": [asset]}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "release feed"):
                 gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
+
+    def test_release_accepts_an_explicitly_unsigned_candidate(self):
+        gate = runpy.run_path(str(VERSION_SCRIPT.parent / "verify-windows-release.py"))
+        version = "0.4.2-rc1"
+        commit = "a" * 40
+        update_public_key = "c" * 64
+        build = {"version": version, "commit": commit, "msi_version": "0.4.513",
+                 "update_public_key": update_public_key}
+        payload = b"synthetic unsigned setup stand-in"
+        sha256 = hashlib.sha256(payload).hexdigest()
+        name = f"cdm-{version}-windows-x86_64-setup.exe"
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "candidate"
+            candidate.mkdir()
+            setup = candidate / name
+            setup.write_bytes(payload)
+            (candidate / "build.json").write_text(json.dumps(build), encoding="utf-8")
+            (candidate / "candidate.json").write_text(json.dumps({
+                **build, "file": name, "sha256": sha256,
+                "publisher": "unsigned", "thumbprint": "",
+            }), encoding="utf-8")
+            verify = gate["verify_candidate"]
+
+            # A qualification record is required unless the caller opts in.
+            with self.assertRaisesRegex(ValueError, "allow-unsigned"):
+                verify(candidate, commit, version, None, update_public_key)
+            self.assertEqual(
+                verify(candidate, commit, version, None, update_public_key, True), setup)
+
+            # A signed candidate cannot silently skip its qualification record.
+            signed = json.loads((candidate / "candidate.json").read_text(encoding="utf-8"))
+            signed.update(publisher="CN=Fixture", thumbprint="B" * 40)
+            (candidate / "candidate.json").write_text(json.dumps(signed), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must not claim a publisher"):
+                verify(candidate, commit, version, None, update_public_key, True)
+
+            # The binding checks still apply without Authenticode.
+            signed.update(publisher="unsigned", thumbprint="")
+            (candidate / "candidate.json").write_text(json.dumps(signed), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "update verification key"):
+                verify(candidate, commit, version, None, "d" * 64, True)
+            with self.assertRaisesRegex(ValueError, "release commit and version"):
+                verify(candidate, "b" * 40, version, None, update_public_key, True)
+            setup.write_bytes(payload + b"!")
+            with self.assertRaisesRegex(ValueError, "exact setup"):
+                verify(candidate, commit, version, None, update_public_key, True)
+            setup.write_bytes(payload)
+
+            # A qualification record cannot be combined with --allow-unsigned.
+            result = subprocess.run(
+                [sys.executable, "-B", str(VERSION_SCRIPT.parent / "verify-windows-release.py"),
+                 "--candidate", str(candidate), "--commit", commit, "--version", version,
+                 "--record", str(candidate / "record.json"), "--allow-unsigned",
+                 "--update-public-key", update_public_key],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("cannot be combined", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

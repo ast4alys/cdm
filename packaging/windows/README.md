@@ -164,6 +164,52 @@ Login startup is opt-in. Setup registers the native messaging host for the
 bundled extension copies. Load an extension in each browser profile that
 should use cdm.
 
+## Unsigned releases
+
+Until the project holds an Authenticode code-signing certificate, releases can
+publish the Windows installer without a signature. Set the repository variable
+`CDM_WINDOWS_MODE` to `unsigned` (Settings → Secrets and variables → Actions →
+Variables) or pass `windows: unsigned` to a **Release** dispatch. Signed mode
+stays the default and applies whenever the variable is unset or `signed`.
+
+A tag push then builds and publishes in one run:
+
+1. `validate` resolves `windows_mode` and still requires `UPDATE_SIGNING_KEY`.
+2. `build-windows` runs the full Windows CTest, Rust, and protocol suites and
+   uploads the unsigned setup with its `build.json`.
+3. `stage-unsigned-windows` records the commit, version, MSI version, update
+   public key, and setup SHA-256 in `candidate.json`.
+4. `build-ubuntu` and `build-distribution-packages` produce the DEB, RPM, Arch
+   package, tarball, and AppImage; `publish` verifies the staged setup, writes
+   `SHA256SUMS.txt`, signs the update feed, attests provenance, and publishes
+   the release.
+
+What differs from a signed release:
+
+- No `sign-windows` job and no Authenticode signature on the setup, MSI, or
+  bundled executables. Windows SmartScreen shows “Windows protected your PC”
+  with “More info → Run anyway” for every new file hash.
+- `scripts/verify-windows-release.py --allow-unsigned` still enforces the
+  release commit, product version, MSI version, update verification key, sole
+  Windows asset in the feed, and setup SHA-256. It skips the
+  publisher/thumbprint and qualification checks because those require a signed
+  candidate.
+- The release notes automatically state that the installer is unsigned and
+  include its SHA-256.
+- The signed update feed, checksums, checksum signature, SBOM, and provenance
+  attestations are produced exactly as for a signed release.
+
+Before announcing an unsigned release, submit the setup EXE to
+<https://www.microsoft.com/wdsi/filesubmission> as a software developer with
+the published SHA-256, and keep the unsigned status and hash in the release
+notes.
+
+When the certificate is available, unset `CDM_WINDOWS_MODE` (or set it to
+`signed`), register the signing runner and environments below, and use the
+candidate/qualification flow. The first release that signs the update feed
+needs a manual upgrade for installs built before the verification key was
+embedded; see [key rotation](../../docs/key-rotation.md).
+
 ## Release signing and publication
 
 Use a dedicated x64 Windows runner with the labels `self-hosted`, `windows`,

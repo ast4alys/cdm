@@ -15,6 +15,8 @@ Push a new matching annotated tag from the intended release commit on `main` to 
 
 After qualifying the signed Windows candidate, dispatch **Release** from that tag or its exact commit with the candidate run ID and qualification JSON. This run builds the Linux release packages and publishes them with the qualified Windows installer. Manual version and channel inputs assert the values from `.release.toml`. Set rollout or withdrawal when dispatching the active tag for a channel. See [release signing and publication](../packaging/windows/README.md#release-signing-and-publication).
 
+While the project has no Authenticode certificate, set the repository variable `CDM_WINDOWS_MODE` to `unsigned`. The tag run then builds, stages, and publishes the Windows installer in one pass and skips the candidate/qualification dispatch; `scripts/verify-windows-release.py --allow-unsigned` still binds the release commit, product and MSI versions, update verification key, and setup SHA-256. See [unsigned releases](../packaging/windows/README.md#unsigned-releases).
+
 ## Scope
 
 - [ ] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees (2026-12-12).

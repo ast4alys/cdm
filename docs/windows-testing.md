@@ -71,6 +71,12 @@
 
 ## Qualify the signed candidate
 
+This matrix applies to releases built with `CDM_WINDOWS_MODE=signed` (the
+default). While the project publishes unsigned installers
+(`CDM_WINDOWS_MODE=unsigned`), Authenticode steps do not apply; run the install,
+upgrade, rollback, and uninstall checks as a smoke test and keep the logs with
+the release notes.
+
 Use a disposable Windows 11 x64 VM snapshot with two standard users. For
 the clean install, use a VM without developer tools or added VC runtime
 dependencies. Copy only the signed setup into an empty directory and

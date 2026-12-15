@@ -30,6 +30,15 @@ on:
         required: false
         default: false
         type: boolean
+      windows:
+        description: 'Windows artifact mode (auto uses the CDM_WINDOWS_MODE variable)'
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - signed
+          - unsigned
       candidate_run:
         description: 'Successful signed candidate run ID. Leave empty to build a candidate.'
         type: string
@@ -55,6 +64,7 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       channel: ${{ steps.meta.outputs.channel }}
       publish: ${{ steps.meta.outputs.publish }}
+      windows_mode: ${{ steps.meta.outputs.windows_mode }}
       update_public_key: ${{ steps.update-key.outputs.hex }}
       candidate_run: ${{ steps.meta.outputs.candidate_run }}
     env:
@@ -92,6 +102,8 @@ jobs:
           INPUT_CHANNEL: ${{ inputs.channel || '' }}
           INPUT_VERSION: ${{ inputs.version || '' }}
           INPUT_ROLLOUT: ${{ inputs.rollout || '100' }}
+          INPUT_WINDOWS: ${{ inputs.windows || 'auto' }}
+          REPO_WINDOWS_MODE: ${{ vars.CDM_WINDOWS_MODE }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
@@ -122,9 +134,23 @@ jobs:
             echo "::error::Rollout must be an integer from 0 to 100."
             exit 1
           fi
-          if [[ -n "$CANDIDATE_RUN" && ! "$CANDIDATE_RUN" =~ ^[1-9][0-9]*$ ]] ||
-             [[ -n "$CANDIDATE_RUN" && -z "$QUALIFICATION" ]] ||
-             [[ -z "$CANDIDATE_RUN" && -n "$QUALIFICATION" ]]; then
+
+          windows_mode="${INPUT_WINDOWS:-auto}"
+          if [[ "$windows_mode" == auto ]]; then
+            windows_mode="${REPO_WINDOWS_MODE:-signed}"
+          fi
+          if [[ "$windows_mode" != signed && "$windows_mode" != unsigned ]]; then
+            echo "::error::CDM_WINDOWS_MODE must be 'signed' or 'unsigned'."
+            exit 1
+          fi
+          if [[ "$windows_mode" == unsigned ]]; then
+            if [[ -n "$CANDIDATE_RUN" || -n "$QUALIFICATION" ]]; then
+              echo "::error::Unsigned Windows releases do not accept candidate_run or qualification."
+              exit 1
+            fi
+          elif [[ -n "$CANDIDATE_RUN" && ! "$CANDIDATE_RUN" =~ ^[1-9][0-9]*$ ]] ||
+               [[ -n "$CANDIDATE_RUN" && -z "$QUALIFICATION" ]] ||
+               [[ -z "$CANDIDATE_RUN" && -n "$QUALIFICATION" ]]; then
             echo "::error::Supply both a numeric candidate run ID and the qualification JSON to publish."
             exit 1
           fi
@@ -134,9 +160,10 @@ jobs:
               printf 'version=%s\n' "$version"
               printf 'release_tag=%s\n' "$release_tag"
               printf 'publish=%s\n' "$publish"
+              printf 'windows_mode=%s\n' "$windows_mode"
               printf 'candidate_run=%s\n' "$CANDIDATE_RUN"
           } >> "$GITHUB_OUTPUT"
-          echo "Resolved $channel release $version (tag $release_tag, publish=$publish)"
+          echo "Resolved $channel release $version (tag $release_tag, publish=$publish, windows=$windows_mode)"
 
       - name: Import release signing public key
         if: (steps.meta.outputs.publish == 'true' || github.ref_type == 'tag') && env.RELEASE_GPG_PUBLIC_KEY != ''
@@ -211,24 +238,28 @@ jobs:
           KEY: ${{ steps.update-key.outputs.hex }}
         run: |
           if [[ ! "$KEY" =~ ^[[:xdigit:]]{64}$ ]]; then
-            echo "::error::Configure UPDATE_SIGNING_KEY before creating or publishing a Windows candidate."
+            echo "::error::Configure UPDATE_SIGNING_KEY before publishing a Windows release."
             exit 1
           fi
 
   build-windows:
     needs: validate
-    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run == ''
+    if: >-
+      needs.validate.outputs.publish == 'true' &&
+      (needs.validate.outputs.windows_mode == 'unsigned' || needs.validate.outputs.candidate_run == '')
     uses: ./.github/workflows/package-checks.yml
     with:
       target: windows
       upload: true
-      signing-input: true
+      signing-input: ${{ needs.validate.outputs.windows_mode == 'signed' }}
       update-public-key: ${{ needs.validate.outputs.update_public_key }}
 
   check-linux-candidate:
     name: Run Linux release regression
     needs: validate
-    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run == ''
+    if: >-
+      needs.validate.outputs.publish == 'true' &&
+      (needs.validate.outputs.windows_mode == 'unsigned' || needs.validate.outputs.candidate_run == '')
     uses: ./.github/workflows/ci.yml
     with:
       linux-only: true
@@ -236,6 +267,10 @@ jobs:
   sign-windows:
     name: Sign Windows release candidate
     needs: [validate, build-windows, check-linux-candidate]
+    if: >-
+      needs.validate.outputs.publish == 'true' &&
+      needs.validate.outputs.windows_mode == 'signed' &&
+      needs.validate.outputs.candidate_run == ''
     runs-on: [self-hosted, windows, x64, cdm-windows-signing]
     environment: windows-signing
     timeout-minutes: 30
@@ -293,7 +328,10 @@ jobs:
   qualify-windows:
     name: Verify Windows qualification record
     needs: validate
-    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run != ''
+    if: >-
+      needs.validate.outputs.publish == 'true' &&
+      needs.validate.outputs.windows_mode == 'signed' &&
+      needs.validate.outputs.candidate_run != ''
     runs-on: ubuntu-24.04
     environment: windows-qualification
     timeout-minutes: 10
@@ -338,10 +376,97 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  stage-unsigned-windows:
+    name: Stage unsigned Windows release
+    needs: [validate, build-windows]
+    if: >-
+      needs.validate.outputs.publish == 'true' &&
+      needs.validate.outputs.windows_mode == 'unsigned'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-unsigned-setup
+          path: windows-unsigned-input
+      - name: Assemble the unsigned candidate
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          setup="$(find windows-unsigned-input -name '*-setup.exe' -print -quit)"
+          build_json="$(find windows-unsigned-input -name build.json -print -quit)"
+          if [[ -z "$setup" || -z "$build_json" ]]; then
+            echo "::error::The unsigned Windows artifact is missing the setup or build record."
+            exit 1
+          fi
+          mkdir -p windows-unsigned-candidate
+          cp "$setup" "$build_json" windows-unsigned-candidate/
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          commit = os.environ["RELEASE_COMMIT"]
+          key = os.environ["CDM_UPDATE_PUBLIC_KEY_HEX"]
+          root = Path("windows-unsigned-candidate")
+          setup = next(path for path in root.iterdir() if path.name.endswith("-setup.exe"))
+          expected = f"cdm-{version}-windows-x86_64-setup.exe"
+          if setup.name != expected:
+              sys.exit(f"unexpected setup name: {setup.name}")
+          build = json.loads((root / "build.json").read_text(encoding="utf-8"))
+          msi = subprocess.run(
+              ["python3", "-B", "scripts/version.py", "windows-msi"],
+              check=True, text=True, capture_output=True,
+          ).stdout.strip()
+          if build.get("commit") != commit or build.get("version") != version:
+              sys.exit("the build record does not identify the release commit and version")
+          if build.get("msi_version") != msi:
+              sys.exit("the build record has an unexpected MSI version")
+          if build.get("update_public_key") != key:
+              sys.exit("the build record has an unexpected update verification key")
+          with setup.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          candidate = {
+              "version": version,
+              "msi_version": msi,
+              "update_public_key": key,
+              "commit": commit,
+              "file": setup.name,
+              "sha256": digest,
+              "publisher": "unsigned",
+              "thumbprint": "",
+          }
+          (root / "candidate.json").write_text(
+              json.dumps(candidate, indent=2) + "\n", encoding="utf-8")
+          print(f"Unsigned Windows candidate SHA-256: {digest}")
+          PY
+          digest="$(sha256sum windows-unsigned-candidate/*-setup.exe | cut -d' ' -f1)"
+          echo "Unsigned Windows setup SHA-256: $digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-unsigned-candidate
+          path: windows-unsigned-candidate/
+          if-no-files-found: error
+          retention-days: 90
+
   build-ubuntu:
     name: Build DEB, portable tarball, and AppImage
     needs: validate
-    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run != ''
+    if: >-
+      needs.validate.outputs.publish == 'true' &&
+      (needs.validate.outputs.candidate_run != '' || needs.validate.outputs.windows_mode == 'unsigned')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -485,7 +610,9 @@ jobs:
   build-distribution-packages:
     name: Build distribution packages
     needs: validate
-    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.candidate_run != ''
+    if: >-
+      needs.validate.outputs.publish == 'true' &&
+      (needs.validate.outputs.candidate_run != '' || needs.validate.outputs.windows_mode == 'unsigned')
     uses: ./.github/workflows/package-checks.yml
     with:
       upload: true
@@ -498,7 +625,14 @@ jobs:
       - build-ubuntu
       - build-distribution-packages
       - qualify-windows
-    if: needs.validate.outputs.publish == 'true'
+      - stage-unsigned-windows
+    if: >-
+      !cancelled() &&
+      needs.validate.outputs.publish == 'true' &&
+      needs.build-ubuntu.result == 'success' &&
+      needs.build-distribution-packages.result == 'success' &&
+      (needs.qualify-windows.result == 'success' ||
+       needs.stage-unsigned-windows.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     concurrency:
@@ -538,18 +672,34 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Download the qualified Windows candidate
+        if: needs.validate.outputs.windows_mode == 'signed'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-qualified-candidate
           path: windows-release
-      - name: Add the qualified Windows setup
+      - name: Download the unsigned Windows candidate
+        if: needs.validate.outputs.windows_mode == 'unsigned'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-unsigned-candidate
+          path: windows-release/windows-candidate
+      - name: Add the Windows setup
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
+          WINDOWS_MODE: ${{ needs.validate.outputs.windows_mode }}
         run: |
+          set -euo pipefail
+          if [[ "$WINDOWS_MODE" == unsigned ]]; then
+            evidence=(--allow-unsigned)
+          else
+            evidence=(--record windows-release/qualification.json)
+          fi
           python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
             --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
-            --record windows-release/qualification.json --copy-to dist \
+            "${evidence[@]}" --copy-to dist \
             --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX"
 
       - name: Copy installer
@@ -628,18 +778,25 @@ jobs:
             python3 -B scripts/gen-update-manifest.py --check "$manifest"
           done
 
-      - name: Verify the signed feed uses the qualified setup
+      - name: Verify the signed feed uses the staged setup
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          WINDOWS_MODE: ${{ needs.validate.outputs.windows_mode }}
           CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
         run: |
           set -euo pipefail
           test -s "dist/update-$RELEASE_CHANNEL.json.sig"
+          if [[ "$WINDOWS_MODE" == unsigned ]]; then
+            evidence=(--allow-unsigned)
+          else
+            evidence=(--record windows-release/qualification.json)
+          fi
           python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
             --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
-            --record windows-release/qualification.json --public-dir dist \
+            "${evidence[@]}" --public-dir dist \
             --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX" \
             --feed "dist/update-$RELEASE_CHANNEL.json" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
 
@@ -686,6 +843,27 @@ jobs:
             > release-notes.md
           test -s release-notes.md
           cat release-notes.md
+
+      - name: Append the Windows signing status
+        if: needs.validate.outputs.windows_mode == 'unsigned'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          setup="dist/cdm-$RELEASE_VERSION-windows-x86_64-setup.exe"
+          digest="$(sha256sum "$setup" | cut -d' ' -f1)"
+          {
+            printf '\n## The Windows installer is unsigned\n\n'
+            printf 'This release has no Authenticode signature yet, so Windows SmartScreen may show '
+            printf '**Windows protected your PC**. Choose **More info -> Run anyway**; the setup is '
+            printf 'built from this commit and published with signed update metadata.\n\n'
+            printf -- '- Setup: `cdm-%s-windows-x86_64-setup.exe`\n' "$RELEASE_VERSION"
+            printf -- '- SHA-256: `%s`\n\n' "$digest"
+            printf 'Verify the download with `SHA256SUMS.txt`, its cosign signature, and '
+            printf '`gh attestation verify`. Authenticode signing starts once the project has a '
+            printf 'code signing certificate.\n'
+          } >> release-notes.md
 
       - name: Install cosign
         if: env.SIGN_CHECKSUMS == 'true'
