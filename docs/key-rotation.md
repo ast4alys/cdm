@@ -8,6 +8,7 @@ has moved.
 | --- | --- | --- | --- |
 | Git release tags | GPG or SSH signing key | Maintainer workstation | Repository docs / allowed-signers file |
 | Update manifest digests | Ed25519 PEM | `UPDATE_SIGNING_KEY` secret | `DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX` build option |
+| Linux package signatures | GPG key | `RELEASE_GPG_PRIVATE_KEY` / `RELEASE_GPG_PASSPHRASE` | `RELEASE_GPG_PUBLIC_KEY`; `.sig` files beside release packages |
 | `SHA256SUMS.txt` (optional) | cosign key | `COSIGN_PRIVATE_KEY` / `COSIGN_PASSWORD` | GitHub release signature |
 | APT repository | GPG key | `APT_GPG_PRIVATE_KEY` | `gh-pages/apt/cdm-archive-keyring.gpg` |
 
@@ -67,6 +68,28 @@ project key. For CI verification, store the public key as the
 Revoke the key, publish an advisory, and treat every tag signed after the
 compromise as untrusted until re-verified. Never reuse the compromised key.
 Create a new tag only for a new version; existing tags stay immutable.
+
+## Linux package signing (GPG)
+
+The release `publish` job imports `RELEASE_GPG_PRIVATE_KEY` and writes a
+detached binary OpenPGP signature (`<package>.sig`) beside every Linux package:
+DEB, RPM, Arch `.pkg.tar.zst`, portable tarball, and AppImage. `pacman -U`
+consumes the Arch signature directly after importing the release public key;
+other packages can be checked with `gpg --verify <package>.sig <package>`.
+
+Store the ASCII-armored secret key as `RELEASE_GPG_PRIVATE_KEY` and, if it is
+encrypted, its passphrase as `RELEASE_GPG_PASSPHRASE`:
+
+```sh
+gpg --armor --export-secret-keys <FINGERPRINT> \
+  | gh secret set RELEASE_GPG_PRIVATE_KEY -R opu-hossain/cdm
+gh secret set RELEASE_GPG_PASSPHRASE -R opu-hossain/cdm --body '<passphrase>'
+```
+
+The public key in `RELEASE_GPG_PUBLIC_KEY` can be the same key used for tag
+verification. Rotate it like the APT key: publish the new public key, sign one
+release with the new private key, and archive the old key until that release is
+superseded.
 
 ## Update manifest signing (Ed25519)
 

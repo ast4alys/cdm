@@ -154,6 +154,7 @@ class WindowsPackageVersionTest(unittest.TestCase):
             # Per-OS update manifests share the release directory and must not
             # count as a second Windows installer.
             (public / "update-rc-windows-x86_64.json").write_text("{}", encoding="utf-8")
+            (public / f"cdm-{version}-linux-x86_64.pkg.tar.zst.sig").write_bytes(b"sig")
             gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
             (public / "unexpected.msi").touch()
             with self.assertRaisesRegex(ValueError, "only one Windows installer"):

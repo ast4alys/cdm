@@ -22,7 +22,7 @@ Set-Location cdm
   Clippy for `x86_64-pc-windows-msvc`. Node.js enables the browser JavaScript
   tests. The managed update test also uses the OpenSSL CLI from Git for Windows.
 - For installer builds, install the .NET 6 SDK and WiX 4.0.6 with the extensions
-  listed below. [Package CI](../../.github/workflows/package-checks.yml) records
+  listed below. [Windows package](../../.github/workflows/windows-package.yml) records
   the CMake, Ninja, Python, Node, and Rust versions used in automated builds.
 
 In a fresh PowerShell, initialize the x64 build environment before configuring
@@ -166,29 +166,25 @@ should use cdm.
 
 ## Unsigned releases
 
-Until the project holds an Authenticode code-signing certificate, releases can
-publish the Windows installer without a signature. Set the repository variable
-`CDM_WINDOWS_MODE` to `unsigned` (Settings → Secrets and variables → Actions →
-Variables) or pass `windows: unsigned` to a **Release** dispatch. Signed mode
-stays the default and applies whenever the variable is unset or `signed`.
+The repository's **Release** workflow publishes unsigned Windows installers
+while the project has no Authenticode code-signing certificate. A tag push (or
+a **Release** dispatch at the release commit) runs one pipeline:
 
-A tag push then builds and publishes in one run:
-
-1. `validate` resolves `windows_mode` and still requires `UPDATE_SIGNING_KEY`.
+1. `validate` verifies the tag, version references, changelog, and signing keys.
 2. `build-windows` runs the full Windows CTest, Rust, and protocol suites and
    uploads the unsigned setup with its `build.json`.
-3. `stage-unsigned-windows` records the commit, version, MSI version, update
-   public key, and setup SHA-256 in `candidate.json`.
-4. `build-ubuntu` and `build-distribution-packages` produce the DEB, RPM, Arch
-   package, tarball, and AppImage; `publish` verifies the staged setup, writes
-   `SHA256SUMS.txt`, signs the update feed, attests provenance, and publishes
-   the release.
+3. `build-ubuntu` tests and builds the DEB, portable tarball, and AppImage.
+4. `build-distribution-packages` builds the RPM and Arch packages on their
+   target distributions.
+5. `publish` stages the Windows installer, signs every Linux package with the
+   release GPG key, writes `SHA256SUMS.txt`, signs the update feed, attests
+   provenance, and publishes the release.
 
-What differs from a signed release:
+What differs from a signed Windows release:
 
-- No `sign-windows` job and no Authenticode signature on the setup, MSI, or
-  bundled executables. Windows SmartScreen shows “Windows protected your PC”
-  with “More info → Run anyway” for every new file hash.
+- No Authenticode signature on the setup, MSI, or bundled executables. Windows
+  SmartScreen shows “Windows protected your PC” with “More info → Run anyway”
+  for every new file hash.
 - `scripts/verify-windows-release.py --allow-unsigned` still enforces the
   release commit, product version, MSI version, update verification key, sole
   Windows asset in the feed, and setup SHA-256. It skips the
@@ -196,18 +192,23 @@ What differs from a signed release:
   candidate.
 - The release notes automatically state that the installer is unsigned and
   include its SHA-256.
-- The signed update feed, checksums, checksum signature, SBOM, and provenance
-  attestations are produced exactly as for a signed release.
+- Linux packages receive detached GPG `.sig` files; the checksum file has its
+  cosign signature, and the update feed is Ed25519-signed.
+
+Required repository secrets for this workflow: `UPDATE_SIGNING_KEY` (and its
+optional passphrase), `RELEASE_GPG_PRIVATE_KEY` (and its optional passphrase),
+`COSIGN_PRIVATE_KEY` / `COSIGN_PASSWORD`, and `RELEASE_GPG_PUBLIC_KEY` for tag
+verification.
 
 Before announcing an unsigned release, submit the setup EXE to
 <https://www.microsoft.com/wdsi/filesubmission> as a software developer with
 the published SHA-256, and keep the unsigned status and hash in the release
 notes.
 
-When the certificate is available, unset `CDM_WINDOWS_MODE` (or set it to
-`signed`), register the signing runner and environments below, and use the
-candidate/qualification flow. The first release that signs the update feed
-needs a manual upgrade for installs built before the verification key was
+When the certificate is available, use the manual **Release (signed Windows)**
+workflow (`release-signed.yml`), register the signing runner and environments
+below, and follow the candidate/qualification flow. The first signed update
+feed needs a manual upgrade for installs built before the verification key was
 embedded; see [key rotation](../../docs/key-rotation.md).
 
 ## Release signing and publication

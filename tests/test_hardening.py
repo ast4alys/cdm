@@ -70,11 +70,19 @@ def check_release_workflow() -> None:
         "SOURCE_DATE_EPOCH",
         "DOWNLOADMGR_REPRODUCIBLE_BUILD",
         "--kill-switch",
-        "CDM_WINDOWS_MODE",
-        "stage-unsigned-windows",
+        "windows-package.yml",
+        "windows-unsigned-setup",
         "--allow-unsigned",
+        "RELEASE_GPG_PRIVATE_KEY",
+        "--detach-sign",
     ):
         assert needle in workflow, f"release workflow missing {needle!r}"
+    assert "stage-unsigned-windows" not in workflow, (
+        "the unsigned release workflow should assemble the Windows candidate in publish"
+    )
+    assert "sign-windows:" not in workflow, (
+        "signed Windows jobs belong in release-signed.yml"
+    )
     assert '--min-supported "$RELEASE_VERSION"' not in workflow, (
         "the workflow must let gen-update-manifest.py apply the support policy"
     )

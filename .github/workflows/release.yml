@@ -30,21 +30,6 @@ on:
         required: false
         default: false
         type: boolean
-      windows:
-        description: 'Windows artifact mode (auto uses the CDM_WINDOWS_MODE variable)'
-        required: false
-        default: auto
-        type: choice
-        options:
-          - auto
-          - signed
-          - unsigned
-      candidate_run:
-        description: 'Successful signed candidate run ID. Leave empty to build a candidate.'
-        type: string
-      qualification:
-        description: 'Qualification JSON for that candidate. Required to publish.'
-        type: string
 
 permissions:
   contents: read
@@ -64,13 +49,12 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       channel: ${{ steps.meta.outputs.channel }}
       publish: ${{ steps.meta.outputs.publish }}
-      windows_mode: ${{ steps.meta.outputs.windows_mode }}
       update_public_key: ${{ steps.update-key.outputs.hex }}
-      candidate_run: ${{ steps.meta.outputs.candidate_run }}
     env:
       RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
       RELEASE_ALLOWED_SIGNERS: ${{ secrets.RELEASE_ALLOWED_SIGNERS }}
       SIGN_UPDATE_MANIFESTS: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
+      SIGN_RELEASE_ASSETS: ${{ secrets.RELEASE_GPG_PRIVATE_KEY != '' }}
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -102,12 +86,8 @@ jobs:
           INPUT_CHANNEL: ${{ inputs.channel || '' }}
           INPUT_VERSION: ${{ inputs.version || '' }}
           INPUT_ROLLOUT: ${{ inputs.rollout || '100' }}
-          INPUT_WINDOWS: ${{ inputs.windows || 'auto' }}
-          REPO_WINDOWS_MODE: ${{ vars.CDM_WINDOWS_MODE }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          CANDIDATE_RUN: ${{ inputs.candidate_run }}
-          QUALIFICATION: ${{ inputs.qualification }}
         run: |
           set -euo pipefail
           metadata="$(python3 scripts/version.py show)"
@@ -135,35 +115,13 @@ jobs:
             exit 1
           fi
 
-          windows_mode="${INPUT_WINDOWS:-auto}"
-          if [[ "$windows_mode" == auto ]]; then
-            windows_mode="${REPO_WINDOWS_MODE:-signed}"
-          fi
-          if [[ "$windows_mode" != signed && "$windows_mode" != unsigned ]]; then
-            echo "::error::CDM_WINDOWS_MODE must be 'signed' or 'unsigned'."
-            exit 1
-          fi
-          if [[ "$windows_mode" == unsigned ]]; then
-            if [[ -n "$CANDIDATE_RUN" || -n "$QUALIFICATION" ]]; then
-              echo "::error::Unsigned Windows releases do not accept candidate_run or qualification."
-              exit 1
-            fi
-          elif [[ -n "$CANDIDATE_RUN" && ! "$CANDIDATE_RUN" =~ ^[1-9][0-9]*$ ]] ||
-               [[ -n "$CANDIDATE_RUN" && -z "$QUALIFICATION" ]] ||
-               [[ -z "$CANDIDATE_RUN" && -n "$QUALIFICATION" ]]; then
-            echo "::error::Supply both a numeric candidate run ID and the qualification JSON to publish."
-            exit 1
-          fi
-
           {
               printf 'channel=%s\n' "$channel"
               printf 'version=%s\n' "$version"
               printf 'release_tag=%s\n' "$release_tag"
               printf 'publish=%s\n' "$publish"
-              printf 'windows_mode=%s\n' "$windows_mode"
-              printf 'candidate_run=%s\n' "$CANDIDATE_RUN"
           } >> "$GITHUB_OUTPUT"
-          echo "Resolved $channel release $version (tag $release_tag, publish=$publish, windows=$windows_mode)"
+          echo "Resolved $channel release $version (tag $release_tag, publish=$publish)"
 
       - name: Import release signing public key
         if: (steps.meta.outputs.publish == 'true' || github.ref_type == 'tag') && env.RELEASE_GPG_PUBLIC_KEY != ''
@@ -242,231 +200,28 @@ jobs:
             exit 1
           fi
 
-  build-windows:
-    needs: validate
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      (needs.validate.outputs.windows_mode == 'unsigned' || needs.validate.outputs.candidate_run == '')
-    uses: ./.github/workflows/package-checks.yml
-    with:
-      target: windows
-      upload: true
-      signing-input: ${{ needs.validate.outputs.windows_mode == 'signed' }}
-      update-public-key: ${{ needs.validate.outputs.update_public_key }}
-
-  check-linux-candidate:
-    name: Run Linux release regression
-    needs: validate
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      (needs.validate.outputs.windows_mode == 'unsigned' || needs.validate.outputs.candidate_run == '')
-    uses: ./.github/workflows/ci.yml
-    with:
-      linux-only: true
-
-  sign-windows:
-    name: Sign Windows release candidate
-    needs: [validate, build-windows, check-linux-candidate]
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      needs.validate.outputs.windows_mode == 'signed' &&
-      needs.validate.outputs.candidate_run == ''
-    runs-on: [self-hosted, windows, x64, cdm-windows-signing]
-    environment: windows-signing
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/windows-tools
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: windows-signing-input
-          path: build-windows-signing/input
-      - name: Sign and verify setup
-        shell: pwsh
-        env:
-          CDM_SIGNING_THUMBPRINT: ${{ secrets.CDM_WINDOWS_SIGNING_THUMBPRINT }}
-          CDM_TIMESTAMP_URL: ${{ vars.CDM_WINDOWS_TIMESTAMP_URL }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          . ./packaging/windows/enter-build-shell.ps1
-          $metadata = Get-Content -Raw build-windows-signing/input/build.json | ConvertFrom-Json
-          if ($metadata.commit -ne (git rev-parse HEAD) -or $metadata.version -ne $env:RELEASE_VERSION) {
-              throw 'Signing input does not match the validated release.'
-          }
-          if ($metadata.msi_version -cne (python -B scripts/version.py windows-msi) -or
-              $metadata.update_public_key -cne $env:CDM_UPDATE_PUBLIC_KEY_HEX) {
-              throw 'Signing input has an unexpected MSI version or update verification key.'
-          }
-          & ./packaging/windows/sign-setup.ps1 -SourceDir build-windows-signing/input/stage -Out build-windows-signing/output
-          $candidate = New-Item -ItemType Directory build-windows-signing/candidate
-          $setup = Get-Item "build-windows-signing/output/cdm-$env:RELEASE_VERSION-windows-x86_64-setup.exe"
-          $signature = Get-AuthenticodeSignature -LiteralPath $setup.FullName
-          $digest = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          @{
-              version = $metadata.version
-              msi_version = $metadata.msi_version
-              update_public_key = $metadata.update_public_key
-              commit = $metadata.commit
-              file = $setup.Name
-              sha256 = $digest
-              publisher = $signature.SignerCertificate.Subject
-              thumbprint = $signature.SignerCertificate.Thumbprint
-          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $candidate.FullName 'candidate.json')
-          Copy-Item -LiteralPath $setup.FullName, 'build-windows-signing/input/build.json' -Destination $candidate.FullName
-          "Candidate SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: windows-signed-candidate
-          path: build-windows-signing/candidate/
-          if-no-files-found: error
-          retention-days: 90
-
-  qualify-windows:
-    name: Verify Windows qualification record
-    needs: validate
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      needs.validate.outputs.windows_mode == 'signed' &&
-      needs.validate.outputs.candidate_run != ''
-    runs-on: ubuntu-24.04
-    environment: windows-qualification
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Verify origin of the signed candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE_RUN: ${{ needs.validate.outputs.candidate_run }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" |
-            jq -e --arg commit "$(git rev-parse HEAD)" --arg repo "$GITHUB_REPOSITORY" '
-              .path == ".github/workflows/release.yml" and .conclusion == "success" and
-              .head_sha == $commit and .head_repository.full_name == $repo
-            ' >/dev/null
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: windows-signed-candidate
-          run-id: ${{ needs.validate.outputs.candidate_run }}
-          github-token: ${{ github.token }}
-          path: windows-candidate
-      - name: Check and archive qualification
-        env:
-          QUALIFICATION: ${{ inputs.qualification }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
-        run: |
-          set -euo pipefail
-          printf '%s\n' "$QUALIFICATION" > qualification.json
-          python3 -B scripts/verify-windows-release.py --candidate windows-candidate \
-            --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" --record qualification.json \
-            --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: windows-qualified-candidate
-          path: |
-            windows-candidate/
-            qualification.json
-          if-no-files-found: error
-          retention-days: 90
-
-  stage-unsigned-windows:
-    name: Stage unsigned Windows release
-    needs: [validate, build-windows]
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      needs.validate.outputs.windows_mode == 'unsigned'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: windows-unsigned-setup
-          path: windows-unsigned-input
-      - name: Assemble the unsigned candidate
+      - name: Require the release GPG key for Linux package signatures
+        if: steps.meta.outputs.publish == 'true'
         shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
-          RELEASE_COMMIT: ${{ github.sha }}
         run: |
-          set -euo pipefail
-          setup="$(find windows-unsigned-input -name '*-setup.exe' -print -quit)"
-          build_json="$(find windows-unsigned-input -name build.json -print -quit)"
-          if [[ -z "$setup" || -z "$build_json" ]]; then
-            echo "::error::The unsigned Windows artifact is missing the setup or build record."
+          if [[ "$SIGN_RELEASE_ASSETS" != 'true' ]]; then
+            echo "::error::Configure RELEASE_GPG_PRIVATE_KEY (armored GPG secret key) to sign Linux packages."
             exit 1
           fi
-          mkdir -p windows-unsigned-candidate
-          cp "$setup" "$build_json" windows-unsigned-candidate/
-          python3 -B - <<'PY'
-          import hashlib
-          import json
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
 
-          version = os.environ["RELEASE_VERSION"]
-          commit = os.environ["RELEASE_COMMIT"]
-          key = os.environ["CDM_UPDATE_PUBLIC_KEY_HEX"]
-          root = Path("windows-unsigned-candidate")
-          setup = next(path for path in root.iterdir() if path.name.endswith("-setup.exe"))
-          expected = f"cdm-{version}-windows-x86_64-setup.exe"
-          if setup.name != expected:
-              sys.exit(f"unexpected setup name: {setup.name}")
-          build = json.loads((root / "build.json").read_text(encoding="utf-8"))
-          msi = subprocess.run(
-              ["python3", "-B", "scripts/version.py", "windows-msi"],
-              check=True, text=True, capture_output=True,
-          ).stdout.strip()
-          if build.get("commit") != commit or build.get("version") != version:
-              sys.exit("the build record does not identify the release commit and version")
-          if build.get("msi_version") != msi:
-              sys.exit("the build record has an unexpected MSI version")
-          if build.get("update_public_key") != key:
-              sys.exit("the build record has an unexpected update verification key")
-          with setup.open("rb") as stream:
-              digest = hashlib.file_digest(stream, "sha256").hexdigest()
-          candidate = {
-              "version": version,
-              "msi_version": msi,
-              "update_public_key": key,
-              "commit": commit,
-              "file": setup.name,
-              "sha256": digest,
-              "publisher": "unsigned",
-              "thumbprint": "",
-          }
-          (root / "candidate.json").write_text(
-              json.dumps(candidate, indent=2) + "\n", encoding="utf-8")
-          print(f"Unsigned Windows candidate SHA-256: {digest}")
-          PY
-          digest="$(sha256sum windows-unsigned-candidate/*-setup.exe | cut -d' ' -f1)"
-          echo "Unsigned Windows setup SHA-256: $digest" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: windows-unsigned-candidate
-          path: windows-unsigned-candidate/
-          if-no-files-found: error
-          retention-days: 90
+  build-windows:
+    name: Build Windows setup
+    needs: validate
+    if: needs.validate.outputs.publish == 'true'
+    uses: ./.github/workflows/windows-package.yml
+    with:
+      upload: true
+      update-public-key: ${{ needs.validate.outputs.update_public_key }}
 
   build-ubuntu:
-    name: Build DEB, portable tarball, and AppImage
+    name: Build Ubuntu packages and tests
     needs: validate
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      (needs.validate.outputs.candidate_run != '' || needs.validate.outputs.windows_mode == 'unsigned')
+    if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -608,11 +363,9 @@ jobs:
           compression-level: 0
 
   build-distribution-packages:
-    name: Build distribution packages
+    name: Build RPM and Arch packages
     needs: validate
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      (needs.validate.outputs.candidate_run != '' || needs.validate.outputs.windows_mode == 'unsigned')
+    if: needs.validate.outputs.publish == 'true'
     uses: ./.github/workflows/package-checks.yml
     with:
       upload: true
@@ -622,17 +375,15 @@ jobs:
     name: Publish release
     needs:
       - validate
+      - build-windows
       - build-ubuntu
       - build-distribution-packages
-      - qualify-windows
-      - stage-unsigned-windows
     if: >-
       !cancelled() &&
       needs.validate.outputs.publish == 'true' &&
+      needs.build-windows.result == 'success' &&
       needs.build-ubuntu.result == 'success' &&
-      needs.build-distribution-packages.result == 'success' &&
-      (needs.qualify-windows.result == 'success' ||
-       needs.stage-unsigned-windows.result == 'success')
+      needs.build-distribution-packages.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     concurrency:
@@ -672,38 +423,105 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Download the qualified Windows candidate
-        if: needs.validate.outputs.windows_mode == 'signed'
+      - name: Download the unsigned Windows setup
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: windows-qualified-candidate
-          path: windows-release
-      - name: Download the unsigned Windows candidate
-        if: needs.validate.outputs.windows_mode == 'unsigned'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: windows-unsigned-candidate
-          path: windows-release/windows-candidate
-      - name: Add the Windows setup
+          name: windows-unsigned-setup
+          path: windows-unsigned-input
+
+      - name: Stage and verify the unsigned Windows candidate
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
-          WINDOWS_MODE: ${{ needs.validate.outputs.windows_mode }}
         run: |
           set -euo pipefail
-          if [[ "$WINDOWS_MODE" == unsigned ]]; then
-            evidence=(--allow-unsigned)
-          else
-            evidence=(--record windows-release/qualification.json)
+          setup="$(find windows-unsigned-input -name '*-setup.exe' -print -quit)"
+          build_json="$(find windows-unsigned-input -name build.json -print -quit)"
+          if [[ -z "$setup" || -z "$build_json" ]]; then
+            echo "::error::The unsigned Windows artifact is missing the setup or build record."
+            exit 1
           fi
-          python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
+          rm -rf windows-candidate
+          mkdir -p windows-candidate
+          cp "$setup" "$build_json" windows-candidate/
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          root = Path("windows-candidate")
+          setup = next(path for path in root.iterdir() if path.name.endswith("-setup.exe"))
+          name = f"cdm-{version}-windows-x86_64-setup.exe"
+          if setup.name != name:
+              raise SystemExit(f"unexpected setup name: {setup.name}")
+          build = json.loads((root / "build.json").read_text(encoding="utf-8"))
+          with setup.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          candidate = {
+              "version": build.get("version"),
+              "msi_version": build.get("msi_version"),
+              "update_public_key": build.get("update_public_key"),
+              "commit": build.get("commit"),
+              "file": setup.name,
+              "sha256": digest,
+              "publisher": "unsigned",
+              "thumbprint": "",
+          }
+          (root / "candidate.json").write_text(
+              json.dumps(candidate, indent=2) + "\n", encoding="utf-8")
+          print(f"Unsigned Windows candidate SHA-256: {digest}")
+          PY
+          python3 -B scripts/verify-windows-release.py --candidate windows-candidate \
             --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
-            "${evidence[@]}" --copy-to dist \
+            --allow-unsigned --copy-to dist \
             --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX"
 
       - name: Copy installer
         run: cp install.sh dist/install.sh
+
+      - name: Sign Linux packages with GPG
+        shell: bash
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/cdm-gpg.XXXXXXXX")"
+          pass_file=""
+          cleanup() { rm -rf -- "$GNUPGHOME"; [[ -n "$pass_file" ]] && rm -f -- "$pass_file"; }
+          trap cleanup EXIT
+          printf '%s\n' "$RELEASE_GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg_args=(--batch --yes)
+          if [[ -n "${RELEASE_GPG_PASSPHRASE:-}" ]]; then
+            pass_file="$(mktemp "$RUNNER_TEMP/cdm-gpg-pass.XXXXXXXX")"
+            chmod 600 "$pass_file"
+            printf '%s' "$RELEASE_GPG_PASSPHRASE" > "$pass_file"
+            gpg_args+=(--pinentry-mode loopback --passphrase-file "$pass_file")
+          fi
+          if [[ -n "${RELEASE_GPG_PUBLIC_KEY:-}" ]]; then
+            printf '%s\n' "$RELEASE_GPG_PUBLIC_KEY" | gpg --batch --import
+          fi
+          fingerprint="$(gpg --list-secret-keys --with-colons \
+            | awk -F: '$1 == "fpr" { print $10; exit }')"
+          test -n "$fingerprint"
+          gpg --batch --armor --export "$fingerprint" > dist/cdm-release-signing-key.asc
+          test -s dist/cdm-release-signing-key.asc
+          shopt -s nullglob
+          signed=0
+          for asset in dist/cdm-*.deb dist/cdm-*.rpm dist/cdm-*.pkg.tar.zst dist/cdm-*.tar.gz dist/cdm-*.AppImage; do
+            gpg "${gpg_args[@]}" --detach-sign --no-armor --output "$asset.sig" "$asset"
+            gpg --batch --verify "$asset.sig" "$asset"
+            signed=$((signed + 1))
+          done
+          if [[ "$signed" -ne 5 ]]; then
+            echo "::error::Expected five Linux packages to sign, signed ${signed}."
+            exit 1
+          fi
+          echo "Signed ${signed} Linux packages with $fingerprint."
 
       - name: Generate combined checksums
         shell: bash
@@ -723,7 +541,13 @@ jobs:
               exit 1
             fi
           done
-          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          shopt -s nullglob
+          signatures=(cdm-*.deb.sig cdm-*.rpm.sig cdm-*.pkg.tar.zst.sig cdm-*.tar.gz.sig cdm-*.AppImage.sig)
+          if [[ "${#signatures[@]}" -ne 5 ]]; then
+            echo "::error::Expected five Linux package signatures, found ${#signatures[@]}."
+            exit 1
+          fi
+          sha256sum "${assets[@]}" "${signatures[@]}" cdm-release-signing-key.asc > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -784,19 +608,13 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
-          WINDOWS_MODE: ${{ needs.validate.outputs.windows_mode }}
           CDM_UPDATE_PUBLIC_KEY_HEX: ${{ needs.validate.outputs.update_public_key }}
         run: |
           set -euo pipefail
           test -s "dist/update-$RELEASE_CHANNEL.json.sig"
-          if [[ "$WINDOWS_MODE" == unsigned ]]; then
-            evidence=(--allow-unsigned)
-          else
-            evidence=(--record windows-release/qualification.json)
-          fi
-          python3 -B scripts/verify-windows-release.py --candidate windows-release/windows-candidate \
+          python3 -B scripts/verify-windows-release.py --candidate windows-candidate \
             --commit "$(git rev-parse HEAD)" --version "$RELEASE_VERSION" \
-            "${evidence[@]}" --public-dir dist \
+            --allow-unsigned --public-dir dist \
             --update-public-key "$CDM_UPDATE_PUBLIC_KEY_HEX" \
             --feed "dist/update-$RELEASE_CHANNEL.json" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
 
@@ -845,7 +663,6 @@ jobs:
           cat release-notes.md
 
       - name: Append the Windows signing status
-        if: needs.validate.outputs.windows_mode == 'unsigned'
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
@@ -860,9 +677,10 @@ jobs:
             printf 'built from this commit and published with signed update metadata.\n\n'
             printf -- '- Setup: `cdm-%s-windows-x86_64-setup.exe`\n' "$RELEASE_VERSION"
             printf -- '- SHA-256: `%s`\n\n' "$digest"
-            printf 'Verify the download with `SHA256SUMS.txt`, its cosign signature, and '
-            printf '`gh attestation verify`. Authenticode signing starts once the project has a '
-            printf 'code signing certificate.\n'
+            printf 'Verify downloads with `SHA256SUMS.txt` and its cosign signature, and '
+            printf '`gh attestation verify`. Linux packages have detached GPG `.sig` files; '
+            printf 'import `cdm-release-signing-key.asc` and run `gpg --verify <file>.sig <file>`. '
+            printf 'Authenticode signing starts once the project has a code signing certificate.\n'
           } >> release-notes.md
 
       - name: Install cosign
@@ -897,6 +715,8 @@ jobs:
             dist/cdm-*.pkg.tar.zst
             dist/cdm-*.tar.gz
             dist/cdm-*.AppImage
+            dist/cdm-*.sig
+            dist/cdm-release-signing-key.asc
             dist/cdm-*-windows-x86_64-setup.exe
             dist/update-${{ needs.validate.outputs.channel }}*.json
             dist/cdm-sbom.cdx.json
@@ -916,8 +736,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           setup="cdm-$RELEASE_VERSION-windows-x86_64-setup.exe"
-          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage "$setup" \
-            update-*.json update-*.json.sig cdm-sbom.cdx.json SHA256SUMS.txt install.sh)
+          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage \
+            cdm-*.deb.sig cdm-*.rpm.sig cdm-*.pkg.tar.zst.sig cdm-*.tar.gz.sig cdm-*.AppImage.sig \
+            cdm-release-signing-key.asc "$setup" update-*.json update-*.json.sig \
+            cdm-sbom.cdx.json SHA256SUMS.txt install.sh)
           if [[ -f SHA256SUMS.txt.sig ]]; then
             assets+=(SHA256SUMS.txt.sig)
           fi
