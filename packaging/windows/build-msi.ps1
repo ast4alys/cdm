@@ -30,6 +30,7 @@ $buildOptions = @(
     'build', '-arch', 'x64',
     '-d', "MsiVersion=$($metadata.msi)",
     '-d', "ProductVersion=$($metadata.product)",
+    '-d', "IconSource=$PSScriptRoot/../../resources/cdm.ico",
     '-d', "MarkerSource=$marker",
     '-d', "LifecycleSource=$lifecycle",
     "$PSScriptRoot/cdm.wxs", $payload, '-o', $msi

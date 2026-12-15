@@ -208,12 +208,13 @@ impl DownloadRow {
     /// `filename_for_row()`: the last path component, falling back to the URL
     /// when the destination is empty.
     pub fn filename(&self) -> &str {
-        let source = if self.dest_path.is_empty() {
-            &self.url
-        } else {
-            &self.dest_path
-        };
-        source.rsplit('/').next().unwrap_or(source)
+        if self.dest_path.is_empty() {
+            return self.url.rsplit('/').next().unwrap_or(&self.url);
+        }
+        self.dest_path
+            .rsplit(std::path::is_separator)
+            .next()
+            .unwrap_or(&self.dest_path)
     }
 
     /// Case-insensitive match against the file name or destination path.

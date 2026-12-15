@@ -80,6 +80,7 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="DesktopFolder" />
+    <Icon Id="cdm.ico" SourceFile="$(var.IconSource)" />
 
     <Component Id="UserPath" Guid="DB7C044B-4CE6-4FC5-A249-E378230DEA4B"
                Directory="CdmInstallFolder" Condition='CDM_ADD_TO_PATH = "1"'>
@@ -110,7 +111,7 @@
     <Component Id="DesktopShortcut" Guid="ED909F01-CD39-4D17-AB2E-1B418FE316F3"
                Directory="DesktopFolder">
       <Shortcut Id="DesktopCdm" Name="cdm" Target="[CdmInstallFolder]cdm-gui.exe"
-                WorkingDirectory="CdmInstallFolder" />
+                WorkingDirectory="CdmInstallFolder" Icon="cdm.ico" IconIndex="0" />
       <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="DesktopShortcut"
                      Type="integer" Value="1" KeyPath="yes" />
     </Component>

@@ -74,6 +74,12 @@ if ($shortcuts.Count -ne 2 -or 'ProgramMenuFolder' -cnotin $shortcuts -or
     throw 'Expected Start and desktop shortcuts to the CDM GUI.'
 }
 
+$desktopIcon = @(Read-Column 'SELECT `Icon_` FROM `Shortcut` WHERE `Shortcut` = ''DesktopCdm''')
+$icons = @(Read-Column 'SELECT `Name` FROM `Icon`')
+if ($desktopIcon.Count -ne 1 -or $desktopIcon[0] -cne 'cdm.ico' -or 'cdm.ico' -cnotin $icons) {
+    throw 'Expected the desktop shortcut to use the bundled cdm icon.'
+}
+
 $pathName = @(Read-Column 'SELECT `Name` FROM `Environment` WHERE `Environment` = ''CdmUserPath''')
 $pathValue = @(Read-Column 'SELECT `Value` FROM `Environment` WHERE `Environment` = ''CdmUserPath''')
 $pathCondition = @(Read-Column 'SELECT `Condition` FROM `Component` WHERE `Component` = ''UserPath''')
