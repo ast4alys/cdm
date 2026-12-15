@@ -309,7 +309,7 @@ make_tag() {
         die "created tag failed verification"
     fi
     git push origin "$RELEASE_TAG"
-    ok "tag pushed — GitHub Actions will build the Windows candidate for qualification"
+    ok "tag pushed — GitHub Actions will build and publish this release"
     open_release
 }
 
