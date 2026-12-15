@@ -106,42 +106,58 @@ async function loadRelease() {
   return live;
 }
 
-function renderPrimary(platform, { linux, windows }) {
-  const link = document.querySelector('#primary-download');
-  const label = document.querySelector('#primary-label');
+function renderHero(platform, { linux, windows }) {
+  const linuxLink = document.querySelector('#linux-download');
+  const linuxLabel = document.querySelector('#linux-label');
+  const windowsLink = document.querySelector('#windows-download');
+  const windowsLabel = document.querySelector('#windows-label');
   const note = document.querySelector('#platform-note');
-  const icon = link.querySelector('.download-icon');
-  link.href = '#downloads';
-  icon.textContent = '↘';
-  if (platform.os === 'Windows') {
-    label.textContent = platform.nonX64 ? 'Windows setup needs x64' : 'Download for Windows (.exe)';
-    note.textContent = 'Windows 11 x64 · .exe installer';
-    if (!platform.nonX64 && windows) {
-      link.href = windows.setup.browser_download_url;
-      icon.textContent = '↓';
-    }
-    return;
-  }
-  if (platform.os === 'macOS') {
-    link.href = '#roadmap';
-    label.textContent = `${platform.os} roadmap`;
-    note.textContent = `Linux available · ${platform.os} planned`;
-    return;
-  }
-  if (platform.os !== 'Linux' || !platform.x86_64) {
-    label.textContent = 'Browse Linux packages';
-    note.textContent = platform.os === 'Linux' ? 'Packages require x86-64 Linux' : 'Available for Linux · x86-64';
-    return;
-  }
-  label.textContent = 'Download for Linux';
-  note.textContent = 'Linux · x86-64';
-  if (!linux) return;
+  const linuxIcon = linuxLink.querySelector('.download-icon');
+  const windowsIcon = windowsLink.querySelector('.download-icon');
 
-  const format = [platform.format, 'appimage', 'tar'].find((entry) => linux.assets[entry]);
-  if (!format) return;
-  link.href = linux.assets[format].browser_download_url;
-  label.textContent = `Download ${packages[format].label}`;
-  icon.textContent = '↓';
+  linuxLink.href = '#downloads';
+  windowsLink.href = '#downloads';
+  linuxLabel.textContent = 'Download for Linux';
+  windowsLabel.textContent = 'Download for Windows (.exe)';
+  linuxIcon.textContent = '↘';
+  windowsIcon.textContent = '↘';
+
+  const isWindows = platform.os === 'Windows' && !platform.nonX64;
+  const isLinux = platform.os === 'Linux' && platform.x86_64;
+
+  if (linux) {
+    const formats = isLinux ? [platform.format, 'appimage', 'tar'] : ['appimage', 'tar'];
+    const format = formats.find((entry) => linux.assets[entry]);
+    if (format) {
+      linuxLink.href = linux.assets[format].browser_download_url;
+      linuxLabel.textContent = isLinux ? packages[format].button : 'Download for Linux';
+      linuxIcon.textContent = '↓';
+    }
+  }
+  if (windows && !(platform.os === 'Windows' && platform.nonX64)) {
+    windowsLink.href = windows.setup.browser_download_url;
+    windowsIcon.textContent = '↓';
+  }
+
+  // Promote the detected platform's button while keeping the other ready.
+  linuxLink.classList.toggle('primary', !isWindows);
+  linuxLink.classList.toggle('secondary', isWindows);
+  windowsLink.classList.toggle('primary', isWindows);
+  windowsLink.classList.toggle('secondary', !isWindows);
+
+  if (platform.os === 'Windows') {
+    note.textContent = platform.nonX64
+      ? 'Windows 11 x64 setup (.exe) · this device is not x64'
+      : 'Windows 11 x64 · .exe installer';
+  } else if (platform.os === 'Linux') {
+    note.textContent = platform.x86_64
+      ? 'Linux · x86-64'
+      : 'Linux x86-64 packages · Windows 11 x64 (.exe)';
+  } else if (platform.os === 'macOS') {
+    note.textContent = 'Linux & Windows available · macOS planned';
+  } else {
+    note.textContent = 'Linux x86-64 · Windows 11 x64 (.exe)';
+  }
 }
 
 function renderRelease(release, linux) {
@@ -200,11 +216,11 @@ function renderWindows(release) {
   if (status) status.textContent = release.tag;
 }
 
-renderPrimary(detectPlatform(navigator), {});
+renderHero(detectPlatform(navigator), {});
 const [platform, releases] = await Promise.all([clientPlatform(), loadRelease()]);
 const activeRelease = platform.os === 'Windows'
   ? releases.windows ?? releases.linux
   : releases.linux ?? releases.windows;
 renderRelease(activeRelease, releases.linux);
 renderWindows(releases.windows);
-renderPrimary(platform, releases);
+renderHero(platform, releases);

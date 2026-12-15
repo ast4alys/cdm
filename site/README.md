@@ -14,11 +14,13 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$output"
 
 Open <http://127.0.0.1:8000/>. The browser reads public release metadata directly from GitHub. Package links go to the actual GitHub release assets. CDM recommends AppImage on generic x86-64 Linux because browsers rarely expose the distribution. Visitors can choose any published format in the Downloads section. If the live lookup fails, the deployed site uses a release snapshot saved by the workflow. The GitHub Releases links also work without JavaScript or a snapshot.
 
-Windows 11 x64 visitors get the direct unsigned setup EXE download in the
-Windows section, matching the per-package downloads for Linux. Windows and Linux
-links can resolve to different releases while one platform's build is pending.
-The Windows note explains the SmartScreen prompt and points to the release
-checksums.
+Both hero buttons resolve to direct downloads when available: Linux visitors
+get their detected package format and Windows 11 x64 visitors get the unsigned
+`.exe` setup, with the detected platform promoted to the primary button. The
+Windows row sits below the Linux packages and mirrors their direct download
+behavior. Windows and Linux links can resolve to different releases while one
+platform's build is pending. The Windows note explains the SmartScreen prompt
+and points to the release checksums.
 
 ## Publish on GitHub Pages
 

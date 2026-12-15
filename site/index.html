@@ -35,11 +35,12 @@
           <h1 id="title">Your downloads,<br> <em>in one place.</em></h1>
           <p class="lede">Queue large files, capture browser media, and pick up interrupted transfers on Linux or Windows 11. Manage them all from the desktop or your terminal.</p>
           <div class="hero-actions">
-            <a class="button primary" id="primary-download" href="#downloads"><span class="download-icon" aria-hidden="true">↓</span><span id="primary-label">Download CDM</span></a>
-            <a class="button secondary" href="#downloads">All packages <span aria-hidden="true">↘</span></a>
+            <a class="button primary" id="linux-download" href="#downloads"><span class="download-icon" aria-hidden="true">↓</span><span id="linux-label">Download for Linux</span></a>
+            <a class="button secondary" id="windows-download" href="#downloads"><span class="download-icon" aria-hidden="true">↓</span><span id="windows-label">Download for Windows (.exe)</span></a>
           </div>
           <div class="hero-meta" aria-live="polite">
             <a id="release-version" href="https://github.com/opu-hossain/cdm/releases">GitHub Releases ↗</a>
+            <a href="#downloads">All packages ↓</a>
             <span id="platform-note">Linux x86-64 · Windows 11 x64 (.exe)</span>
           </div>
         </div>
@@ -85,14 +86,14 @@
         <h2 id="downloads-title">Get CDM.</h2>
         <div class="download-layout">
           <div class="packages">
-            <div class="package-heading windows-heading"><h3>Windows 11</h3><span>x64 · .exe installer</span></div>
-            <div class="package-row windows-row" id="windows-package"><div><strong>Windows installer <code>.exe</code></strong><small id="windows-detail">Unsigned offline setup · Windows 11 x64 · upgrades in place</small></div><a id="windows-setup" aria-label="Download the Windows 11 x64 installer (.exe) from GitHub" href="https://github.com/opu-hossain/cdm/releases">Download .exe ↗</a></div>
             <div class="package-heading"><h3>Linux packages</h3><span id="package-arch">x86-64</span></div>
             <div class="package-row" data-package="appimage"><div><strong>AppImage</strong><small>Standalone .AppImage · no install needed</small></div><a aria-label="Find AppImage on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
             <div class="package-row" data-package="deb"><div><strong>Debian / Ubuntu</strong><small>Installer .deb</small></div><a aria-label="Find the DEB package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
             <div class="package-row" data-package="rpm"><div><strong>Fedora / RHEL</strong><small>Installer .rpm</small></div><a aria-label="Find the RPM package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
             <div class="package-row" data-package="arch"><div><strong>Arch Linux</strong><small>Pacman package .pkg.tar.zst</small></div><a aria-label="Find the Arch package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
             <div class="package-row" data-package="tar"><div><strong>Portable archive</strong><small>Compressed .tar.gz archive</small></div><a aria-label="Find the portable archive on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-heading windows-heading"><h3>Windows 11</h3><span>x64 · .exe installer</span></div>
+            <div class="package-row windows-row" id="windows-package"><div><strong>Windows installer <code>.exe</code></strong><small id="windows-detail">Unsigned offline setup · Windows 11 x64 · upgrades in place</small></div><a id="windows-setup" aria-label="Download the Windows 11 x64 installer (.exe) from GitHub" href="https://github.com/opu-hossain/cdm/releases">Download .exe ↗</a></div>
           </div>
           <aside class="download-info" aria-label="Release information">
             <div class="platforms"><h3>Platform support</h3><dl><div><dt>Linux</dt><dd class="available">Available</dd></div><div><dt>Windows</dt><dd id="windows-status" class="available">Available</dd></div><div><dt>macOS</dt><dd>Planned</dd></div></dl></div>
