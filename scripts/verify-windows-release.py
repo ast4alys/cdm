@@ -7,6 +7,8 @@ version, update verification key, and setup SHA-256 are still enforced.
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 from pathlib import Path
@@ -88,14 +90,27 @@ def verify_feed(feed_path, public_dir, setup, tag, repository):
     public = public_dir / setup.name
     with setup.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    require(windows == [{
+    expected = {
         "os": "windows",
         "arch": "x86_64",
         "format": "setup",
         "url": f"https://github.com/{repository}/releases/download/{tag}/{setup.name}",
         "sha256": digest,
         "size": setup.stat().st_size,
-    }], "the release feed must identify the exact setup as its sole Windows asset")
+    }
+    # Signed feeds add an Ed25519 signature over the setup SHA-256 digest.
+    allowed = set(expected) | {"signature"}
+    asset = windows[0] if len(windows) == 1 else {}
+    require(set(expected) <= set(asset) <= allowed
+            and all(asset.get(key) == value for key, value in expected.items()),
+            "the release feed must identify the exact setup as its sole Windows asset")
+    if "signature" in asset:
+        try:
+            signature = base64.b64decode(asset["signature"], validate=True)
+        except (TypeError, binascii.Error, ValueError):
+            signature = b""
+        require(len(signature) == 64,
+                "the Windows setup signature must be a base64 Ed25519 signature")
     sidecars = {".json", ".sig", ".txt"}
     installers = {path for path in public_dir.iterdir()
                   if path.is_file()

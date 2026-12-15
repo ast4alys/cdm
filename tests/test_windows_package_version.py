@@ -1,6 +1,7 @@
 """Windows Installer versions sort release candidates before their stable release."""
 
 from pathlib import Path
+import base64
 import hashlib
 import json
 import runpy
@@ -156,6 +157,15 @@ class WindowsPackageVersionTest(unittest.TestCase):
             (public / "update-rc-windows-x86_64.json").write_text("{}", encoding="utf-8")
             (public / f"cdm-{version}-linux-x86_64.pkg.tar.zst.sig").write_bytes(b"sig")
             gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
+            asset["signature"] = base64.b64encode(b"s" * 64).decode("ascii")
+            feed.write_text(json.dumps({"assets": [asset]}), encoding="utf-8")
+            gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
+            asset["signature"] = base64.b64encode(b"s" * 63).decode("ascii")
+            feed.write_text(json.dumps({"assets": [asset]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "base64 Ed25519"):
+                gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
+            del asset["signature"]
+            feed.write_text(json.dumps({"assets": [asset]}), encoding="utf-8")
             (public / "unexpected.msi").touch()
             with self.assertRaisesRegex(ValueError, "only one Windows installer"):
                 gate["verify_feed"](feed, public, setup, f"v{version}", "example/cdm")
