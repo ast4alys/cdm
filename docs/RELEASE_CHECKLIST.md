@@ -1,4 +1,4 @@
-# Release checklist: 0.4.2-rc1 draft
+# Release checklist: 0.5.1-rc1 draft
 
 This checklist covers the Linux packages and the Windows 11 x64 release gate. Check an item after its verification run passes.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
@@ -43,7 +43,7 @@ While the project has no Authenticode certificate, set the repository variable `
 - [ ] Build a DEB and inspect/install it on Debian or Ubuntu. A Ubuntu 24.04 container dry run built the DEB with `cdm-gui` and ran 51/51 CTest targets (2026-12-03); installation and runtime checks remain pending. Arch-host CPack generation and file-list inspection also pass.
 - [ ] Build an RPM and inspect/install it on Fedora 45 x86_64 (2026-12-12). A fresh container resolved the required dependencies, installed the package, and reported matching CLI and GUI versions. The package includes the native host, browser bundles, and autostart entry.
 - [ ] Build the Arch package with `./scripts/cdm-release arch` on Arch and inspect/install it with `pacman -U`. The in-repo PKGBUILD builds the C core and `cdm-gui`; the published Arch asset is also consumed by the `cdm-bin` AUR package.
-- [ ] Verify local CPack package names and versions against `.release.toml`: `cdm-0.4.2-rc1-Linux.deb` / `.rpm`, internal version `0.4.2~rc1`. Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
+- [ ] Verify local CPack package names and versions against `.release.toml`: `cdm-0.5.1-rc1-Linux.deb` / `.rpm`, internal version `0.5.1~rc1`. Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
 - [ ] Verify the Arch PKGBUILD source checksum before publication; it currently uses `sha256sums=('SKIP')`.
 - [ ] Check each package's dependencies, file list, autostart entry, and remove/upgrade behavior.
 
@@ -74,7 +74,7 @@ While the project has no Authenticode certificate, set the repository variable `
 
 ## Publish only after acceptance
 
-- [ ] Create the matching `v0.4.2-rc1` tag from the intended commit and verify its signature.
+- [ ] Create the matching `v0.5.1-rc1` tag from the intended commit and verify its signature.
 - [ ] Generate `SHA256SUMS.txt` from the exact files to upload, then run `sha256sum -c SHA256SUMS.txt` in that directory.
 - [ ] Upload artifacts, checksums, SBOM, provenance, and release notes to the matching release.
 - [ ] Check each public download URL and installation command on a clean target.

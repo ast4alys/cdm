@@ -9,6 +9,26 @@ list the commits between release tags.
 
 ## [Unreleased]
 
+## [0.5.1-rc1] - 2026-12-15
+
+### Added
+
+- Windows 11 x64 port: native daemon, CLI, HTTP engine, platform storage, scanner, history import/export, managed updates, browser native host, and the GPUI desktop client.
+- Per-user offline Windows setup with a WiX MSI payload, Programs and Features registration, a desktop shortcut, and complete uninstall cleanup.
+- Cross-platform release pipeline with Windows build and signing candidates, a qualification gate, Linux package jobs, and one publication step.
+- `CDM_WINDOWS_MODE=unsigned` release mode for publishing unsigned Windows installers with signed update metadata until an Authenticode certificate is available.
+
+### Changed
+
+- Pull-request CI builds and verifies the Windows desktop client, Rust suite, and IPC protocol from one test build.
+- Windows dependency setup uses pinned tools and shares Cargo caches across CMake and Rust checks.
+
+### Fixed
+
+- Windows downloads keep their file extensions, appear immediately in the desktop list, and resume HTTP transfers after a daemon restart.
+- The Windows GUI embeds the Common Controls v6 manifest and uses a portable daylight-time constant.
+- Windows Programs and Features registration is retained through updates and removed on uninstall.
+
 ## [0.4.2-rc1] - 2026-12-11
 
 ### Changed
@@ -123,7 +143,8 @@ list the commits between release tags.
 - Scanner command and arguments are included in JSON only with `--include-secrets`.
 - Captured browser context stays in memory and is not persisted beyond the `requires_browser_context` flag.
 
-[Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.4.2-rc1...HEAD
+[Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.5.1-rc1...HEAD
+[0.5.1-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc1
 [0.4.2-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.2-rc1
 [0.4.1-rc2]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2
 [0.4.0-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.0-rc1

@@ -2,14 +2,17 @@
 
 [Project website](https://opu-hossain.github.io/cdm/) · [Downloads on GitHub](https://github.com/opu-hossain/cdm/releases)
 
-cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optional Chromium and Firefox browser integration. The current `v0.4.2-rc1` release supports Linux. A native Windows 11 x64 port is available for testing from source and is undergoing release qualification. macOS is planned.
+cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optional Chromium and Firefox browser integration. The current `v0.5.1-rc1` release supports Linux. A native Windows 11 x64 port ships as an unsigned installer while code signing is pending. macOS is planned.
 
 ## Status
 
-The current release is [`v0.4.2-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.4.2-rc1) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md), [key rotation](docs/key-rotation.md), and [reproducible builds](docs/reproducible-builds.md).
+The current release is [`v0.5.1-rc1`](https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc1) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, an unsigned Windows setup EXE, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md), [key rotation](docs/key-rotation.md), and [reproducible builds](docs/reproducible-builds.md).
 
 When a release includes Windows, download `cdm-<version>-windows-x86_64-setup.exe`
-from that release. Run it from your Windows account, then launch cdm from Start.
+from that release. The installer is not Authenticode-signed yet, so Windows
+SmartScreen may show a warning; the release notes list the setup SHA-256, and
+you can verify it against `SHA256SUMS.txt`. Run the setup from your Windows
+account, then launch cdm from Start.
 The same offline wizard upgrades an existing installation when you run a newer
 setup. On the first setup page, enable **Add cdm to my PATH** if you want to use the
 CLI from a new terminal. Choose **Browser setup** after installation to load
@@ -38,7 +41,7 @@ The download engine, SQLite persistence, and IPC contracts are platform-neutral,
 its SHA-256 against the release's `SHA256SUMS.txt` before extracting anything:
 
 ```sh
-curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.4.2-rc1/install.sh
+curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.5.1-rc1/install.sh
 chmod +x install.sh
 ./install.sh --prefix "$HOME/.local"
 ~/.local/bin/cdm gui
@@ -52,9 +55,9 @@ resulting `<root>/versions/<version>` + `current` layout supports
 Download the AppImage directly if you prefer a single file:
 
 ```sh
-curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.4.2-rc1/cdm-0.4.2-rc1-linux-x86_64.AppImage
-chmod +x cdm-0.4.2-rc1-linux-x86_64.AppImage
-./cdm-0.4.2-rc1-linux-x86_64.AppImage
+curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.5.1-rc1/cdm-0.5.1-rc1-linux-x86_64.AppImage
+chmod +x cdm-0.5.1-rc1-linux-x86_64.AppImage
+./cdm-0.5.1-rc1-linux-x86_64.AppImage
 ```
 
 AppImage installs are replaced in place by `cdm update apply` with a
@@ -65,7 +68,7 @@ AppImage installs are replaced in place by `cdm update apply` with a
 Install the published package directly:
 
 ```sh
-sudo pacman -U https://github.com/opu-hossain/cdm/releases/download/v0.4.2-rc1/cdm-0.4.2-rc1-linux-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/opu-hossain/cdm/releases/download/v0.5.1-rc1/cdm-0.5.1-rc1-linux-x86_64.pkg.tar.zst
 ```
 
 The binary AUR package (`cdm-bin`) and the in-repo `packaging/arch/PKGBUILD`
@@ -94,14 +97,14 @@ cmake --preset package  # Release, /usr prefix, cdm-gui, reproducible flags
 
 ## Install a locally built package
 
-Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.4.2-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.4.2-rc1-linux-amd64.deb`, `cdm-0.4.2-rc1-linux-x86_64.rpm`, and `cdm-0.4.2-rc1-linux-x86_64.pkg.tar.zst`.
+Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.5.1-rc1`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.5.1-rc1-linux-amd64.deb`, `cdm-0.5.1-rc1-linux-x86_64.rpm`, and `cdm-0.5.1-rc1-linux-x86_64.pkg.tar.zst`.
 
 ### Debian or Ubuntu
 
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G DEB
-sudo apt install ./cdm-0.4.2-rc1-Linux.deb
+sudo apt install ./cdm-0.5.1-rc1-Linux.deb
 ```
 
 ### Fedora or RHEL
@@ -109,7 +112,7 @@ sudo apt install ./cdm-0.4.2-rc1-Linux.deb
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G RPM
-sudo dnf install ./cdm-0.4.2-rc1-Linux.rpm
+sudo dnf install ./cdm-0.5.1-rc1-Linux.rpm
 ```
 
 ### Arch Linux
