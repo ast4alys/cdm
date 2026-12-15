@@ -214,7 +214,7 @@ function renderWindows(release) {
     const size = release.setup.size > 0 ? ` · ${(release.setup.size / 1024 ** 2).toFixed(1)} MiB` : '';
     detail.textContent = `${base}${size}`;
   }
-  if (status) status.textContent = release.tag;
+  if (status) status.textContent = 'Available';
 }
 
 renderHero(detectPlatform(navigator), {});
