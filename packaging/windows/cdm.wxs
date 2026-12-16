@@ -14,8 +14,34 @@
     <Property Id="CDM_BUNDLE_ID" Secure="yes" />
     <Property Id="CDM_BUNDLE_FILE" Secure="yes" />
     <Property Id="CDM_ADD_TO_PATH" Secure="yes" />
+    <Property Id="CDM_INSTALL_DIR" Secure="yes" />
+    <Property Id="CDM_DESKTOP_SHORTCUT" Value="1" Secure="yes" />
+    <Property Id="CDM_START_MENU_SHORTCUT" Value="1" Secure="yes" />
+    <Property Id="CDM_START_MENU_FOLDER" Value="Core Download Manager" Secure="yes" />
+    <Property Id="CDM_START_ON_LOGIN" Value="0" Secure="yes" />
+    <Property Id="CDM_REMOVE_USER_DATA" Secure="yes" />
+    <Property Id="CDM_REGISTERED_DIR" Secure="yes">
+      <RegistrySearch Id="RegisteredInstallation" Root="HKCU"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\org.cdm"
+                      Name="InstallLocation" Type="raw" />
+    </Property>
+    <Property Id="CDM_REGISTERED_MENU" Secure="yes">
+      <RegistrySearch Id="RegisteredStartMenu" Root="HKCU" Key="Software\cdm\Installer"
+                      Name="StartMenuFolder" Type="raw" />
+    </Property>
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <MediaTemplate EmbedCab="yes" />
+    <SetProperty Id="CdmInstallFolder" Action="CdmUseRegisteredDirectory" Value="[CDM_REGISTERED_DIR]"
+                 Before="CostFinalize" Sequence="execute" Condition="CDM_REGISTERED_DIR" />
+    <SetProperty Id="CdmInstallFolder" Action="CdmUseSelectedDirectory" Value="[CDM_INSTALL_DIR]"
+                 Before="CdmUseRegisteredDirectory" Sequence="execute"
+                 Condition="CDM_INSTALL_DIR AND NOT CDM_REGISTERED_DIR" />
+    <SetDirectory Id="CdmStartMenuFolder" Action="CdmUseRegisteredMenu"
+                  Value="[ProgramMenuFolder][CDM_REGISTERED_MENU]" Sequence="execute"
+                  Condition="CDM_REGISTERED_MENU" />
+    <SetDirectory Id="CdmStartMenuFolder" Action="CdmUseSelectedMenu"
+                  Value="[ProgramMenuFolder][CDM_START_MENU_FOLDER]" Sequence="execute"
+                  Condition="NOT CDM_REGISTERED_MENU" />
     <SetProperty Id="REINSTALLMODE" Value="amus" Before="CostInitialize" Sequence="execute"
                  Condition="WIX_UPGRADE_DETECTED" />
 
@@ -55,7 +81,9 @@
     <Feature Id="ProductFeature" Title="cdm" Level="1">
       <ComponentGroupRef Id="DesktopPayload" />
       <ComponentRef Id="InstallSourceMarker" />
-      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="CdmStartMenuShortcut" />
+      <ComponentRef Id="CdmStartupShortcut" />
+      <ComponentRef Id="InstallOptions" />
       <ComponentRef Id="UninstallRegistration" />
       <ComponentRef Id="DesktopShortcut" />
       <ComponentRef Id="UserPath" />
@@ -72,8 +100,11 @@
         </Directory>
       </Directory>
     </StandardDirectory>
-    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="CdmStartMenuFolder" Name="Core Download Manager" />
+    </StandardDirectory>
     <StandardDirectory Id="DesktopFolder" />
+    <StandardDirectory Id="StartupFolder" />
     <Icon Id="cdm.ico" SourceFile="$(var.IconSource)" />
 
     <Component Id="UserPath" Guid="DB7C044B-4CE6-4FC5-A249-E378230DEA4B"
@@ -95,12 +126,29 @@
                      Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
-    <Component Id="StartMenuShortcut" Guid="1B65C9DF-2ACF-4D85-AC59-3B9F424DE197"
-               Directory="ProgramMenuFolder">
+    <Component Id="CdmStartMenuShortcut" Guid="635A97E9-7697-43AD-A5F9-5E5B0D89EF8C"
+               Directory="CdmStartMenuFolder" Condition='CDM_START_MENU_SHORTCUT = "1"'>
       <Shortcut Id="StartCdm" Name="cdm" Target="[CdmInstallFolder]cdm-gui.exe"
-                WorkingDirectory="CdmInstallFolder" />
-      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="StartMenuShortcut"
+                WorkingDirectory="CdmInstallFolder" Icon="cdm.ico" IconIndex="0" />
+      <RemoveFolder Id="RemoveCdmStartMenu" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="GroupedStartMenuShortcut"
                      Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="CdmStartupShortcut" Guid="9A338D2F-D26C-4D40-880C-18710F9AC2EF"
+               Directory="StartupFolder" Condition='CDM_START_ON_LOGIN = "1"'>
+      <Shortcut Id="StartupCdm" Name="cdm" Target="[CdmInstallFolder]cdm-gui.exe"
+                WorkingDirectory="CdmInstallFolder" Icon="cdm.ico" IconIndex="0" />
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="StartupShortcut"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="InstallOptions" Guid="2D62875E-F54F-40F7-954B-D3E4D83A9D81"
+               Directory="CdmInstallFolder">
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="DesktopSelected"
+                     Type="string" Value="[CDM_DESKTOP_SHORTCUT]" KeyPath="yes" />
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="StartMenuSelected"
+                     Type="string" Value="[CDM_START_MENU_SHORTCUT]" />
+      <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="StartMenuFolder"
+                     Type="string" Value="[CDM_START_MENU_FOLDER]" />
     </Component>
     <!-- The MSI keeps this entry with the installed files. Burn's per-bundle
          registration stays hidden, and the cached setup handles removal. -->
@@ -113,6 +161,7 @@
         <RegistryValue Name="Publisher" Type="string" Value="[Manufacturer]" />
         <RegistryValue Name="DisplayIcon" Type="string" Value="[CdmInstallFolder]cdm-gui.exe" />
         <RegistryValue Name="InstallLocation" Type="string" Value="[CdmInstallFolder]" />
+        <RegistryValue Name="EstimatedSize" Type="integer" Value="$(var.EstimatedSizeKiB)" />
         <RegistryValue Name="NoModify" Type="integer" Value="1" />
         <RegistryValue Name="NoRepair" Type="integer" Value="1" />
         <RegistryValue Name="UninstallString" Type="string"
@@ -122,7 +171,7 @@
       </RegistryKey>
     </Component>
     <Component Id="DesktopShortcut" Guid="ED909F01-CD39-4D17-AB2E-1B418FE316F3"
-               Directory="DesktopFolder">
+               Directory="DesktopFolder" Condition='CDM_DESKTOP_SHORTCUT = "1"'>
       <Shortcut Id="DesktopCdm" Name="cdm" Target="[CdmInstallFolder]cdm-gui.exe"
                 WorkingDirectory="CdmInstallFolder" Icon="cdm.ico" IconIndex="0" />
       <RegistryValue Root="HKCU" Key="Software\cdm\Installer" Name="DesktopShortcut"

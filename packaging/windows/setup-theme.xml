@@ -1,62 +1,173 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Theme xmlns="http://wixtoolset.org/schemas/v4/thmutil">
-  <Font Id="0" Height="-13" Weight="400" Foreground="windowtext" Background="window">Segoe UI</Font>
-  <Font Id="1" Height="-24" Weight="500" Foreground="windowtext" Background="window">Segoe UI</Font>
-  <Window Width="470" Height="250" HexStyle="100a0000" FontId="0" Caption="#(loc.Caption)">
-    <Label X="20" Y="16" Width="-20" Height="36" FontId="1" Visible="yes" DisablePrefix="yes">#(loc.Title)</Label>
-    <Page Name="Loading" />
+  <Font Id="0" Height="-14" Weight="400" Foreground="windowtext" Background="window">Segoe UI</Font>
+  <Font Id="1" Height="-25" Weight="600" Foreground="windowtext" Background="window">Segoe UI</Font>
+  <Font Id="2" Height="-14" Weight="600" Foreground="windowtext" Background="window">Segoe UI</Font>
+  <Window Width="640" Height="414" HexStyle="100a0000" FontId="0" Caption="Core Download Manager Setup">
+    <ImageControl X="0" Y="0" Width="156" Height="414" ImageFile="setup-rail.png" Visible="yes" />
+
+    <Page Name="Loading">
+      <Label X="182" Y="31" Width="-24" Height="35" FontId="1">Core Download Manager</Label>
+      <Label X="182" Y="83" Width="-24" Height="35" FontId="0">Preparing setup…</Label>
+    </Page>
     <Page Name="Help">
-      <Label X="20" Y="65" Width="-20" Height="125" FontId="0" DisablePrefix="yes">#(loc.HelpText)</Label>
-      <Button Name="HelpCloseButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
+      <Label X="182" Y="31" Width="-24" Height="35" FontId="1">Setup options</Label>
+      <Label X="182" Y="82" Width="-24" Height="224" FontId="0" DisablePrefix="yes">#(loc.HelpText)</Label>
+      <Button Name="HelpCloseButton" X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
         <Text>#(loc.HelpCloseButton)</Text>
         <CloseWindowAction />
       </Button>
     </Page>
+
+    <!-- Burn owns the Install page. Return here from Additional Tasks so its progress transition hides the review. -->
     <Page Name="Install">
-      <Label X="20" Y="65" Width="-20" Height="40" FontId="0">Install cdm on your Windows</Label>
-      <Checkbox Name="CdmAddToPath" X="20" Y="108" Width="-20" Height="24" FontId="0" TabStop="yes">Add cdm to my PATH</Checkbox>
-      <Label X="20" Y="138" Width="-20" Height="38" FontId="0">Run cdm from a new PowerShell or Command Prompt window.</Label>
-      <Button Name="InstallButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">#(loc.InstallInstallButton)</Button>
-      <Button Name="InstallCancelButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
-        <Text>#(loc.InstallCancelButton)</Text>
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1" VisibleCondition="NOT CdmWizardReview">Welcome to CDM</Label>
+      <Label X="182" Y="88" Width="-24" Height="59" FontId="0" VisibleCondition="NOT CdmWizardReview">Setup will install Core Download Manager for your Windows account. Select Next to review the license and choose your installation options.</Label>
+      <Label X="182" Y="169" Width="-24" Height="24" FontId="2" VisibleCondition="NOT CdmWizardReview">Version [CdmProductVersion]</Label>
+      <Button X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes" VisibleCondition="NOT CdmWizardReview">
+        <Text>Next</Text>
+        <ChangePageAction Page="License" />
+      </Button>
+
+      <Label Name="CdmReviewTitle" X="182" Y="31" Width="-24" Height="38" FontId="1" VisibleCondition="CdmWizardReview">Ready to install</Label>
+      <Label X="182" Y="88" Width="-24" Height="24" FontId="2" VisibleCondition="CdmWizardReview">Destination</Label>
+      <Label X="182" Y="115" Width="-24" Height="56" FontId="0" DisablePrefix="yes" VisibleCondition="CdmWizardReview">[CdmInstallDir]</Label>
+      <Label X="182" Y="171" Width="-24" Height="24" FontId="2" VisibleCondition="CdmWizardReview">Shortcuts and integration</Label>
+      <Label X="182" Y="199" Width="-24" Height="22" FontId="0" VisibleCondition="CdmWizardReview AND CdmDesktopShortcut">Desktop shortcut</Label>
+      <Label X="182" Y="223" Width="-24" Height="22" FontId="0" DisablePrefix="yes" VisibleCondition="CdmWizardReview AND CdmStartMenuShortcut">Start Menu folder: [CdmStartMenuFolder]</Label>
+      <Label X="182" Y="247" Width="-24" Height="22" FontId="0" VisibleCondition="CdmWizardReview AND CdmStartOnLogin">Open CDM when you sign in</Label>
+      <Label X="182" Y="271" Width="-24" Height="22" FontId="0" VisibleCondition="CdmWizardReview AND CdmAddToPath">Add cdm to your PATH</Label>
+      <Label X="182" Y="199" Width="-24" Height="24" FontId="0" VisibleCondition="CdmWizardReview AND NOT CdmDesktopShortcut AND NOT CdmStartMenuShortcut AND NOT CdmStartOnLogin AND NOT CdmAddToPath">No optional tasks selected.</Label>
+      <Button X="-224" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes" VisibleCondition="CdmWizardReview">
+        <Text>Back</Text>
+        <ChangePageAction Page="Tasks" />
+      </Button>
+      <Button Name="InstallButton" X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">Install</Button>
+      <Button Name="InstallCancelButton" X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Cancel</Text>
         <CloseWindowAction />
       </Button>
     </Page>
-    <Page Name="Progress">
-      <Label X="20" Y="65" Width="-20" Height="24" FontId="0">#(loc.ProgressHeader)</Label>
-      <Label Name="OverallProgressPackageText" X="20" Y="98" Width="-20" Height="24" FontId="0" DisablePrefix="yes" />
-      <Progressbar Name="OverallCalculatedProgressbar" X="20" Y="130" Width="-20" Height="16" />
-      <Button Name="ProgressCancelButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">#(loc.ProgressCancelButton)</Button>
+
+    <Page Name="License">
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1">License agreement</Label>
+      <Label X="182" Y="81" Width="-24" Height="23" FontId="0">Read the MIT License before continuing.</Label>
+      <Richedit Name="EulaRichedit" X="182" Y="113" Width="-24" Height="193" FontId="0" HexStyle="00200804" TabStop="yes" />
+      <Checkbox Name="CdmLicenseAccepted" X="182" Y="320" Width="-24" Height="26" FontId="0" TabStop="yes">I accept the license terms</Checkbox>
+      <Button Name="CdmLicenseBack" X="-224" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Back</Text>
+        <ChangePageAction Page="Install" />
+      </Button>
+      <Button Name="CdmLicenseNext" X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Next</Text>
+        <ChangePageAction Page="Destination" />
+      </Button>
+      <Button X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Cancel</Text>
+        <CloseWindowAction />
+      </Button>
     </Page>
+
+    <Page Name="Destination">
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1">Installation folder</Label>
+      <Label X="182" Y="82" Width="-24" Height="54" FontId="0" VisibleCondition="NOT CdmHasInstall">Use the default CDM folder or choose a new or empty folder on a local NTFS drive.</Label>
+      <Label X="182" Y="82" Width="-24" Height="54" FontId="0" VisibleCondition="CdmHasInstall">Setup will use the folder where Core Download Manager is already installed.</Label>
+      <Editbox Name="CdmInstallDir" X="182" Y="142" Width="-124" Height="27" FontId="0" TabStop="yes" EnableCondition="NOT CdmHasInstall" />
+      <Button X="-24" Y="141" Width="92" Height="28" FontId="0" TabStop="yes" EnableCondition="NOT CdmHasInstall">
+        <Text>Browse…</Text>
+        <BrowseDirectoryAction VariableName="CdmInstallDir" />
+      </Button>
+      <Label Name="CdmSpace" X="182" Y="192" Width="-24" Height="60" FontId="0" DisablePrefix="yes" />
+      <Button X="-224" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Back</Text>
+        <ChangePageAction Page="License" />
+      </Button>
+      <Button Name="CdmDestinationNext" X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Next</Text>
+        <ChangePageAction Page="Tasks" />
+      </Button>
+      <Button X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Cancel</Text>
+        <CloseWindowAction />
+      </Button>
+    </Page>
+
+    <Page Name="Tasks">
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1">Additional tasks</Label>
+      <Label X="182" Y="82" Width="-24" Height="25" FontId="2">Shortcuts</Label>
+      <Checkbox Name="CdmDesktopShortcut" X="182" Y="111" Width="-24" Height="26" FontId="0" TabStop="yes">Create a desktop shortcut</Checkbox>
+      <Checkbox Name="CdmStartMenuShortcut" X="182" Y="139" Width="-24" Height="26" FontId="0" TabStop="yes">Create a Start Menu shortcut</Checkbox>
+      <Label Name="CdmStartMenuFolder" X="202" Y="170" Width="-24" Height="26" FontId="0" DisablePrefix="yes">Folder: [CdmStartMenuFolder]</Label>
+      <Label X="182" Y="218" Width="-24" Height="25" FontId="2">Windows integration</Label>
+      <Checkbox Name="CdmStartOnLogin" X="182" Y="247" Width="-24" Height="26" FontId="0" TabStop="yes">Open Core Download Manager when I sign in</Checkbox>
+      <Checkbox Name="CdmAddToPath" X="182" Y="275" Width="-24" Height="26" FontId="0" TabStop="yes">Add cdm to my PATH</Checkbox>
+      <Label X="182" Y="313" Width="-24" Height="34" FontId="0">Browser setup is available after installation.</Label>
+      <Button X="-224" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Back</Text>
+        <ChangePageAction Page="Destination" />
+      </Button>
+      <Button Name="CdmTasksNext" X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Next</Text>
+        <ChangePageAction Page="Install" />
+      </Button>
+      <Button X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Cancel</Text>
+        <CloseWindowAction />
+      </Button>
+    </Page>
+
     <Page Name="Modify">
-      <Label X="20" Y="65" Width="-20" Height="24" FontId="0">#(loc.ModifyHeader)</Label>
-      <Label X="20" Y="100" Width="-20" Height="50" FontId="0">Uninstall removes cdm, its settings, logs, and download history. Your downloaded files are kept.</Label>
-      <Button Name="RepairButton" X="-220" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">#(loc.ModifyRepairButton)</Button>
-      <Button Name="UninstallButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">#(loc.ModifyUninstallButton)</Button>
-      <Button Name="ModifyCancelButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
-        <Text>#(loc.ModifyCancelButton)</Text>
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1">Remove Core Download Manager</Label>
+      <Label X="182" Y="83" Width="-24" Height="62" FontId="0">Setup will remove the application, its shortcuts, and its Windows and browser registrations. Your downloaded files will be kept.</Label>
+      <Label X="182" Y="156" Width="-24" Height="48" FontId="0">Save your work and close any CDM windows. Setup will ask the daemon to stop before removing its files.</Label>
+      <Checkbox Name="CdmRemoveData" X="182" Y="230" Width="-24" Height="27" FontId="0" TabStop="yes">Remove settings, download history, and logs</Checkbox>
+      <Label X="202" Y="264" Width="-24" Height="47" FontId="0">Leave this clear to reuse your data if you install CDM again.</Label>
+      <Button Name="RepairButton" X="-224" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">Repair</Button>
+      <Button Name="UninstallButton" X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">Uninstall</Button>
+      <Button Name="ModifyCancelButton" X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Cancel</Text>
         <CloseWindowAction />
       </Button>
     </Page>
+
+    <Page Name="Progress">
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1" VisibleCondition="WixBundleAction = 4">Removing CDM</Label>
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1" VisibleCondition="WixBundleAction &lt;&gt; 4">Setting up CDM</Label>
+      <Label X="182" Y="88" Width="-24" Height="46" FontId="0">Please wait while Windows applies your changes.</Label>
+      <Label Name="OverallProgressPackageText" X="182" Y="146" Width="-24" Height="24" FontId="2" DisablePrefix="yes" />
+      <Progressbar Name="OverallCalculatedProgressbar" X="182" Y="180" Width="-24" Height="16" />
+      <Label Name="ExecuteProgressActionDataText" X="182" Y="212" Width="-24" Height="75" FontId="0" DisablePrefix="yes" />
+      <Button Name="ProgressCancelButton" X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">Cancel</Button>
+    </Page>
+
     <Page Name="Success">
-      <Label X="20" Y="65" Width="-20" Height="24" FontId="0">#(loc.SuccessHeader)</Label>
-      <Label X="20" Y="100" Width="-20" Height="44" FontId="0" VisibleCondition="WixBundleAction = 6">Use Browser setup to enable cdm in Chrome, Edge, or Firefox.</Label>
-      <Label X="20" Y="150" Width="-20" Height="42" FontId="0" VisibleCondition="WixStdBARestartRequired">#(loc.SuccessRestartText)</Label>
-      <Button Name="LaunchButton" X="20" Y="-16" Width="115" Height="25" FontId="0" TabStop="yes" HideWhenDisabled="yes">Browser setup</Button>
-      <Button Name="SuccessRestartButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.SuccessRestartButton)</Button>
-      <Button Name="SuccessCloseButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
-        <Text>#(loc.SuccessCloseButton)</Text>
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1" VisibleCondition="WixBundleAction = 4">Uninstall complete</Label>
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1" VisibleCondition="WixBundleAction &lt;&gt; 4">Setup complete</Label>
+      <Label X="182" Y="88" Width="-24" Height="64" FontId="0" VisibleCondition="WixBundleAction = 4 AND NOT CdmRemoveData">Core Download Manager was removed. Your settings, download history, logs, and downloaded files were kept.</Label>
+      <Label X="182" Y="88" Width="-24" Height="64" FontId="0" VisibleCondition="WixBundleAction = 4 AND CdmRemoveData">Core Download Manager and its local settings, download history, and logs were removed. Your downloaded files were kept.</Label>
+      <Label X="182" Y="88" Width="-24" Height="52" FontId="0" VisibleCondition="WixBundleAction &lt;&gt; 4">Core Download Manager is ready to use.</Label>
+      <Checkbox Name="CdmLaunch" X="182" Y="151" Width="-24" Height="26" FontId="0" TabStop="yes" VisibleCondition="WixBundleAction = 6 AND NOT WixStdBARestartRequired">Launch Core Download Manager</Checkbox>
+      <Button Name="CdmBrowserSetup" X="182" Y="200" Width="124" Height="28" FontId="0" TabStop="yes" VisibleCondition="WixBundleAction = 6 AND NOT WixStdBARestartRequired">Browser setup</Button>
+      <Label X="182" Y="269" Width="-24" Height="52" FontId="0" VisibleCondition="WixStdBARestartRequired">#(loc.SuccessRestartText)</Label>
+      <Button Name="SuccessRestartButton" X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.SuccessRestartButton)</Button>
+      <Button Name="CdmFinishInstall" X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes" VisibleCondition="WixBundleAction = 6 AND NOT WixStdBARestartRequired">
+        <Text>Finish</Text>
+        <CloseWindowAction />
+      </Button>
+      <Button Name="SuccessCloseButton" X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes" VisibleCondition="WixBundleAction &lt;&gt; 6 OR WixStdBARestartRequired">
+        <Text>Finish</Text>
         <CloseWindowAction />
       </Button>
     </Page>
+
     <Page Name="Failure">
-      <Label X="20" Y="65" Width="-20" Height="24" FontId="0">#(loc.FailureHeader)</Label>
-      <Hypertext Name="FailureLogFileLink" X="20" Y="88" Width="-20" Height="46" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureHyperlinkLogText)</Hypertext>
-      <Hypertext Name="FailureMessageText" X="20" Y="136" Width="-20" Height="38" FontId="0" TabStop="yes" />
-      <Label X="20" Y="176" Width="-20" Height="38" FontId="0">If cdm files are in use, exit cdm and close browsers using its extension before retrying setup.</Label>
-      <Button Name="FailureRestartButton" X="-120" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureRestartButton)</Button>
-      <Button Name="FailureCloseButton" X="-20" Y="-16" Width="90" Height="25" FontId="0" TabStop="yes">
-        <Text>#(loc.FailureCloseButton)</Text>
+      <Label X="182" Y="31" Width="-24" Height="38" FontId="1">Setup could not finish</Label>
+      <Hypertext Name="FailureLogFileLink" X="182" Y="88" Width="-24" Height="46" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureHyperlinkLogText)</Hypertext>
+      <Hypertext Name="FailureMessageText" X="182" Y="146" Width="-24" Height="105" FontId="0" TabStop="yes" />
+      <Label X="182" Y="273" Width="-24" Height="50" FontId="0">If CDM files are in use, exit CDM and close browsers using its extension before trying again.</Label>
+      <Button Name="FailureRestartButton" X="-124" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureRestartButton)</Button>
+      <Button Name="FailureCloseButton" X="-24" Y="-20" Width="92" Height="28" FontId="0" TabStop="yes">
+        <Text>Close</Text>
         <CloseWindowAction />
       </Button>
     </Page>

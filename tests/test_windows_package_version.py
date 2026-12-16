@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 
 
 VERSION_SCRIPT = Path(__file__).resolve().parents[1] / "scripts/version.py"
@@ -16,6 +18,37 @@ sys.path.insert(0, str(VERSION_SCRIPT.parent))
 
 
 class WindowsPackageVersionTest(unittest.TestCase):
+    def test_uninstall_state_cleanup_requires_explicit_opt_in(self):
+        root = VERSION_SCRIPT.parents[1]
+        prepare = runpy.run_path(str(root / "packaging/windows/prepare-msi.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory)
+            stage = temporary / "stage"
+            stage.mkdir()
+            (stage / "cdm.exe").write_bytes(b"fixture")
+            (stage / "browser").mkdir()
+            for browser in ("chromium", "firefox"):
+                with zipfile.ZipFile(stage / f"browser/cdm-{browser}.zip", "w") as archive:
+                    archive.writestr("background.js", 'const HOST_NAME = "org.cdm.browser";')
+                    archive.writestr("manifest.json", json.dumps({
+                        "browser_specific_settings": {"gecko": {"id": "test@example.com"}},
+                    }))
+
+            payload = temporary / "payload.wxs"
+            installed_bytes = prepare["write_payload"](stage, [Path("cdm.exe")], payload)
+            self.assertGreater(installed_bytes, (stage / "cdm.exe").stat().st_size)
+            ns = {"w": prepare["WIX_NS"]}
+            xml = ET.parse(payload)
+            properties = {node.attrib["Id"]: node.attrib for node in xml.findall(".//w:SetProperty", ns)}
+            removals = {node.attrib["Name"]: properties[node.attrib["Property"]]
+                        for node in xml.findall(".//w:RemoveFile", ns)}
+            final_removal = 'Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+            for name in ("downloads.db", "downloads.db-wal", "config.toml", "gui.log"):
+                self.assertEqual(removals[name]["Condition"],
+                                 final_removal + ' AND CDM_REMOVE_USER_DATA = "1"')
+            self.assertEqual(removals["cdm.exe"]["Condition"], final_removal)
+            self.assertNotIn("cdm.lnk", removals, "MSI shortcut components own shortcut removal")
+
     def encode(self, version, channel, rc=1):
         with tempfile.TemporaryDirectory() as directory:
             release = Path(directory) / ".release.toml"

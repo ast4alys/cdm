@@ -74,10 +74,10 @@ if ($media.Count -ne 1 -or $media[0] -notmatch '^#.+$' -or $media[0].Substring(1
 
 $shortcuts = @(Read-Column 'SELECT `Directory_` FROM `Shortcut`')
 $targets = @(Read-Column 'SELECT `Target` FROM `Shortcut`')
-if ($shortcuts.Count -ne 2 -or 'ProgramMenuFolder' -cnotin $shortcuts -or
-    'DesktopFolder' -cnotin $shortcuts -or
+if ($shortcuts.Count -ne 3 -or 'CdmStartMenuFolder' -cnotin $shortcuts -or
+    'DesktopFolder' -cnotin $shortcuts -or 'StartupFolder' -cnotin $shortcuts -or
     @($targets | Where-Object { $_ -cne '[CdmInstallFolder]cdm-gui.exe' }).Count -ne 0) {
-    throw 'Expected Start and desktop shortcuts to the CDM GUI.'
+    throw 'Expected Start Menu, desktop, and sign-in shortcuts to the CDM GUI.'
 }
 
 $bundleId = $chain[0].SelectSingleNode('b:MsiProperty[@Id="CDM_BUNDLE_ID"]', $ns)
@@ -92,7 +92,13 @@ $uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\org.cdm'
 $uninstallValues = @{
     DisplayName = 'cdm'
     DisplayVersion = $version
+    Publisher = '[Manufacturer]'
+    DisplayIcon = '[CdmInstallFolder]cdm-gui.exe'
     UninstallString = '"[LocalAppDataFolder]Package Cache\[CDM_BUNDLE_ID]\[CDM_BUNDLE_FILE]" /burn.clean.room /uninstall'
+}
+$estimate = @(Read-Column ('SELECT `Value` FROM `Registry` WHERE `Root` = 1 AND `Key` = ''{0}'' AND `Name` = ''EstimatedSize''' -f $uninstallKey))
+if ($estimate.Count -ne 1 -or $estimate[0] -notmatch '^#[1-9][0-9]*$') {
+    throw 'Expected a positive installed size in KiB in the public uninstall registration.'
 }
 foreach ($name in $uninstallValues.Keys) {
     $values = @(Read-Column ('SELECT `Value` FROM `Registry` WHERE `Root` = 1 AND `Key` = ''{0}'' AND `Name` = ''{1}''' -f $uninstallKey, $name))
@@ -124,8 +130,55 @@ foreach ($browser in @('Google\Chrome', 'Microsoft\Edge', 'Mozilla')) {
 }
 
 [xml]$theme = Get-Content -LiteralPath "$inspect/ba/thm.xml" -Raw
-if (!$theme.SelectSingleNode("//*[local-name()='Page' and @Name='Install']/*[local-name()='Checkbox' and @Name='CdmAddToPath']")) {
-    throw 'The setup theme is missing the PATH checkbox.'
+$productVersion = $bundle.SelectSingleNode("b:Variable[@Id='CdmProductVersion']", $ns)
+$welcomeVersion = $theme.SelectSingleNode("//*[local-name()='Page' and @Name='Install']/*[local-name()='Label' and normalize-space(.)='Version [CdmProductVersion]']")
+if (!$productVersion -or $productVersion.GetAttribute('Value') -cne $version -or !$welcomeVersion) {
+    throw "Expected the wizard to display the release version $version."
+}
+foreach ($control in @{
+    Install = @('CdmReviewTitle', 'InstallButton')
+    License = @('EulaRichedit', 'CdmLicenseAccepted')
+    Destination = @('CdmInstallDir', 'CdmSpace')
+    Tasks = @('CdmDesktopShortcut', 'CdmStartMenuShortcut', 'CdmStartOnLogin', 'CdmAddToPath')
+    Modify = @('CdmRemoveData', 'UninstallButton')
+    Progress = @('OverallCalculatedProgressbar')
+    Success = @('CdmLaunch', 'CdmBrowserSetup', 'CdmFinishInstall')
+}.GetEnumerator()) {
+    foreach ($name in $control.Value) {
+        if (!$theme.SelectSingleNode("//*[local-name()='Page' and @Name='$($control.Key)']//*[@Name='$name']")) {
+            throw "Missing wizard control $($control.Key)/$name."
+        }
+    }
+}
+foreach ($asset in @('setup-rail.png', 'license.rtf', 'cdm-setup-wizard.dll')) {
+    if (!(Test-Path -LiteralPath "$inspect/ba/$asset" -PathType Leaf)) {
+        throw "The bootstrapper container is missing $asset."
+    }
+}
+$tasksPage = $theme.SelectSingleNode("//*[local-name()='Page' and @Name='Tasks']")
+if (!$tasksPage.SelectSingleNode("./*[local-name()='Label' and @Name='CdmStartMenuFolder']") -or
+    $tasksPage.SelectSingleNode("./*[local-name()='Editbox']")) {
+    throw 'The Start Menu folder must be displayed as a fixed label.'
+}
+foreach ($setting in @{
+    CDM_INSTALL_DIR = '[CdmInstallDir]'
+    CDM_DESKTOP_SHORTCUT = '[CdmDesktopShortcut]'
+    CDM_START_MENU_SHORTCUT = '[CdmStartMenuShortcut]'
+    CDM_START_MENU_FOLDER = '[CdmStartMenuFolder]'
+    CDM_START_ON_LOGIN = '[CdmStartOnLogin]'
+    CDM_ADD_TO_PATH = '[CdmAddToPath]'
+    CDM_REMOVE_USER_DATA = '[CdmRemoveData]'
+}.GetEnumerator()) {
+    $binding = $chain[0].SelectSingleNode("b:MsiProperty[@Id='$($setting.Key)']", $ns)
+    if (!$binding -or $binding.GetAttribute('Value') -cne $setting.Value) {
+        throw "Expected the MSI property $($setting.Key) to be bound to $($setting.Value)."
+    }
+}
+foreach ($setting in @{CdmRemoveData = '0'; CdmLaunch = '1'; CdmStartOnLogin = '0'}.GetEnumerator()) {
+    $variable = $bundle.SelectSingleNode("b:Variable[@Id='$($setting.Key)']", $ns)
+    if (!$variable -or $variable.GetAttribute('Value') -cne $setting.Value) {
+        throw "Unexpected default for $($setting.Key)."
+    }
 }
 
 if ($VerifySignature) {
@@ -134,6 +187,7 @@ if ($VerifySignature) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not verify the attached Burn engine.' }
     & $VerifySignature $engine
     & $VerifySignature $msiPath
+    & $VerifySignature (Join-Path $inspect 'ba/cdm-setup-wizard.dll')
     & $VerifySignature $setup.FullName
 }
 Write-Host "Validated $($setup.Name): one embedded MSI with an internal cabinet."

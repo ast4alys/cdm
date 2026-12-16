@@ -16,15 +16,27 @@
   <ol>
     <li>Open <code>chrome://extensions</code> in Chrome or <code>edge://extensions</code> in Edge.</li>
     <li>Turn on <strong>Developer mode</strong> and select <strong>Load unpacked</strong>.</li>
-    <li>Select <code>%LOCALAPPDATA%\Programs\cdm\browser\chromium</code>.</li>
+    <li>Select <code id="chromium-path">the chromium folder beside this page</code>.</li>
   </ol>
   <h2>Firefox</h2>
   <ol>
     <li>Open <code>about:debugging#/runtime/this-firefox</code>.</li>
-    <li>Choose <strong>Load Temporary Add-on</strong> and open <code>%LOCALAPPDATA%\Programs\cdm\browser\firefox\manifest.json</code>.</li>
+    <li>Choose <strong>Load Temporary Add-on</strong> and open <code id="firefox-path">firefox\manifest.json beside this page</code>.</li>
   </ol>
   <p>Firefox removes temporary add-ons when it exits. Repeat these steps after restarting Firefox.</p>
   <h2>Combine YouTube video and audio</h2>
   <p>CDM uses FFmpeg to combine YouTube video and audio into one MP4. If FFmpeg is missing, CDM asks whether to download and install it for your Windows account when a YouTube download first needs it.</p>
 </main>
+<script>
+  if (location.protocol === 'file:') {
+    for (const [id, relative] of [
+      ['chromium-path', 'chromium'],
+      ['firefox-path', 'firefox/manifest.json'],
+    ]) {
+      const path = new URL(relative, location.href).pathname;
+      document.getElementById(id).textContent = decodeURIComponent(path)
+        .replace(/^\/(?=[a-z]:)/i, '').replaceAll('/', '\\');
+    }
+  }
+</script>
 </html>

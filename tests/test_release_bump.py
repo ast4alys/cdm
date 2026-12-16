@@ -149,7 +149,9 @@ def check_windows_package(root, product, msi_version):
         "directory": str(internal.resolve() / f"cdm-{product}-windows-x86_64"),
         "product": product,
         "msi": msi_version,
+        "estimatedSizeKiB": metadata["estimatedSizeKiB"],
     }
+    assert isinstance(metadata["estimatedSizeKiB"], int) and metadata["estimatedSizeKiB"] > 0
     browser_payload = pathlib.Path(metadata["directory"]) / "browser-payload/browser"
     extension_version = version(root, "extension")
     for browser in ("chromium", "firefox"):

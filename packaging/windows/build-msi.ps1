@@ -30,6 +30,7 @@ $buildOptions = @(
     'build', '-arch', 'x64',
     '-d', "MsiVersion=$($metadata.msi)",
     '-d', "ProductVersion=$($metadata.product)",
+    '-d', "EstimatedSizeKiB=$($metadata.estimatedSizeKiB)",
     '-d', "IconSource=$PSScriptRoot/../../resources/cdm.ico",
     '-d', "MarkerSource=$marker",
     '-d', "LifecycleSource=$lifecycle",
@@ -43,4 +44,5 @@ if ($Sign) { & $Sign $msi }
     Path = $msi
     ProductVersion = $metadata.product
     NumericVersion = $metadata.msi
+    EstimatedSizeKiB = $metadata.estimatedSizeKiB
 }

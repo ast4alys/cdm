@@ -20,14 +20,22 @@ $name = "cdm-$($msi.ProductVersion)-windows-x86_64-setup.exe"
 $internal = Split-Path -Path $msi.Path -Parent
 $buildOutput = Join-Path $internal $name
 $setup = Join-Path $Out $name
+& "$PSScriptRoot/build-setup-wizard.ps1" -Out $internal
+$wizard = Join-Path $internal 'cdm-setup-wizard.dll'
+if ($Sign) { & $Sign $wizard }
 
 $buildOptions = @(
     'build', '-arch', 'x64', '-ext', $bal, '-ext', $util,
     '-d', "MsiVersion=$($msi.NumericVersion)",
+    '-d', "ProductVersion=$($msi.ProductVersion)",
     '-d', "IconSource=$PSScriptRoot/../../resources/cdm.ico",
     '-d', "MsiSource=$($msi.Path)",
     '-d', "SetupFileName=$name",
     '-d', "SetupTheme=$PSScriptRoot/setup-theme.xml",
+    '-d', "SetupLicense=$(Join-Path $internal 'setup-license.rtf')",
+    '-d', "SetupRail=$(Join-Path $internal 'setup-rail.png')",
+    '-d', "SetupWizard=$wizard",
+    '-d', "EstimatedSizeKiB=$($msi.EstimatedSizeKiB)",
     "$PSScriptRoot/bundle.wxs", '-o', $buildOutput
 )
 & $wix @buildOptions | Out-Host

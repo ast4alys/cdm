@@ -117,6 +117,11 @@ wix extension add -g WixToolset.Util.wixext/4.0.6
 wix --version
 ```
 
+The wizard build uses the matching WiX 4.0.6 native SDK headers. It downloads
+and verifies the two pinned NuGet packages, `WixToolset.BootstrapperCore.Native`
+and `WixToolset.BalUtil`. For an offline build, put their `.nupkg` files in a
+local directory and set `CDM_WIX_SDK_DIR` to that directory.
+
 Use a separate build directory with tests disabled and the test key cleared.
 Release builds supply the release verification key through the same option.
 Stop at any failed build or packaging command before proceeding.
@@ -140,26 +145,35 @@ you have saved the setup EXE and any logs you need.
 
 ## Install and use the test build
 
-On the first setup page, choose **Add cdm to my PATH**. It starts off
-unchecked on a fresh install. The checkbox controls the current user's PATH,
-and later installers start with the installed choice. Open a new terminal
-after setup to run `cdm` from any directory.
+Read the license, select a destination folder, and review the size and available
+space. New installs default to `%LOCALAPPDATA%\Programs\cdm` and can reuse that
+folder if it already exists. Upgrades and
+repairs use the registered installation folder. **Additional tasks** offers a
+desktop shortcut, a shortcut in the **Core Download Manager** Start Menu folder,
+opening CDM at sign-in, and **Add cdm to my PATH**. Sign-in and PATH start
+unchecked on a fresh install. Open a new
+terminal after enabling PATH to run `cdm` from any directory.
 
-Choose **Browser setup** on the completion screen to load the installed
-extensions in Chrome, Edge, or Firefox. See the
+On the completion screen, **Finish** opens CDM when **Launch Core Download
+Manager** is checked. Choose **Browser setup** for instructions to load the
+installed extensions in Chrome, Edge, or Firefox. See the
 [Windows browser instructions](../../docs/browser-integration.md#register-on-windows).
 
 The installer installs the three sibling EXEs, runtime DLLs, browser ZIPs, and
-license notices under `%LOCALAPPDATA%\Programs\cdm`. It adds Start and desktop
-shortcuts and one entry named `cdm` in Installed Apps and in Control Panel's
+license notices under the selected folder. It adds the selected shortcuts and
+one entry named `cdm` in Installed Apps and in Control Panel's
 Programs and Features. The entry shows the project
 version, such as `0.4.2-rc1`. Burn and MSI use the numeric version internally
-to order release candidates and stable upgrades. The installer and application
+to order release candidates and stable upgrades. After `scripts/cdm-release bump`,
+rebuild setup to show the updated `.release.toml` product version on Welcome.
+The installer and application
 icons use `resources/cdm.ico`, rasterized from the Linux icon in
 `resources/cdm.svg`. Run a newer setup EXE to upgrade in place.
 To install an older version, uninstall first through Installed Apps or Programs
-and Features. Uninstall removes the installed program, settings, logs, and queue database.
-Completed downloads stay in their destination folders.
+and Features. Uninstall removes the program, shortcuts, and its registrations.
+It keeps settings, download history, and logs by default. Select **Remove settings,
+download history, and logs** to delete that local state. Quiet uninstall keeps
+the state. Completed downloads stay in their destination folders.
 Login startup is opt-in. Setup registers the native messaging host for the
 bundled extension copies. Load an extension in each browser profile that
 should use cdm.

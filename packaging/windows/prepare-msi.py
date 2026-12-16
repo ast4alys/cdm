@@ -172,32 +172,34 @@ def write_payload(source, files, target):
         folder = install_folder(relative.parent)
         cleanup_files.setdefault(folder, []).append(relative.name)
     cleanup_files.setdefault("[CdmInstallFolder]share", [])
-    cleanup_files["[LocalAppDataFolder]cdm"] = [
-        "downloads.db", "downloads.db-wal", "downloads.db-shm", "downloads.db-journal", "daemon.log",
-        "ffmpeg-*-cdm.exe",
-    ]
-    cleanup_files["[AppDataFolder]cdm"] = [
-        "config.toml", "update-state.json", "ffmpeg-consent", "daemon.log", "daemon.log.*",
-        "gui.log", "gui.log.*", "native-host.log", "native-host.log.*",
-    ]
     for path in directories:
         cleanup_files.setdefault(install_folder(path), [])
-    shortcut_folders = ("[ProgramMenuFolder]", "[DesktopFolder]")
-    for folder in shortcut_folders:
-        cleanup_files[folder] = ["cdm.lnk"]
-    for index, (folder, names) in enumerate(cleanup_files.items()):
+    user_state = {
+        "[LocalAppDataFolder]cdm": [
+            "downloads.db", "downloads.db-wal", "downloads.db-shm", "downloads.db-journal",
+            "downloads.db.backup.*", "daemon.log", "ffmpeg-*-cdm.exe",
+        ],
+        "[AppDataFolder]cdm": [
+            "config.toml", "update-state.json", "ffmpeg-consent", "daemon.log", "daemon.log.*",
+            "gui.log", "gui.log.*", "native-host.log", "native-host.log.*",
+        ],
+    }
+    final_removal = 'Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+    for index, (folder, names) in enumerate((cleanup_files | user_state).items()):
+        condition = final_removal
+        if folder in user_state:
+            condition += ' AND CDM_REMOVE_USER_DATA = "1"'
         prop = f"CdmRemovalDir{index}"
         wix_element(fragment, "SetProperty", Id=prop, Value=folder,
-                    After="InstallValidate", Sequence="execute",
-                    Condition='Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE')
+                    After="InstallValidate", Sequence="execute", Condition=condition)
         for number, name in enumerate(names):
             wix_element(cleanup, "RemoveFile", Id=f"CdmRemoveFile{index}_{number}",
                         Property=prop, Name=name, On="uninstall")
-        if folder not in shortcut_folders:
-            wix_element(cleanup, "RemoveFolder", Id=f"CdmRemoveDir{index}",
-                        Property=prop, On="uninstall")
+        wix_element(cleanup, "RemoveFolder", Id=f"CdmRemoveDir{index}",
+                    Property=prop, On="uninstall")
 
     ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
+    return sum(path.stat().st_size for path in inputs.values())
 
 
 def main():
@@ -215,9 +217,10 @@ def main():
         files = list(payload_files(source))
         output = internal / f"cdm-{release.product}-windows-x86_64"
         output.mkdir(parents=True, exist_ok=True)
-        write_payload(source, files, output / "payload.wxs")
-        (output / "install-source").write_bytes(b"msi")
-        print(json.dumps({"directory": str(output), "product": release.product, "msi": numeric}))
+        payload_bytes = write_payload(source, files, output / "payload.wxs")
+        marker_bytes = (output / "install-source").write_bytes(b"msi")
+        print(json.dumps({"directory": str(output), "product": release.product, "msi": numeric,
+                          "estimatedSizeKiB": (payload_bytes + marker_bytes + 1023) // 1024}))
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         sys.exit(f"MSI payload: {error}")
 

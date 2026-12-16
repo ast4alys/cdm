@@ -42,16 +42,21 @@
    CDM shortcuts with the project icon. Verify that Installed Apps and
    Control Panel's Programs and Features (`appwiz.cpl`) each show one `cdm`
    entry with the project version reported by `cdm.exe --version`.
-   On a clean install, verify the first setup page shows **Add cdm to my PATH** unchecked.
+   Verify the Welcome, License, Installation folder, Additional tasks, review,
+   progress, and completion pages. Try a new folder containing spaces and confirm
+   the disk-space readout updates when choosing a drive. Browse back and confirm
+   selections persist. Verify **Add cdm to my PATH** starts unchecked on a clean install.
    With it unchecked, compare the user PATH before and after setup. Repeat
    with the checkbox checked and run `cdm --version` from a new terminal.
    Verify a newer setup starts with the saved choice, and that clearing it
    during an upgrade or uninstalling removes the cdm entry from user PATH.
    Repeat the smoke test from Start,
    with the installed `cdm.exe` for CLI commands. Check that the main window
-   opens maximized with the taskbar visible and that no terminal opens.
-   Restore the window and confirm the title bar and bottom status bar stay
-   visible. Repeat at 100% and 150% scaling. Expect `msi` in update status.
+   opens centered in a compact, normal window with the taskbar visible and that
+   no terminal opens. Resize, minimize, maximize and restore it. Confirm the
+   toolbar and status bar fit at its minimum size. Repeat at 100%, 125%, and
+   150% scaling. Check setup text, graphics, and navigation at 100%, 150%, and
+   200% scaling. Expect `msi` in update status.
    `update apply` prints the manual upgrade instructions.
 
    ```powershell
@@ -66,8 +71,10 @@
    Sign out and back in to verify login startup. Then run `& $cdm daemon disable`
    and repeat sign-in to verify the daemon stays stopped until launched.
    Remove the test install through Programs and Features. Verify that it opens
-   the cdm setup's uninstall dialog. After uninstall, refresh both app lists
-   and verify that the entry is gone.
+   the CDM uninstall wizard and defaults to keeping settings, history, and logs.
+   After uninstall, refresh both app lists and verify that the entry and selected
+   shortcuts are gone. Reinstall, select the data removal checkbox, and verify
+   this time that state is removed while downloaded files remain.
 
 ## Qualify the signed candidate
 
@@ -105,7 +112,7 @@ names for upgrades, downgrade attempts, repair and failure cases.
 | Running upgrade and resume | Install an older EXE in both accounts. In the first one, enable login, register Chrome and Firefox, complete a synthetic download, and leave a ranged transfer in progress. With the GUI or native host open, run the candidate. Capture the busy prompt, cancel once, repeat with Retry after closing the blocker, and reopen cdm. Compare app version, original queue IDs, download hashes and the HTTP Range requests against the saved checkpoints. Expect one completed row per download and preserved browser manifests, login, and configuration. |
 | RC ordering and downgrade | For a version with RCs and stable available, run RC1, RC2, then stable, and record all three MSI versions. Use isolated fixtures for missing steps in the version sequence and identify their hashes. Attempt to install the older RC over stable and verify it remains stable. Test uninstall followed by installation of the older release. Include the actual candidate in the applicable part of the matrix. |
 | Rollback | With an older install, use the candidate wizard to trigger Retry/Cancel via a busy GUI. For a failure later in the exact candidate, use the disposable account to deny writes to the older install's `browser` directory as described below. Verify installed files, Start, queue, config and registrations after restoring its ACL. Use the post-file-write fixture as a separate deterministic check and archive both MSI logs. |
-| Uninstall and second account | With both accounts installed, check that uninstall cancellation leaves integrations in place. Replace one Run value and one native messaging entry with an unrelated test path. Finish uninstall through Installed Apps in the first user. Confirm removal of owned entries, database, and config, and preservation of foreign values and completed downloads. Sign in to the second user and open its independent install and registrations. |
+| Uninstall and second account | With both accounts installed, check that uninstall cancellation leaves integrations in place. Replace one Run value and one native messaging entry with an unrelated test path. Finish uninstall through Installed Apps in the first user. Confirm owned entries are removed and state stays by default. Reinstall and repeat with **Remove settings, download history, and logs** checked. Confirm the first user's state is removed, and verify preservation of foreign values, completed downloads, and the second user's independent install and registrations. |
 | PATH opt-in and cleanup | In a clean account, compare user PATH before and after installing with **Add cdm to my PATH** unchecked. Repeat with it checked and run `cdm --version` from a new terminal. Verify the next setup shows the saved choice. Clear the checkbox during upgrade and verify that only the cdm entry is removed. Repeat with uninstall after a PATH-enabled install. |
 | Missing and modified payload | With no existing cdm in the first account, run separate truncated and modified copies of the candidate. Expect signature verification to fail and setup to fail without installing anything, even while offline. Keep these copies in separate directories and hash those copies separately. Recheck the original hash before restarting the clean install from the original EXE. |
 | Staged and installed desktop | Repeat the smoke and login checks for both layouts. With the installed daemon stopped, run a staged copy from a different directory. Start the candidate repair or an upgrade and verify setup leaves that daemon's PID running and reports the conflicting install identity as appropriate. |
