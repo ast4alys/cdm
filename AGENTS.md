@@ -2,6 +2,17 @@
 
 `cdm` is a C11 download manager released for Linux, with a Windows 11 x64 port under qualification. macOS remains on the roadmap. One `cdm` binary dispatches `daemon`, `cli`, `gui`/`ui`, and `browser install` from `src/main.c`. The separate Rust/GPUI client `cdm-gui` provides the desktop and browser offer windows. `cdm_native_host` handles browser messaging and launches `cdm-gui --offer <id>`.
 
+## Agent working files
+
+- `AGENTS.md` is the only tracked file dedicated to agent instructions or agent work.
+- Keep agent-only prompts, task briefs, implementation plans, draft designs,
+  architecture sketches, and review notes outside the tracked tree. Use the
+  ignored `/.local-docs/` directory when local files are useful. Keep these
+  artifacts out of commits and pull requests, including under `docs/`.
+- Preserve maintained project documentation, including contributor guides,
+  architecture references, and release and verification records. Review staged
+  files for agent-only artifacts before committing.
+
 ## Build and verify
 
 Use the build commands below on Linux. On Windows, follow the

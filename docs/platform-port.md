@@ -1,11 +1,14 @@
 # Windows and macOS port plan
 
 Linux is released. The native Windows 11 x64 desktop, daemon, CLI, and browser
-host are available for testing. Follow the [Windows VM guide](windows-testing.md)
-for current build and acceptance instructions. The [Windows implementation plan](superpowers/plans/2026-12-12-windows-port.md)
-records the original source review and phase evidence. macOS remains in
-development planning. The architectural boundaries below apply to future
-ports and changes to shared code.
+host are available. Use the [Windows contributor guide](../packaging/windows/README.md)
+for native builds and packaging, the [Windows VM guide](windows-testing.md)
+for interactive testing and signed-candidate qualification, and the
+[release checklist](RELEASE_CHECKLIST.md) for publication requirements.
+
+macOS remains in development planning. The design notes below capture the
+original porting decisions and architectural boundaries for future ports and
+changes to shared code.
 
 ## 1. Port boundaries and order
 
