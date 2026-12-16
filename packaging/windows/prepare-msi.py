@@ -174,9 +174,10 @@ def write_payload(source, files, target):
     cleanup_files.setdefault("[CdmInstallFolder]share", [])
     cleanup_files["[LocalAppDataFolder]cdm"] = [
         "downloads.db", "downloads.db-wal", "downloads.db-shm", "downloads.db-journal", "daemon.log",
+        "ffmpeg-*-cdm.exe",
     ]
     cleanup_files["[AppDataFolder]cdm"] = [
-        "config.toml", "update-state.json", "daemon.log", "daemon.log.*",
+        "config.toml", "update-state.json", "ffmpeg-consent", "daemon.log", "daemon.log.*",
         "gui.log", "gui.log.*", "native-host.log", "native-host.log.*",
     ]
     for path in directories:

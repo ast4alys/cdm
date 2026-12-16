@@ -66,6 +66,7 @@ static int split_scanner_args(char *text, char *argv[32]) {
 
 #ifdef _WIN32
 
+#include "ffmpeg_setup_windows.h"
 #include "file_io.h"
 #include "file_io_windows.h"
 #include <limits.h>
@@ -74,6 +75,10 @@ static int split_scanner_args(char *text, char *argv[32]) {
 #include <windows.h>
 #include <powrprof.h>
 #include <shellapi.h>
+
+static bool ffmpeg_configured;
+static char prepared_ffmpeg[sizeof(ffmpeg_executable)];
+static _Atomic bool prepared_ffmpeg_ready;
 
 void get_self_exe_path(char *buf, size_t buf_size) {
   if (!buf || !buf_size)
@@ -164,6 +169,7 @@ static BOOL CALLBACK locate_ffmpeg(PINIT_ONCE once, PVOID parameter, PVOID *cont
   (void)once;
   (void)context;
   bool found = false;
+  ffmpeg_configured = parameter != NULL;
   if (parameter) {
     wchar_t *path = file_wide_path(parameter);
     if (path && path[0] && path[1] == L':' &&
@@ -172,7 +178,8 @@ static BOOL CALLBACK locate_ffmpeg(PINIT_ONCE once, PVOID parameter, PVOID *cont
     free(path);
   } else {
     found = spawn_find_in_path("ffmpeg", ffmpeg_executable, sizeof(ffmpeg_executable)) ||
-            find_winget_ffmpeg();
+            find_winget_ffmpeg() ||
+            ffmpeg_setup_find_cached(ffmpeg_executable, sizeof(ffmpeg_executable));
   }
   if (!found)
     ffmpeg_executable[0] = '\0';
@@ -525,8 +532,8 @@ static int wait_for_process(HANDLE process, const _Atomic bool *cancel,
   }
 }
 
-static int run_process(const char *const argv[], const _Atomic bool *cancel,
-                       const _Atomic bool *pause, int timeout_sec) {
+int spawn_windows_process(const char *const argv[], const _Atomic bool *cancel,
+                          const _Atomic bool *pause, int timeout_sec) {
   if (process_interrupted(cancel, pause))
     return -2;
   wchar_t *exe = file_wide_path(argv[0]);
@@ -566,6 +573,40 @@ static int run_process(const char *const argv[], const _Atomic bool *cancel,
   return result;
 }
 
+bool spawn_ffmpeg_prepare(const _Atomic bool *cancel, const _Atomic bool *pause) {
+  if (spawn_ffmpeg_available())
+    return true;
+  if (ffmpeg_configured)
+    return false;
+
+  static SRWLOCK lock = SRWLOCK_INIT;
+  static bool attempted;
+  while (!TryAcquireSRWLockExclusive(&lock)) {
+    if (process_interrupted(cancel, pause))
+      return false;
+    Sleep(100);
+  }
+  if (!attempted && !process_interrupted(cancel, pause)) {
+    int consent = ffmpeg_setup_consent();
+    if (!consent) {
+      char self[4096];
+      get_self_exe_path(self, sizeof(self));
+      const char *args[] = {self, "--ffmpeg-consent", NULL};
+      consent = self[0] ? spawn_windows_process(args, cancel, pause, 180) : -1;
+      if (consent == IDYES || consent == IDNO)
+        (void)ffmpeg_setup_save_consent(consent);
+    }
+    if (consent == IDYES && !process_interrupted(cancel, pause) &&
+        ffmpeg_setup_install(cancel, pause) &&
+        ffmpeg_setup_find_cached(prepared_ffmpeg, sizeof(prepared_ffmpeg)))
+      atomic_store(&prepared_ffmpeg_ready, true);
+    attempted = (consent == IDYES || consent == IDNO) &&
+                !process_interrupted(cancel, pause);
+  }
+  ReleaseSRWLockExclusive(&lock);
+  return atomic_load(&prepared_ffmpeg_ready);
+}
+
 int spawn_scanner(const char *command, const char *scanner_args,
                   const char *file_path, const _Atomic bool *cancel,
                   const _Atomic bool *pause, int timeout_sec) {
@@ -585,7 +626,7 @@ int spawn_scanner(const char *command, const char *scanner_args,
   const char *argv[32] = {0};
   for (int i = 0; i <= count; ++i) argv[i] = parts[i];
   argv[count + 1] = file_path;
-  int result = run_process(argv, cancel, pause, timeout_sec);
+  int result = spawn_windows_process(argv, cancel, pause, timeout_sec);
   return result == SPAWN_FFMPEG_CLEANUP_FAILED ? -1 : result;
 }
 
@@ -1152,6 +1193,10 @@ void spawn_media_tools_init(void) {
 
 bool spawn_ffmpeg_available(void) {
   spawn_media_tools_init();
+#ifdef _WIN32
+  if (atomic_load(&prepared_ffmpeg_ready))
+    return true;
+#endif
   return ffmpeg_executable[0] != '\0';
 }
 
@@ -1181,7 +1226,9 @@ static int run_ffmpeg(const char *input, const char *audio, const char *output,
 #ifdef _WIN32
   const char *arguments[_countof(opus_argv)] = {0};
   for (size_t i = 0; chosen_argv[i]; ++i) arguments[i] = chosen_argv[i];
-  return run_process(arguments, cancel, pause, timeout_sec);
+  if (atomic_load(&prepared_ffmpeg_ready))
+    arguments[0] = prepared_ffmpeg;
+  return spawn_windows_process(arguments, cancel, pause, timeout_sec);
 #else
   return run_process(chosen_argv, cancel, pause, timeout_sec);
 #endif

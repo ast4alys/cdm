@@ -95,9 +95,14 @@ omitted or empty, CDM searches the daemon's `PATH`. On Windows it also checks
 the per-user WinGet Links directory, which works when the desktop launches CDM
 with an older `PATH`. An invalid explicit path makes FFmpeg unavailable.
 
-On Windows, run `winget install --exact --id Gyan.FFmpeg` to install FFmpeg,
-then restart the daemon before accepting another YouTube offer. For other
-FFmpeg installations, use the absolute path shown above.
+On Windows, CDM offers to install FFmpeg the first time a YouTube download
+needs it and no executable can be found. Choose **Yes** to download a pinned
+build from Gyan's FFmpeg releases and continue merging the current download.
+CDM verifies the archive and executable before use and stores the tool in its
+per-user cache. Choose **No** to remember that choice for future downloads, or
+**Cancel** to skip setup for this download. CDM keeps both tracks if setup
+fails. To reset the choice, stop the daemon and remove `ffmpeg-consent` from
+the state directory reported by `cdm doctor`.
 
 Run `cmake --build build -j` and
 `ctest --test-dir build --output-on-failure`. Focused tests include

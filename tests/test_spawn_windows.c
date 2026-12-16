@@ -200,12 +200,17 @@ static int run_api(int argc, wchar_t **argv) {
       (wcscmp(argv[1], L"cancel") == 0 || wcscmp(argv[1], L"pause") == 0))
     return 87;
   int timeout = _wtoi(argv[6]);
+  bool prepare_opus = wcscmp(argv[1], L"prepare-opus") == 0;
   int result;
-  if (wcscmp(argv[1], L"merge") == 0)
+  if (wcscmp(argv[1], L"prepare") == 0)
+    result = spawn_ffmpeg_prepare(&cancel, &pause) ? 0 : -1;
+  else if (wcscmp(argv[1], L"merge") == 0)
     result = spawn_ffmpeg_merge(input, audio, output, &cancel, &pause, timeout);
-  else if (wcscmp(argv[1], L"opus") == 0)
+  else if (prepare_opus || wcscmp(argv[1], L"opus") == 0) {
+    if (prepare_opus)
+      (void)spawn_ffmpeg_prepare(&cancel, &pause);
     result = spawn_ffmpeg_merge_opus(input, audio, output, &cancel, &pause, timeout);
-  else
+  } else
     result = spawn_ffmpeg_remux(input, output, &cancel, &pause, timeout);
   if (trigger) {
     WaitForSingleObject(trigger, INFINITE);
@@ -216,6 +221,12 @@ static int run_api(int argc, wchar_t **argv) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 2 && wcscmp(argv[1], L"--ffmpeg-consent") == 0) {
+    FILE *marker = NULL;
+    if (_wfopen_s(&marker, L"ffmpeg-prompt.txt", L"wb") != 0 || fclose(marker) != 0)
+      return IDCANCEL;
+    return GetEnvironmentVariableW(L"CDM_FIXTURE_ACCEPT_FFMPEG", NULL, 0) ? IDYES : IDNO;
+  }
   if (argc == 1 && GetEnvironmentVariableW(L"CDM_FIXTURE_DESKTOP", NULL, 0)) {
     fputs("desktop fixture stdout\n", stdout);
     return write_pid(L"desktop.pid") ? 0 : 1;

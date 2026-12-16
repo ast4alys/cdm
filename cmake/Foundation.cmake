@@ -46,6 +46,7 @@ if(WIN32)
         src/platform/curl_client.c
         src/platform/diskspace.c
         src/platform/download_file_windows.c
+        src/platform/ffmpeg_setup_windows.c
         src/platform/file_io.c
         src/platform/install_source.c
         src/platform/ipc_framing.c
@@ -209,6 +210,13 @@ if(BUILD_TESTING)
             set_tests_properties(test_media_storage_windows PROPERTIES TIMEOUT 75)
             add_executable(test_spawn_windows tests/test_spawn_windows.c)
             target_link_libraries(test_spawn_windows PRIVATE cdm_windows_runtime)
+            if(TARGET CURL::libcurl_shared)
+                # The media tests copy this executable into isolated tool directories.
+                # Load curl only when the fixture exercises FFmpeg setup itself.
+                target_link_libraries(test_spawn_windows PRIVATE delayimp)
+                target_link_options(test_spawn_windows PRIVATE
+                    "/DELAYLOAD:$<TARGET_FILE_NAME:CURL::libcurl_shared>")
+            endif()
             downloadmgr_enable_warnings(test_spawn_windows)
             add_test(NAME test_spawn_windows COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_spawn_windows.py"

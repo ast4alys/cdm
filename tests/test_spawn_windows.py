@@ -72,7 +72,9 @@ def main():
         output = root / "output \u6d4b.mp4"
         config = root / "config.toml"
         local_app_data = root / "Local AppData"
-        env = dict(os.environ, PATH=str(root), LOCALAPPDATA=str(local_app_data))
+        env = dict(os.environ, PATH=str(root), LOCALAPPDATA=str(local_app_data),
+                   CDM_STATE_HOME=str(root / "state"), CDM_CACHE_HOME=str(root / "cache"))
+        env.pop("CDM_FIXTURE_ACCEPT_FFMPEG", None)
 
         def run(api, expected, available=1, tool=None, mode="", timeout=5):
             config.write_text(
@@ -127,8 +129,17 @@ def main():
         (root / "previous-ffmpeg.exe").rename(default)
         env["PATH"] = ""
         assert Path(run("opus", 0)[0]) == winget_tool
+        assert run("prepare", 0) is None
         winget_tool.unlink()
         assert run("remux", -1, available=0) is None
+        prompt = root / "ffmpeg-prompt.txt"
+        assert run("prepare", -1, available=0, tool=root / "missing.exe") is None
+        assert not prompt.exists()
+        assert run("prepare", -1, available=0) is None
+        assert (root / "state" / "ffmpeg-consent").read_text() == "no"
+        prompt.unlink()
+        assert run("prepare", -1, available=0) is None
+        assert not prompt.exists()
         env["PATH"] = str(root)
         assert run("remux", 7, mode="failure")
         assert run("pre-cancel", -2) is None

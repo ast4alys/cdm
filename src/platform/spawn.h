@@ -62,6 +62,10 @@ void spawn_media_tools_init(void);
  * executable path. Pass an empty string to mark invalid configuration. */
 void spawn_media_tools_init_with_path(const char *configured_path);
 bool spawn_ffmpeg_available(void);
+#ifdef _WIN32
+/* Provision the optional tool for a Windows YouTube download after consent. */
+bool spawn_ffmpeg_prepare(const _Atomic bool *cancel, const _Atomic bool *pause);
+#endif
 #define SPAWN_FFMPEG_CLEANUP_FAILED (-3)
 /* Fixed argv, local input/output only.
  * 0 success, -2 interrupted, -1 spawn failure, positive exit/timeout status.

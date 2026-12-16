@@ -675,7 +675,7 @@ static int download_selected_windows(Download *d, YoutubeSelection *selection) {
   if (result == 0 && stopped(d))
     result = -1;
   if (result == 0) {
-    bool has_ffmpeg = spawn_ffmpeg_available();
+    bool has_ffmpeg = spawn_ffmpeg_prepare(&d->cancel_requested, &d->pause_requested);
     int merge = has_ffmpeg
         ? media_asset_remux(d, stage, video_name, audio_name, merged_name, !copy_audio)
         : -1;
