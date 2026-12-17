@@ -33,6 +33,7 @@ if(WIN32)
         src/engine/dash.c
         src/engine/engine_runner.c
         src/engine/http_download.c
+        src/engine/http_fairness.c
         src/engine/finalize.c
         src/engine/hls.c
         src/engine/media_assets_windows.c
@@ -271,6 +272,10 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_http.py"
                 "$<TARGET_FILE:cdm>")
             set_tests_properties(test_windows_http PROPERTIES TIMEOUT 90
+                RESOURCE_LOCK cdm_windows_daemon)
+            add_test(NAME test_http_overlap COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_http_overlap.py" "$<TARGET_FILE:cdm>")
+            set_tests_properties(test_http_overlap PROPERTIES TIMEOUT 45
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_http_segmented COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_http_segmented.py"

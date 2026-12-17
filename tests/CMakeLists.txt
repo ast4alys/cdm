@@ -18,6 +18,7 @@ set(TEST_SOURCES
     test_scheduler.c
     test_engine_runner.c
     test_worker_pool.c
+    test_http_fairness.c
     test_path.c
     test_platform_paths.c
     test_config.c
@@ -134,6 +135,11 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_download_controls.py
                          $<TARGET_FILE:cdm>)
+        add_test(NAME test_http_overlap
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_http_overlap.py
+                         $<TARGET_FILE:cdm>)
+        set_tests_properties(test_http_overlap PROPERTIES TIMEOUT 30)
         add_test(NAME test_http_segmented
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_http_segmented.py

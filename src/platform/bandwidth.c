@@ -42,31 +42,43 @@ static unsigned wait_ms(uint64_t remaining, uint64_t rate) {
   return delay >= MAX_WAIT_MS ? MAX_WAIT_MS : (unsigned)delay + 1;
 }
 
-bool bandwidth_acquire_for_job(BandwidthLimiter *job, uint64_t job_cap, uint64_t bytes,
+bool bandwidth_acquire_for_job(BandwidthLimiter *job, uint64_t job_cap,
+                               const _Atomic uint64_t *soft_cap, uint64_t bytes,
                                const _Atomic bool *cancel, const _Atomic bool *pause,
                                const _Atomic bool *interrupted) {
   uint64_t global_cap = config_get_max_speed_bytes_per_sec();
   uint64_t global_remaining = global_cap ? bytes : 0;
-  uint64_t job_remaining = job && job_cap ? bytes : 0;
-  while (global_remaining || job_remaining) {
+  uint64_t job_remaining = job ? bytes : 0;
+  for (;;) {
     if ((cancel && atomic_load(cancel)) || (pause && atomic_load(pause)) ||
         (interrupted && atomic_load(interrupted)))
       return false;
+    uint64_t rate = soft_cap ? atomic_load(soft_cap) : 0;
+    if (!rate || (job_cap && job_cap < rate))
+      rate = job_cap;
+    if (!global_remaining && (!job_remaining || !rate))
+      return true;
     uint64_t now = (uint64_t)dm_monotonic_us();
-    if (global_remaining)
+    if (job_remaining && rate) {
+      job_remaining -= acquire_available(job, rate, job_remaining, now);
+      if (job_remaining) {
+        dm_thread_sleep_ms(wait_ms(job_remaining, rate));
+        continue;
+      }
+    }
+    /* Let other jobs use the global budget while this job waits for its cap. */
+    if (global_remaining) {
       global_remaining -= acquire_available(&global_limiter, global_cap, global_remaining, now);
-    if (job_remaining)
-      job_remaining -= acquire_available(job, job_cap, job_remaining, now);
-    unsigned global_wait = wait_ms(global_remaining, global_cap);
-    unsigned job_wait = wait_ms(job_remaining, job_cap);
-    unsigned wait = global_wait > job_wait ? global_wait : job_wait;
-    if (wait)
-      dm_thread_sleep_ms(wait);
+      if (global_remaining) {
+        dm_thread_sleep_ms(wait_ms(global_remaining, global_cap));
+        continue;
+      }
+    }
+    return true;
   }
-  return true;
 }
 
 bool bandwidth_acquire(uint64_t bytes, const _Atomic bool *cancel,
                        const _Atomic bool *pause) {
-  return bandwidth_acquire_for_job(NULL, 0, bytes, cancel, pause, NULL);
+  return bandwidth_acquire_for_job(NULL, 0, NULL, bytes, cancel, pause, NULL);
 }

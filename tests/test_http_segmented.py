@@ -217,13 +217,11 @@ def daemon_for(cdm, root, env, crash=False):
             yield daemon
         return
 
-    import pty
     from test_cli_config import wait_for_socket
 
-    master, slave = pty.openpty()
-    daemon = subprocess.Popen([cdm, "daemon"], stdin=slave, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, env=env)
-    os.close(slave)
+    daemon = subprocess.Popen([cdm, "daemon"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env={**env, "CDM_FOREGROUND": "1"})
     try:
         wait_for_socket(Path(env["XDG_RUNTIME_DIR"], "cdm.sock"), daemon)
         yield daemon
@@ -235,7 +233,6 @@ def daemon_for(cdm, root, env, crash=False):
         except subprocess.TimeoutExpired:
             daemon.kill()
             daemon.wait(timeout=5)
-        os.close(master)
 
 
 def command(cdm, env, *args):
@@ -274,6 +271,7 @@ def setup(root):
         runtime = root / "runtime"
         runtime.mkdir(mode=0o700)
         env = dict(os.environ, HOME=str(root), XDG_RUNTIME_DIR=str(runtime),
+                   CDM_RUNTIME_DIR=str(runtime), CDM_STATE_HOME=str(root / "state"),
                    DOWNLOADMGR_ROOT=str(root / "downloads"),
                    CDM_CONFIG_HOME=str(root / "config"), CDM_DATA_HOME=str(root / "data"))
     env["NO_PROXY"] = "127.0.0.1"

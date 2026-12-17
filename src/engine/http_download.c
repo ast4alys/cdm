@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "http_download.h"
+#include "http_fairness.h"
 
 #include "../persistence/db.h"
 #include "../platform/bandwidth.h"
@@ -21,7 +22,10 @@
 #include <strings.h>
 #endif
 
-enum { CHECKPOINT_MS = 1000, POLL_MS = 25, RAMP_INTERVAL_MS = 250, MAX_RETRIES = 3 };
+enum {
+  CHECKPOINT_MS = 1000, POLL_MS = 25, RAMP_INTERVAL_MS = 250,
+  FAIR_STARTUP_MS = 750, OVERLAP_LOG_MS = 1500, MAX_RETRIES = 3
+};
 
 typedef enum { PROBE, WHOLE, BOUNDED } RequestKind;
 typedef enum { RESTART_NONE, RESTART_PROBE, RESTART_WHOLE } Restart;
@@ -65,6 +69,7 @@ typedef struct {
   _Atomic bool interrupt_transfer[MAX_WORKERS];
   uint64_t speed_limit_bps;
   BandwidthLimiter bandwidth;
+  HttpFairJob fair;
   int64_t rate_sample_at, last_split_at;
   uint64_t rate_sample_bytes, sampled_rate, request_latency_ms;
   unsigned active, limit, ceiling;
@@ -333,12 +338,17 @@ static bool steal(HttpWorker *worker, Work *work, uint64_t cap, int64_t now) {
 
 typedef enum { NO_MORE, WAIT, CLAIMED } Claim;
 
-static Claim claim_work(HttpWorker *worker) {
-  DownloadJob *job = worker->job;
-  int64_t now = dm_monotonic_ms();
+static uint64_t effective_speed_cap(const DownloadJob *job) {
   uint64_t cap = config_get_max_speed_bytes_per_sec();
   if (job->speed_limit_bps && (!cap || job->speed_limit_bps < cap))
     cap = job->speed_limit_bps;
+  return cap;
+}
+
+static Claim claim_work(HttpWorker *worker) {
+  DownloadJob *job = worker->job;
+  int64_t now = dm_monotonic_ms();
+  uint64_t cap = effective_speed_cap(job);
   dm_mutex_lock(&job->lock);
   Claim result = WAIT;
   int64_t shared = shared_cooldown(job->origin, job->effective_origin, now, 0);
@@ -354,21 +364,25 @@ static Claim claim_work(HttpWorker *worker) {
       job->limit = 2;
       job->ramp_at = now + RAMP_INTERVAL_MS;
     }
-    if (job->active >= job->limit) {
-      dm_mutex_unlock(&job->lock);
-      return WAIT;
-    }
-    if (!job->ready && !job->probe_claimed && worker->index == 0) {
-      job->probe_claimed = true;
-      worker->kind = job->starting_request;
-      result = CLAIMED;
-    } else if (job->ready && job->pending_count) {
-      worker->kind = BOUNDED;
-      worker->work = job->pending[--job->pending_count];
-      result = CLAIMED;
-    } else if (job->ready && job->parallel && steal(worker, &worker->work, cap, now)) {
-      worker->kind = BOUNDED;
-      result = CLAIMED;
+    bool probe = !job->ready && !job->probe_claimed && worker->index == 0;
+    bool pending = job->ready && job->pending_count;
+    bool splitting = job->ready && !pending && job->parallel;
+    if (job->active < job->limit && (probe || pending || splitting) &&
+        http_fairness_acquire(&job->fair, splitting)) {
+      if (probe) {
+        job->probe_claimed = true;
+        worker->kind = job->starting_request;
+        result = CLAIMED;
+      } else if (pending) {
+        worker->kind = BOUNDED;
+        worker->work = job->pending[--job->pending_count];
+        result = CLAIMED;
+      } else if (steal(worker, &worker->work, cap, now)) {
+        worker->kind = BOUNDED;
+        result = CLAIMED;
+      } else {
+        http_fairness_release(&job->fair);
+      }
     }
   }
   if (result == CLAIMED) {
@@ -687,7 +701,8 @@ static size_t receive_body(char *data, size_t size, size_t count, void *context)
   }
   dm_mutex_unlock(&job->lock);
 
-  if (writable && !bandwidth_acquire_for_job(&job->bandwidth, job->speed_limit_bps, writable,
+  if (writable && !bandwidth_acquire_for_job(&job->bandwidth, job->speed_limit_bps,
+                       &job->fair.soft_cap_bps, writable,
                        &job->download->cancel_requested, &job->download->pause_requested,
                        &job->interrupt_transfer[worker->index])) {
     dm_mutex_lock(&job->lock);
@@ -902,6 +917,7 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
   Segment *segment = &job->segments[worker->index];
   segment->active = false;
   job->active--;
+  http_fairness_release(&job->fair);
   if (job->restart)
     goto finished;
   if (worker->validator_changed) {
@@ -1110,21 +1126,113 @@ static int checkpoint(DownloadJob *job, bool final) {
   return result;
 }
 
+/* Estimate how many slots can do useful work. Count pending assignments and
+ * possible subdivisions, bounded by the existing split and speed policies. */
+static unsigned stream_demand(DownloadJob *job, uint64_t cap, int64_t now, bool cooldown) {
+  if (!job->ready)
+    return cooldown ? job->active : 1;
+
+  unsigned demand = 0;
+  if (!cooldown)
+    demand = job->pending_count < job->limit ? (unsigned)job->pending_count : job->limit;
+  uint64_t request_ms = job->request_latency_ms > POLL_MS ? job->request_latency_ms : POLL_MS;
+  bool can_split = !cooldown && job->parallel && split_fits_budget(job, cap, now);
+  for (unsigned i = 0; i < job->ceiling && demand < job->limit; i++) {
+    const Segment *segment = &job->segments[i];
+    if (!segment->active || segment->interrupted || segment->written == segment->remaining.end)
+      continue;
+    unsigned parts = 1;
+    uint64_t remaining = segment->remaining.end - segment->remaining.start;
+    while (can_split && parts < job->limit &&
+           segmenter_split_score(remaining / parts, segment->speed_bps, request_ms))
+      parts *= 2;
+    demand += parts;
+  }
+  return demand < job->limit ? demand : job->limit;
+}
+
+/* Request cancellation at the existing worker boundary. The worker keeps
+ * its admission slot until curl has removed the request, then requeues any
+ * missing bytes from its committed offset. */
+static void yield_excess_streams(DownloadJob *job, unsigned allowance) {
+  unsigned kept = 0;
+  for (unsigned i = 0; i < job->ceiling; i++) {
+    Segment *segment = &job->segments[i];
+    if (segment->active && !segment->interrupted &&
+        segment->written < segment->remaining.end && ++kept > allowance)
+      interrupt_slot(job, i);
+  }
+}
+
 static int run_job(DownloadJob *job) {
   HttpWorker *workers = calloc(MAX_WORKERS, sizeof(*workers));
   if (!workers)
     return -1;
+  unsigned configured = (unsigned)job->config.max_connections_per_download;
+  uint64_t received = atomic_load(&job->download->bytes_downloaded);
+  if (!http_fairness_join(&job->fair, configured, received)) {
+    free(workers);
+    return -1;
+  }
   dm_thread_t threads[MAX_WORKERS];
   unsigned started = 0;
-  int64_t next_checkpoint = dm_monotonic_ms() + CHECKPOINT_MS;
+  int64_t started_at = dm_monotonic_ms(), sampled_at = started_at;
+  int64_t next_checkpoint = started_at + CHECKPOINT_MS, next_log = 0;
+  uint64_t sampled_bytes = received;
   for (;;) {
+    int64_t now = dm_monotonic_ms();
+    uint64_t cap = effective_speed_cap(job);
     dm_mutex_lock(&job->lock);
     unsigned target = job->ready ? job->ceiling : 1;
     bool done = job->error || job->restart || stopped(job) ||
                 (job->ready && !job->active && !job->pending_count);
-    dm_mutex_unlock(&job->lock);
-    if (done)
+    received = atomic_load(&job->download->bytes_downloaded);
+    if (done) {
+      http_fairness_update(&job->fair, 0, false, received, 0, now);
+      dm_mutex_unlock(&job->lock);
       break;
+    }
+
+    bool cooldown = now < job->retry_at ||
+                    now < shared_cooldown(job->origin, job->effective_origin, now, 0);
+    unsigned demand = stream_demand(job, cap, now, cooldown);
+    unsigned productive = 0;
+    for (unsigned i = 0; i < job->ceiling && productive < 2; i++) {
+      const Segment *segment = &job->segments[i];
+      if (segment->active && !segment->interrupted && segment->written > segment->start)
+        productive++;
+    }
+    bool newcomer = !cooldown && now - started_at < FAIR_STARTUP_MS &&
+                    (!job->write_epoch || (demand > 1 && productive < 2));
+    uint64_t total = job->info.total_size;
+    uint64_t remaining = total ? (received < total ? total - received : 0) : UINT64_MAX;
+    http_fairness_update(&job->fair, demand, newcomer, received, remaining, now);
+    HttpFairStatus fairness = http_fairness_status(&job->fair);
+    unsigned streams = job->active;
+    bool yielding = job->resumable && fairness.reclaim_needed;
+    if (yielding)
+      yield_excess_streams(job, fairness.allowance);
+    bool waiting = demand > streams &&
+                   (streams >= fairness.allowance || fairness.at_capacity ||
+                    (fairness.split_held && job->ready && !job->pending_count));
+    dm_mutex_unlock(&job->lock);
+
+    if (fairness.jobs > 1 && !next_log)
+      next_log = now + 150;
+    if (fairness.jobs > 1 && now >= next_log) {
+      uint64_t bytes = atomic_load(&job->download->bytes_downloaded);
+      double useful = now > sampled_at && bytes >= sampled_bytes
+                          ? (double)(bytes - sampled_bytes) / (now - sampled_at) *
+                                (1000.0 / (1024 * 1024))
+                          : 0.0;
+      LOG_INFO("HTTP overlap streams=%u slots=%u useful=%.2f MiB/s fairness=%s cooldown=%s",
+               streams, fairness.allowance, useful,
+               yielding ? "yielding" : waiting ? "waiting" : "open",
+               cooldown ? "waiting" : "clear");
+      sampled_at = now;
+      sampled_bytes = bytes;
+      next_log = now + OVERLAP_LOG_MS;
+    }
     while (started < target) {
       HttpWorker *worker = &workers[started];
       worker->job = job;
@@ -1137,7 +1245,7 @@ static int run_job(DownloadJob *job) {
       }
       started++;
     }
-    int64_t now = dm_monotonic_ms();
+    now = dm_monotonic_ms();
     if (now >= next_checkpoint) {
       if (checkpoint(job, false) != 0) {
         dm_mutex_lock(&job->lock);
@@ -1152,6 +1260,7 @@ static int run_job(DownloadJob *job) {
     atomic_store(&job->interrupt_transfer[i], true);
   for (unsigned i = 0; i < started; i++)
     dm_thread_join(&threads[i], NULL);
+  http_fairness_leave(&job->fair);
   free(workers);
   if (!job->restart && checkpoint(job, true) != 0)
     return -1;
