@@ -16,6 +16,12 @@ extern "C" {
 #ifdef _WIN32
 #include <windows.h>
 typedef struct WindowsDownloadFile *FileHandle;
+
+/* One event per writer with one outstanding positional write at a time. */
+HANDLE file_write_event_create(void);
+void file_write_event_close(HANDLE event);
+int file_pwrite_with_event(FileHandle file, const void *buf, size_t n,
+                           uint64_t offset, HANDLE event);
 #define INVALID_FILE_HANDLE NULL
 
 /* Identity returned when a Windows download exclusively creates its output. */
@@ -54,6 +60,11 @@ int file_download_quarantine_commit(const char *path, const FileIdentity *identi
 #else
 typedef int FileHandle;
 #define INVALID_FILE_HANDLE (-1)
+typedef struct {
+  uint64_t device;
+  uint64_t inode;
+} FileIdentity;
+bool file_handle_identity(FileHandle file, FileIdentity *identity);
 #endif
 
 /**
@@ -71,6 +82,7 @@ FileHandle file_open_rw(const char *path);
  * @return 0 on success, -1 on partial write or error.
  */
 int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset);
+bool file_handle_flush(FileHandle file);
 bool file_handle_size(FileHandle file, uint64_t *size);
 bool file_handle_resize(FileHandle file, uint64_t size);
 

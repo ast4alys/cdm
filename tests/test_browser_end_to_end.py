@@ -85,6 +85,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = CONTENT[start : end + 1]
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Accept-Ranges", "bytes")
+        if self.path.startswith("/file-name.png?"):
+            self.send_header("Content-Disposition", 'attachment; filename="file-name.png"')
         self.end_headers()
         self.wfile.write(payload)
 
@@ -321,7 +323,7 @@ def main(cdm: str, native_host: str) -> None:
                     assert event["state"] == "complete", event
                     break
             assert protected.read_bytes() == CONTENT
-            assert any(method == "HEAD" for method, _ in OBSERVED), OBSERVED
+            assert all(method == "GET" for method, _ in OBSERVED), OBSERVED
             assert any(method == "GET" for method, _ in OBSERVED), OBSERVED
             assert all(fields == CONTEXT for _, fields in OBSERVED)
             data_dir = root_path / ".local/share/cdm"

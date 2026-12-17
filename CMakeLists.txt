@@ -231,6 +231,7 @@ set(UTILS_SOURCES
 set(ENGINE_SOURCES
     src/engine/dash.c
     src/engine/engine_runner.c
+    src/engine/http_download.c
     src/engine/hls.c
     src/engine/youtube_sabr.c
     src/engine/youtube_download.c

@@ -33,10 +33,12 @@ def main(cdm: str) -> None:
             self.end_headers()
 
         def do_GET(self):
-            start, end = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            first, last = self.headers["Range"].removeprefix("bytes=").split("-", 1)
+            start, end = int(first), int(last) if last else size - 1
             self.send_response(206)
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("ETag", '"fixture"')
             self.end_headers()
             self.wfile.write(b"a" * 8192)

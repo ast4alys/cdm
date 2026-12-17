@@ -64,3 +64,54 @@ Test(file_io, ensure_directory_creates_missing_parents) {
   }
   rmdir(root);
 }
+
+#include "../src/platform/thread.h"
+#include <stdlib.h>
+
+typedef struct {
+  FileHandle file;
+  uint64_t offset;
+  char value;
+} PositionalWrite;
+
+static int write_disjoint_block(void *context) {
+  const PositionalWrite *write = context;
+  char block[8192];
+  memset(block, write->value, sizeof(block));
+  for (uint64_t index = 0; index < 16; index++)
+    if (file_pwrite(write->file, block, sizeof(block),
+                    write->offset + index * sizeof(block)) != 0)
+      return -1;
+  return 0;
+}
+
+Test(file_io, concurrent_writes_share_a_descriptor) {
+  char path[] = "/tmp/cdm-positional-XXXXXX";
+  int reservation = mkstemp(path);
+  cr_assert_geq(reservation, 0);
+  cr_assert_eq(close(reservation), 0);
+  cr_assert_eq(file_preallocate_reserved(path, 262144), 0);
+  FileHandle file = file_open_rw(path);
+  cr_assert_neq(file, INVALID_FILE_HANDLE);
+  PositionalWrite writes[] = {{file, 0, 'a'}, {file, 131072, 'b'}};
+  dm_thread_t threads[2];
+  for (int i = 0; i < 2; i++)
+    cr_assert_eq(dm_thread_create(&threads[i], write_disjoint_block, &writes[i]), 0);
+  for (int i = 0; i < 2; i++) {
+    int result = -1;
+    cr_assert_eq(dm_thread_join(&threads[i], &result), 0);
+    cr_assert_eq(result, 0);
+  }
+  cr_assert(file_handle_flush(file));
+  file_close(file);
+  FILE *stream = fopen(path, "rb");
+  cr_assert_not_null(stream);
+  char block[8192], expected[8192];
+  for (int i = 0; i < 32; i++) {
+    memset(expected, i < 16 ? 'a' : 'b', sizeof(expected));
+    cr_assert_eq(fread(block, 1, sizeof(block), stream), sizeof(block));
+    cr_assert_eq(memcmp(block, expected, sizeof(block)), 0);
+  }
+  fclose(stream);
+  unlink(path);
+}

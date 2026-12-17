@@ -823,7 +823,17 @@ FILE *file_download_read_owned(const char *target, const FileIdentity *identity,
   close_path(&path);
   return read_stream(handle, size);
 }
-int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offset) {
+HANDLE file_write_event_create(void) {
+  return CreateEventW(NULL, TRUE, FALSE, NULL);
+}
+
+void file_write_event_close(HANDLE event) {
+  if (event)
+    close_file(event);
+}
+
+int file_pwrite_with_event(FileHandle file, const void *buffer, size_t size,
+                           uint64_t offset, HANDLE event) {
   if (offset > INT64_MAX || size > MAXDWORD || size > (uint64_t)INT64_MAX - offset) {
     SetLastError(ERROR_ARITHMETIC_OVERFLOW);
     return -1;
@@ -834,22 +844,34 @@ int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offse
     return -1;
   }
 #endif
-  OVERLAPPED operation = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
-  operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-  if (!operation.hEvent)
+  if (!event || !ResetEvent(event))
     return -1;
+  OVERLAPPED operation = {
+      .Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32), .hEvent = event};
   DWORD written = 0;
   BOOL ok = WriteFile(file->handle, buffer, (DWORD)size, &written, &operation);
   if (!ok && GetLastError() == ERROR_IO_PENDING)
     ok = GetOverlappedResult(file->handle, &operation, &written, TRUE);
   if (ok && written != size)
     SetLastError(ERROR_WRITE_FAULT);
-  close_file(operation.hEvent);
   return ok && written == size ? 0 : -1;
+}
+
+int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offset) {
+  HANDLE event = file_write_event_create();
+  if (!event)
+    return -1;
+  int result = file_pwrite_with_event(file, buffer, size, offset, event);
+  file_write_event_close(event);
+  return result;
 }
 
 bool file_download_flush(FileHandle file) {
   return FlushFileBuffers(file->handle) != 0;
+}
+
+bool file_handle_flush(FileHandle file) {
+  return file_download_flush(file);
 }
 
 bool file_download_handle_size(FileHandle file, uint64_t *size) {

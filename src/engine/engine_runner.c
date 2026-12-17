@@ -21,7 +21,7 @@
 #include "dash.h"
 #include "youtube_download.h"
 #include "segmenter.h"
-#include "worker_pool.h"
+#include "http_download.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -33,67 +33,8 @@
 #include <unistd.h>
 #endif
 
-/* Types & callback */
-
-typedef struct {
-  struct Download *d;
-  _Atomic uint64_t **progress_slots;
-} SplitCallbackCtx;
-
-static void lock_rebalance_mutation(void *userdata) {
-  (void)userdata;
-  dm_mutex_lock((dm_mutex_t *)queue_manager_get_mutex());
-}
-
-static void unlock_rebalance_mutation(void *userdata) {
-  (void)userdata;
-  dm_mutex_unlock((dm_mutex_t *)queue_manager_get_mutex());
-}
-
-/**
- * Called by the rebalance pool when it decides to split a chunk.
- * Shrinks the victim chunk and appends a new chunk at the end of the
- * array, persisting both changes to the database.
- */
-static void on_rebalance_split(void *userdata, uint64_t victim_start,
-                               uint64_t new_start, uint64_t new_end) {
-  SplitCallbackCtx *sctx = (SplitCallbackCtx *)userdata;
-  struct Download *d = sctx->d;
-
-  LOG_INFO("Download %u: rebalance split — chunk tail [%llu-%llu) handed off",
-           d->id, (unsigned long long)new_start,
-           (unsigned long long)(new_end - 1));
-
-  /* shrink the victim */
-  for (int j = 0; j < d->chunk_count; j++) {
-    if (d->chunks[j].range_start == victim_start) {
-      d->chunks[j].range_end = new_start - 1;
-      db_update_chunk_range(d->id, victim_start, new_start - 1);
-      break;
-    }
-  }
-
-  if (d->chunk_count >= QM_MAX_CHUNKS)
-    return;
-
-  /* append new chunk */
-  int idx = d->chunk_count;
-  d->chunks[idx] = (DownloadChunk){new_start, new_end - 1, 0};
-  d->chunk_count++;
-  atomic_store(&d->chunk_live_bytes[idx], 0);
-  if (sctx->progress_slots)
-    sctx->progress_slots[idx] = &d->chunk_live_bytes[idx];
-  db_insert_chunk(d->id, new_start, new_end - 1);
-}
-
-/* Helpers */
-
 static bool is_valid_url(const char *url) {
   return (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0);
-}
-
-static bool chunk_is_complete(const DownloadChunk *c) {
-  return c->bytes_done >= (c->range_end - c->range_start + 1);
 }
 
 #ifdef _WIN32
@@ -217,13 +158,12 @@ static void remove_partial_file(struct Download *d) {
 #endif
 }
 
-static bool checkpoint_saved(int result) {
+static bool checkpoint_saved(const Download *d, int result) {
 #ifdef _WIN32
+  (void)d;
   return result == 0;
 #else
-  /* Linux also runs this engine with transient downloads. */
-  (void)result;
-  return true;
+  return d->id == 0 || result == 0;
 #endif
 }
 
@@ -234,7 +174,7 @@ static bool checkpoint_saved(int result) {
 static int clear_resume_state(struct Download *d, bool also_delete_file) {
   dm_mutex_t *mutex = queue_manager_get_mutex();
   dm_mutex_lock(mutex);
-  if (!checkpoint_saved(db_delete_chunks(d->id))) {
+  if (!checkpoint_saved(d, db_delete_chunks(d->id))) {
     dm_mutex_unlock(mutex);
     return -1;
   }
@@ -249,39 +189,10 @@ static int clear_resume_state(struct Download *d, bool also_delete_file) {
   dm_mutex_unlock(mutex);
   if (also_delete_file && d->dest_path[0] != '\0')
     remove_partial_file(d);
-  return checkpoint_saved(saved) ? 0 : -1;
+  return checkpoint_saved(d, saved) ? 0 : -1;
 }
 
 #ifdef _WIN32
-static int compare_chunk_start(const void *left, const void *right) {
-  uint64_t a = ((const DownloadChunk *)left)->range_start;
-  uint64_t b = ((const DownloadChunk *)right)->range_start;
-  return (a > b) - (a < b);
-}
-
-static bool valid_checkpoint(const struct Download *d, uint64_t size,
-                             uint64_t on_disk, uint64_t *received) {
-  if (!size || d->total_size != size || on_disk != size ||
-      d->chunk_count < 1 || d->chunk_count > QM_MAX_CHUNKS)
-    return false;
-  DownloadChunk sorted[QM_MAX_CHUNKS];
-  memcpy(sorted, d->chunks, (size_t)d->chunk_count * sizeof(*sorted));
-  qsort(sorted, (size_t)d->chunk_count, sizeof(*sorted), compare_chunk_start);
-  uint64_t next = 0, written = 0;
-  for (int i = 0; i < d->chunk_count; ++i) {
-    const DownloadChunk *chunk = &sorted[i];
-    if (chunk->range_start != next || chunk->range_end < next ||
-        chunk->range_end >= size || chunk->bytes_done > chunk->range_end - next + 1)
-      return false;
-    written += chunk->bytes_done;
-    next = chunk->range_end + 1;
-  }
-  if (next != size)
-    return false;
-  *received = written;
-  return true;
-}
-
 static void report_disk_full(struct Download *d) {
   queue_manager_set_site_error(d->id, "Insufficient disk space");
   LOG_WARN("Insufficient disk space for download %u", d->id);
@@ -496,6 +407,158 @@ static int recover_media_outputs(struct Download *d, bool *handled) {
 }
 #endif
 
+#ifndef _WIN32
+static int verify_posix_output(const Download *d, FileHandle file, bool created) {
+  FileIdentity actual, saved;
+  if (!file_handle_identity(file, &actual))
+    return -1;
+  int found = !created && d->id ? db_get_posix_output(d->id, &saved) : 0;
+  if (found < 0)
+    return -1;
+  if (found > 0)
+    return saved.inode == actual.inode && saved.device == actual.device ? 0 : -3;
+  uint64_t size;
+  if (!file_handle_size(file, &size))
+    return -1;
+  /* Existing installations lack the identity. Only accept an empty
+   * reservation or a file with a plausible legacy transfer checkpoint. */
+  if (size && (!d->chunk_count || size > d->total_size))
+    return -3;
+  return d->id ? db_set_posix_output(d->id, &actual) : 0;
+}
+#endif
+
+static int prepare_http_output(Download *d, const FileInfo *info, FileHandle *out) {
+  if (resolve_auto_filename(d, info) != 0)
+    return -1;
+
+#ifdef _WIN32
+  DiskSpace disk;
+  uint64_t existing = 0;
+  if (d->has_file_identity &&
+      !file_download_size_owned(d->dest_path, &d->file_identity, &existing))
+    return -3;
+  if (!existing && info->total_size && diskspace_get(d->dest_path, &disk) &&
+      disk.free_bytes < info->total_size) {
+    report_disk_full(d);
+    return -1;
+  }
+  if (!checkpoint_saved(d, db_delete_chunks(d->id)))
+    return -1;
+  int allocation = allocate_owned_output(d, info->total_size);
+  if (allocation != 0)
+    return allocation == -2 ? -3 : -1;
+  FileHandle file = file_download_open_owned(d->dest_path, &d->file_identity);
+#else
+  bool created = !(d->reserved_file || d->chunk_count > 0) ||
+                 !file_path_exists(d->dest_path);
+  if (created) {
+    int allocation = file_preallocate(d->dest_path, 0);
+    if (allocation != 0)
+      return allocation == -2 ? -3 : -1;
+  }
+  FileHandle file = file_open_rw(d->dest_path);
+  if (file != INVALID_FILE_HANDLE) {
+    int verified = verify_posix_output(d, file, created);
+    if (created && verified == 0) {
+      dm_mutex_t *mutex = queue_manager_get_mutex();
+      dm_mutex_lock(mutex);
+      d->reserved_file = true;
+      dm_mutex_unlock(mutex);
+    }
+    if (verified != 0 || !checkpoint_saved(d, db_delete_chunks(d->id)) ||
+        !file_handle_resize(file, 0) || !file_handle_resize(file, info->total_size)) {
+      file_close(file);
+      return verified ? verified : -1;
+    }
+  }
+#endif
+  if (file == INVALID_FILE_HANDLE)
+    return -1;
+  if (!checkpoint_saved(d, db_update_total_size(d->id, info->total_size)) ||
+      (d->id && db_update_http_validators(d->id, info->etag, info->last_modified,
+                                            info->strong_last_modified) != 0)) {
+    file_close(file);
+    return -1;
+  }
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  d->total_size = info->total_size;
+  d->reserved_file = true;
+  d->chunk_count = 0;
+  d->progress = 0;
+  atomic_store(&d->bytes_downloaded, 0);
+  snprintf(d->etag, sizeof(d->etag), "%s", info->etag);
+  snprintf(d->last_modified, sizeof(d->last_modified), "%s", info->last_modified);
+  dm_mutex_unlock(mutex);
+  *out = file;
+  return 0;
+}
+
+static int open_http_resume(Download *d, FileHandle *file, ByteInterval **complete,
+                            size_t *count) {
+  if (!d->chunk_count)
+    return 0;
+  if (!d->total_size || d->total_size > INT64_MAX ||
+      !http_download_validator(d->etag, d->last_modified,
+                               !d->etag[0] && db_http_has_strong_date(d->id))[0])
+    return 0;
+#ifdef _WIN32
+  *file = file_download_open_owned(d->dest_path, &d->file_identity);
+#else
+  *file = file_open_rw(d->dest_path);
+#endif
+  if (*file == INVALID_FILE_HANDLE)
+    return -4;
+#ifndef _WIN32
+  int verified = verify_posix_output(d, *file, false);
+  if (verified != 0) {
+    file_close(*file);
+    *file = INVALID_FILE_HANDLE;
+    return verified;
+  }
+#endif
+  uint64_t size;
+  int loaded = file_handle_size(*file, &size) &&
+#ifdef _WIN32
+               size == d->total_size
+#else
+               size <= d->total_size
+#endif
+                   ? db_load_intervals(d->id, d->total_size, size, complete, count)
+                   : 1;
+  if (loaded == 0 && *count) {
+#ifdef _WIN32
+    uint64_t received = 0;
+    for (size_t i = 0; i < *count; i++)
+      received += (*complete)[i].end - (*complete)[i].start;
+    DiskSpace disk;
+    if (d->total_size > received && diskspace_get(d->dest_path, &disk) &&
+        disk.free_bytes < d->total_size - received) {
+      report_disk_full(d);
+      loaded = -1;
+    }
+#else
+    if (size != d->total_size && !file_handle_resize(*file, d->total_size))
+      loaded = -1;
+    else if (!d->reserved_file) {
+      dm_mutex_t *mutex = queue_manager_get_mutex();
+      dm_mutex_lock(mutex);
+      d->reserved_file = true;
+      dm_mutex_unlock(mutex);
+    }
+#endif
+    if (loaded == 0)
+      return 0;
+  }
+  free(*complete);
+  *complete = NULL;
+  *count = 0;
+  file_close(*file);
+  *file = INVALID_FILE_HANDLE;
+  return loaded < 0 ? -1 : 0;
+}
+
 static int engine_run_download_impl(struct Download *d) {
   atomic_store(&d->finishing, false);
   const RequestOptions *request = d->request;
@@ -578,363 +641,34 @@ static int engine_run_download_impl(struct Download *d) {
       .sensitive = request && request->browser_context,
   };
 
-  FileInfo info;
-  if (curl_client_head_interruptible(d->url, &req_ctx, &info,
-                                    &d->cancel_requested, &d->pause_requested) != 0) {
-    if (!atomic_load(&d->cancel_requested) && !atomic_load(&d->pause_requested))
-      LOG_ERROR("Metadata probe failed for download %u", d->id);
+  FileHandle file = INVALID_FILE_HANDLE;
+  ByteInterval *complete = NULL;
+  size_t count = 0;
+  int result = open_http_resume(d, &file, &complete, &count);
+  if (result != 0)
+    return result;
+  result = http_download_run(d, &req_ctx, file, complete, count, prepare_http_output);
+  if (result != 0)
+    return result;
+
+  uint64_t received = atomic_load(&d->bytes_downloaded);
+  uint64_t expected = d->total_size ? d->total_size : received;
+  if (received != expected)
     return -1;
-  }
-#ifdef _WIN32
-  if (info.total_size > INT64_MAX) {
-    queue_manager_set_site_error(d->id, "HTTP response size exceeds supported file offsets");
-    return -4;
-  }
-#endif
-  req_ctx.required_range_total = info.total_size;
-
-  if (resolve_auto_filename(d, &info) != 0)
-    return -1;
-
-  /* Keep the validator that belongs to the bytes already on disk. The
-   * probe may discover newer metadata, which must not validate old chunks. */
-  char if_range[sizeof(d->etag)];
-  if_range[0] = '\0';
-  if (d->chunk_count > 0) {
-    const char *validator = d->etag[0] && strncmp(d->etag, "W/", 2) != 0
-                                ? d->etag
-                                : d->last_modified;
-    snprintf(if_range, sizeof(if_range), "%s", validator);
-  }
-
-  bool validator_changed =
-      d->chunk_count > 0 &&
-      ((d->etag[0] && strcmp(d->etag, info.etag) != 0) ||
-       (d->last_modified[0] &&
-        strcmp(d->last_modified, info.last_modified) != 0));
-  if (validator_changed) {
-    LOG_INFO("Download %u: validator changed; restarting from byte zero", d->id);
-    if (clear_resume_state(d,
-#ifdef _WIN32
-                          false
-#else
-                          true
-#endif
-                           ) != 0)
+  if (d->total_size != expected) {
+    if (!checkpoint_saved(d, db_update_total_size(d->id, expected)))
       return -1;
-  }
-
-  if (strcmp(d->etag, info.etag) != 0 ||
-      strcmp(d->last_modified, info.last_modified) != 0) {
-    dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
+    dm_mutex_t *mutex = queue_manager_get_mutex();
     dm_mutex_lock(mutex);
-    int saved = db_update_validators(d->id, info.etag, info.last_modified);
-    if (saved == 0) {
-      snprintf(d->etag, sizeof(d->etag), "%s", info.etag);
-      snprintf(d->last_modified, sizeof(d->last_modified), "%s",
-               info.last_modified);
-    }
-    dm_mutex_unlock(mutex);
-    if (saved != 0)
-      return -1;
-  }
-
-  LOG_INFO("Size: %llu bytes, Ranges: %s",
-           (unsigned long long)info.total_size,
-           info.supports_ranges ? "yes" : "no");
-
-  /* --- Determine whether we are resuming and sanity‑check state --- */
-  bool resuming = (d->chunk_count > 0);
-
-#ifdef _WIN32
-  uint64_t received = 0;
-  if (resuming &&
-      (!valid_checkpoint(d, info.total_size, current_size, &received) ||
-       !info.supports_ranges || (received && !if_range[0]))) {
-    LOG_INFO("Download %u: restarting from byte zero", d->id);
-    if (clear_resume_state(d, false) != 0)
-      return -1;
-    resuming = false;
-    received = 0;
-  }
-  DiskSpace disk;
-  if (info.total_size > received && d->has_file_identity &&
-      (resuming || current_size == 0) &&
-      diskspace_get(d->dest_path, &disk) &&
-      disk.free_bytes < info.total_size - received) {
-    report_disk_full(d);
-    return -1;
-  }
-#else
-  if (resuming) {
-    uint64_t on_disk = file_get_size(d->dest_path);
-    bool stale = (d->total_size != 0 && info.total_size != d->total_size);
-    bool impossible = on_disk > info.total_size;
-    if (stale || impossible) {
-      LOG_ERROR("Resume data for download %u is stale (size mismatch), "
-                "restarting from scratch",
-                d->id);
-      if (clear_resume_state(d, true) != 0)
-        return -1;
-      resuming = false;
-    }
-  }
-#endif
-
-  if (resuming && if_range[0])
-    req_ctx.if_range = if_range;
-
-  dm_mutex_t *mutex = queue_manager_get_mutex();
-  dm_mutex_lock(mutex);
-  d->total_size = info.total_size;
-  int saved_size = db_update_total_size(d->id, info.total_size);
-  dm_mutex_unlock(mutex);
-  if (!checkpoint_saved(saved_size))
-    return -1;
-
-  /* --- Build the list of ranges to fetch --- */
-  Range ranges[MAX_WORKERS];
-  int n_ranges = 0;
-  int chunk_slot_for_range[MAX_WORKERS];
-
-  if (resuming) {
-    atomic_store(&d->bytes_downloaded, 0);
-    for (int i = 0; i < d->chunk_count && n_ranges < MAX_WORKERS; i++) {
-      DownloadChunk *c = &d->chunks[i];
-      if (chunk_is_complete(c)) {
-        atomic_fetch_add(&d->bytes_downloaded,
-                         c->range_end - c->range_start + 1);
-        atomic_store(&d->chunk_live_bytes[i], c->bytes_done);
-        continue;
-      }
-      bool force_whole_file = (!info.supports_ranges && c->range_start == 0 &&
-                               c->range_end == info.total_size - 1);
-
-      ranges[n_ranges].start = c->range_start;
-      ranges[n_ranges].end = c->range_end;
-      ranges[n_ranges].whole_file = force_whole_file;
-      ranges[n_ranges].unknown_size = false;
-      ranges[n_ranges].resume_offset = force_whole_file ? 0 : c->bytes_done;
-
-      if (!force_whole_file)
-        atomic_fetch_add(&d->bytes_downloaded, c->bytes_done);
-      atomic_store(&d->chunk_live_bytes[i], c->bytes_done);
-      chunk_slot_for_range[n_ranges] = i;
-      n_ranges++;
-    }
-    LOG_INFO("Resuming download %u: %d of %d range(s) remaining", d->id,
-             n_ranges, d->chunk_count);
-
-    if (n_ranges == 0) {
-      atomic_store(&d->finishing, true);
-      if (finalize_download(d, info.total_size,
-                          request ? request->expected_sha256 : NULL) != 0) {
-        clear_resume_state(d, true);
-        return -2;
-      }
-      LOG_INFO("Transfer finished: %s", d->dest_path);
-      return scan_published_outputs(d);
-    }
-  } else {
-    DownloadManagerConfig config;
-    config_get(&config);
-    int n_workers = choose_worker_count(info.total_size,
-                                        config.max_connections_per_download);
-    if (!info.supports_ranges)
-      n_workers = 1;
-
-    if (info.total_size > 0 && info.supports_ranges) {
-      n_ranges = segmenter_plan(info.total_size, n_workers, ranges);
-    } else {
-      n_ranges = 1;
-      ranges[0].start = 0;
-      ranges[0].end = (info.total_size > 0) ? (info.total_size - 1) : 0;
-      ranges[0].resume_offset = 0;
-      ranges[0].whole_file = true;
-      ranges[0].unknown_size = info.total_size == 0;
-    }
-
-    LOG_INFO("Using %d worker(s)", n_ranges);
-
-#ifdef _WIN32
-    int prealloc_rc = allocate_owned_output(d, info.total_size);
-#else
-    int prealloc_rc = d->reserved_file && access(d->dest_path, F_OK) == 0
-                          ? file_preallocate_reserved(d->dest_path,
-                                                     info.total_size)
-                          : file_preallocate(d->dest_path, info.total_size);
-#endif
-    if (prealloc_rc == -2) {
-      LOG_ERROR("Destination already exists, not retrying: %s", d->dest_path);
-      return -3; // non-retryable, distinct from -2 (checksum/verification)
-    }
-    if (prealloc_rc != 0) {
-      LOG_ERROR("Failed to create output file: %s", d->dest_path);
-      return -1;
-    }
-
-    /* Persist the fresh plan so a later resume can pick it up. */
-    dm_mutex_lock(mutex);
-    if (!checkpoint_saved(db_delete_chunks(d->id))) {
-      dm_mutex_unlock(mutex);
-      return -1;
-    }
-    d->chunk_count = 0;
-    for (int i = 0; i < n_ranges && i < QM_MAX_CHUNKS; i++) {
-      if (!checkpoint_saved(db_insert_chunk(d->id, ranges[i].start, ranges[i].end))) {
-        db_delete_chunks(d->id);
-        d->chunk_count = 0;
-        dm_mutex_unlock(mutex);
-        return -1;
-      }
-      d->chunks[i] = (DownloadChunk){ranges[i].start, ranges[i].end, 0};
-      d->chunk_count++;
-      atomic_store(&d->chunk_live_bytes[i], 0);
-      chunk_slot_for_range[i] = i;
-    }
-
-    atomic_store(&d->bytes_downloaded, 0);
+    d->total_size = expected;
     dm_mutex_unlock(mutex);
   }
-
-  /* --- Run the worker pool (optionally with rebalancing) --- */
-  _Atomic uint64_t *chunk_progress_slots[MAX_WORKERS];
-  for (int i = 0; i < n_ranges; i++)
-    chunk_progress_slots[i] = &d->chunk_live_bytes[chunk_slot_for_range[i]];
-
-  uint64_t speed_limit = request ? request->speed_limit_bps : 0;
-
-  SplitCallbackCtx split_ctx = {.d = d, .progress_slots = chunk_progress_slots};
-  RebalancePool *pool = NULL;
-  if (n_ranges > 1) {
-    pool = rebalance_pool_create(ranges, n_ranges, chunk_progress_slots,
-                                 1024ULL * 1024ULL, /* 1 MB steal threshold */
-                                 on_rebalance_split, lock_rebalance_mutation,
-                                 unlock_rebalance_mutation, &split_ctx);
-  }
-
-  WorkerPoolResult result = worker_pool_run(
-      d->url, ranges, n_ranges, d->dest_path,
-#ifdef _WIN32
-      &d->file_identity,
-#endif
-      &d->bytes_downloaded,
-      &d->cancel_requested, &d->pause_requested, chunk_progress_slots,
-      speed_limit, &req_ctx, pool, d->id);
-
-  /* Flush per‑chunk progress to DB regardless of outcome. */
-  dm_mutex_lock(mutex);
-  bool saved_progress = !result.checkpoint_failed;
-  for (int i = 0; i < d->chunk_count; i++) {
-    uint64_t bytes = atomic_load(&d->chunk_live_bytes[i]);
-    if (!result.checkpoint_failed &&
-        checkpoint_saved(db_update_chunk_progress(d->id, d->chunks[i].range_start, bytes)))
-      d->chunks[i].bytes_done = bytes;
-    else {
-      atomic_store(&d->chunk_live_bytes[i], d->chunks[i].bytes_done);
-      saved_progress = false;
-    }
-  }
-  dm_mutex_unlock(mutex);
-
-  rebalance_pool_destroy(pool);
-  pool = NULL;
-
-  bool user_stopped =
-      atomic_load(&d->cancel_requested) || atomic_load(&d->pause_requested);
-
-  if (result.output_error || !saved_progress) {
-#ifdef _WIN32
-    if (result.disk_full)
-      report_disk_full(d);
-#endif
-    return -1;
-  }
-
-  if (result.range_invalidated && !user_stopped) {
-    LOG_INFO("Download %u: origin rejected resume validator; restarting", d->id);
-    if (clear_resume_state(d,
-#ifdef _WIN32
-                          false
-#else
-                          true
-#endif
-                           ) != 0)
-      return -1;
-    return engine_run_download_impl(d);
-  }
-
-  /* --- Fallback: single‑connection retry if parallel failed --- */
-  bool tried_single_fallback = false;
-  if (!result.all_succeeded && (n_ranges > 1 || result.range_rejected) &&
-      !user_stopped) {
-    LOG_ERROR(
-        "Parallel download failed, retrying with a single connection...");
-    tried_single_fallback = true;
-    dm_mutex_lock(mutex);
-    if (!checkpoint_saved(db_delete_chunks(d->id))) {
-      dm_mutex_unlock(mutex);
-      return -1;
-    }
-    memset(d->chunks, 0, sizeof(d->chunks));
-    d->chunk_count = 0;
-    d->progress = 0.0f;
-    atomic_store(&d->bytes_downloaded, 0);
-    for (int i = 0; i < QM_MAX_CHUNKS; i++)
-      atomic_store(&d->chunk_live_bytes[i], 0);
-    dm_mutex_unlock(mutex);
-#ifdef _WIN32
-    if (allocate_owned_output(d, info.total_size) != 0)
-      return -1;
-#endif
-    Range single_range = {
-        .start = 0,
-        .end = info.total_size ? info.total_size - 1 : 0,
-        .resume_offset = 0,
-        .whole_file = true,
-        .unknown_size = info.total_size == 0};
-    result =
-        worker_pool_run(d->url, &single_range, 1, d->dest_path,
-#ifdef _WIN32
-                        &d->file_identity,
-#endif
-                        &d->bytes_downloaded, &d->cancel_requested,
-                        &d->pause_requested, NULL, speed_limit, &req_ctx, NULL,
-                        d->id);
-  }
-
-  if (!result.all_succeeded) {
-#ifdef _WIN32
-    if (result.disk_full)
-      report_disk_full(d);
-#else
-    if (tried_single_fallback && d->dest_path[0] != '\0')
-      remove_partial_file(d);
-#endif
-    if (user_stopped) {
-      LOG_WARN("Download %u %s by user", d->id,
-               atomic_load(&d->cancel_requested) ? "canceled" : "paused");
-    } else if (tried_single_fallback) {
-      LOG_ERROR("Single-connection fallback failed; download %u will restart "
-                "from scratch\n", d->id);
-    } else {
-      LOG_ERROR("One or more workers failed — resume data retained "
-                "for download %u",
-                d->id);
-    }
-    return -1;
-  }
-
-  LOG_INFO("Downloaded %llu bytes",
-           (unsigned long long)result.total_bytes_downloaded);
 
   atomic_store(&d->finishing, true);
-  if (finalize_download(d, info.total_size,
-                      request ? request->expected_sha256 : NULL) != 0) {
+  if (finalize_download(d, expected, request ? request->expected_sha256 : NULL) != 0) {
     clear_resume_state(d, true);
     return -2;
   }
-
   LOG_INFO("Transfer finished: %s", d->dest_path);
   return scan_published_outputs(d);
 }

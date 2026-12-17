@@ -165,9 +165,8 @@ static void start_validator_server(int mode) {
         "  validator=self.headers.get('If-Range','')\n"
         "  if not value.startswith('bytes='):\n"
         "   self.send_error(400); return\n"
-        "  start,end=map(int,value[6:].split('-'))\n"
-        "  if MODE==2 and (validator or start>0):\n"
-        "   self.send_error(400); return\n"
+        "  first,last=value[6:].split('-',1)\n"
+        "  start,end=int(first),int(last) if last else 63\n"
         "  if start>0 and validator!='\"old\"':\n"
         "   self.send_error(400); return\n"
         "  if MODE==1 and validator:\n"
@@ -176,6 +175,8 @@ static void start_validator_server(int mode) {
         "   self.send_response(206)\n"
         "   self.send_header('Content-Range',f'bytes {start}-{end}/64')\n"
         "   body=(NEW if MODE else OLD)[start:end+1]\n"
+        "  self.send_header('Accept-Ranges','bytes')\n"
+        "  self.send_header('ETag','\"new\"' if MODE else '\"old\"')\n"
         "  self.send_header('Content-Length',str(len(body)))\n"
         "  self.end_headers()\n"
         "  try: self.wfile.write(body)\n"
@@ -318,7 +319,7 @@ Test(engine_http_integration, stale_if_range_restarts_from_zero) {
   check_validator_resume(1);
 }
 
-Test(engine_http_integration, changed_head_validator_restarts_before_get) {
+Test(engine_http_integration, changed_range_validator_restarts_before_writing) {
   check_validator_resume(2);
 }
 

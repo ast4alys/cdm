@@ -120,7 +120,7 @@ int file_preallocate_reserved(const char *path, uint64_t total_size) {
 }
 
 FileHandle file_open_rw(const char *path) {
-  int fd = open(path, O_WRONLY | O_NOFOLLOW, 0644);
+  int fd = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0644);
   if (fd < 0) {
     LOG_ERROR("open('%s') failed: %s", path, strerror(errno));
     return INVALID_FILE_HANDLE;
@@ -137,13 +137,41 @@ FileHandle file_open_rw(const char *path) {
 }
 
 int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset) {
-  ssize_t written = pwrite(fd, buf, n, (off_t)offset);
-  if (written < 0) {
-    LOG_ERROR("pwrite(fd=%d, offset=%llu, n=%zu) failed: %s", fd,
-              (unsigned long long)offset, n, strerror(errno));
+  if (offset > INT64_MAX || n > (uint64_t)INT64_MAX - offset) {
+    errno = EOVERFLOW;
     return -1;
   }
-  return ((size_t)written == n) ? 0 : -1;
+  const unsigned char *bytes = buf;
+  while (n) {
+    ssize_t written = pwrite(fd, bytes, n, (off_t)offset);
+    if (written < 0 && errno == EINTR)
+      continue;
+    if (written <= 0) {
+      if (written == 0)
+        errno = EIO;
+      return -1;
+    }
+    bytes += written;
+    offset += (uint64_t)written;
+    n -= (size_t)written;
+  }
+  return 0;
+}
+
+bool file_handle_flush(FileHandle file) {
+  int result;
+  do {
+    result = fsync(file);
+  } while (result != 0 && errno == EINTR);
+  return result == 0;
+}
+
+bool file_handle_identity(FileHandle file, FileIdentity *identity) {
+  struct stat st;
+  if (fstat(file, &st) != 0 || !S_ISREG(st.st_mode))
+    return false;
+  *identity = (FileIdentity){(uint64_t)st.st_dev, (uint64_t)st.st_ino};
+  return true;
 }
 
 bool file_handle_size(FileHandle file, uint64_t *size) {

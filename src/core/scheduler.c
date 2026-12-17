@@ -81,7 +81,6 @@ static int download_thread_fn(void *arg) {
   bool paused = atomic_load(&dl->pause_requested);
 
   if (rc == 0 && !canceled && !paused) {
-#ifdef _WIN32
     if (db_update_status(dl->id, "DONE") != 0) {
       queue_manager_update_status(dl->id, DOWNLOAD_ERROR);
       ipc_broadcast_status(dl->id, "Error", dl->progress);
@@ -90,7 +89,6 @@ static int download_thread_fn(void *arg) {
     }
     if (dl->last_error[0])
       queue_manager_set_site_error(dl->id, "");
-#endif
     dm_mutex_t *mutex = queue_manager_get_mutex();
     dm_mutex_lock(mutex);
     dl->chunk_count = 0;
@@ -99,9 +97,6 @@ static int download_thread_fn(void *arg) {
     db_delete_chunks(dl->id);
     dm_mutex_unlock(mutex);
     queue_manager_update_status(dl->id, DOWNLOAD_DONE);
-#ifndef _WIN32
-    db_update_status(dl->id, "DONE");
-#endif
     ipc_broadcast_status(dl->id, "Done", 1.0f);
     LOG_INFO("Download %u completed", dl->id);
     dm_notify_send(tr("notify.download_complete"), basename_of(dl->dest_path),
@@ -196,12 +191,15 @@ static int download_thread_fn(void *arg) {
   if (dl->retry_count < config_get_retry_max_attempts()) {
     dl->retry_count++;
     int delay = retry_backoff_seconds(dl->retry_count);
-    dl->next_retry_at = time(NULL) + delay;
+    time_t retry_at = time(NULL) + delay;
+    if (dl->next_retry_at < retry_at)
+      dl->next_retry_at = retry_at;
     queue_manager_update_status(dl->id, DOWNLOAD_QUEUED);
     db_update_status(dl->id, "QUEUED");
     ipc_broadcast_status(dl->id, "Retrying", dl->progress);
-    LOG_WARN("Download %u failed, retrying in %ds (attempt %d/%d)", dl->id,
-             delay, dl->retry_count, config_get_retry_max_attempts());
+    LOG_WARN("Download %u failed, retrying in %.0fs (attempt %d/%d)", dl->id,
+             difftime(dl->next_retry_at, time(NULL)), dl->retry_count,
+             config_get_retry_max_attempts());
     return rc;
   }
 
@@ -483,16 +481,5 @@ void scheduler_report_progress(void) {
     ipc_broadcast_status(snaps[i].id, "Downloading", progress);
   }
 
-  /* Persist per‑chunk progress so a crash loses at most one tick. */
-#ifndef _WIN32
-  /* Windows records progress after the worker has flushed the output. */
-  ChunkProgressSnapshot chunk_snaps[64];
-  int cn = queue_manager_snapshot_chunk_progress(chunk_snaps, 64);
-  for (int i = 0; i < cn; i++) {
-    db_update_chunk_progress(chunk_snaps[i].download_id,
-                             chunk_snaps[i].range_start,
-                             chunk_snaps[i].bytes_done);
-  }
-#endif
   tray_set_progress(tray_received, unknown_total ? 0 : tray_total);
 }

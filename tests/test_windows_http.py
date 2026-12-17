@@ -49,11 +49,11 @@ class Origin(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_HEAD(self):
-        if self.path == "/second.bin":
-            self.server.second_request.set()
         self.send_body_headers()
 
     def do_GET(self):
+        if self.path == "/second.bin":
+            self.server.second_request.set()
         if self.path == "/retry.bin" and not self.server.retry_requested.is_set():
             self.server.retry_requested.set()
             self.send_error(503)

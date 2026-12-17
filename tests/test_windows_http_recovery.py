@@ -80,6 +80,12 @@ class RecoveryOrigin(Origin):
             self.close_connection = True
         elif header and self.server.supports_ranges and mode != "ignore":
             start, end = header
+            if validator and validator != self.server.etag:
+                self.send_transfer(body)
+                return
+            if size == 0:
+                self.send_error(416)
+                return
             response = memoryview(body)[start:end + 1]
             if mode == "wrong":
                 self.send_transfer(b"\xff" * len(response), 206,
@@ -94,7 +100,7 @@ class RecoveryOrigin(Origin):
         if not header:
             return None
         start, end = header.removeprefix("bytes=").split("-", 1)
-        return int(start), int(end)
+        return int(start), int(end) if end else self.server.logical_size - 1
 
     def send_transfer(self, data, status=200, content_range=None):
         self.headers_for_response(len(data), status, content_range)
@@ -149,7 +155,7 @@ def check_restart(executable, env, root, output, database, server, origin):
         pause_partial(executable, env, job, server)
 
     checkpoint = chunks(database, job)
-    expected = {first + done for first, last, done in checkpoint if 0 < done <= last - first}
+    expected = {last + 1 for _, last, done in checkpoint if done and last + 1 < len(SEGMENTED)}
     assert expected, checkpoint
     assert len({request[0] for request, _ in server.requests if request}) == 4
     with server.request_lock:
@@ -182,10 +188,12 @@ def check_origin_variants(executable, env, root, output, server, origin):
             wait_for_state(executable, env, job, "DONE")
             assert (output / name).read_bytes() == body
             requests = [request for request, _ in server.requests]
-            if mode in ("ignore", "wrong"):
-                assert any(request is not None for request in requests) and requests[-1] is None
+            if mode == "ignore":
+                assert requests == [(0, len(body) - 1)], requests
+            if mode == "wrong":
+                assert requests == [(0, len(body) - 1), None], requests
             if mode == "interrupt":
-                assert requests == [None, None], requests
+                assert requests == [(0, len(body) - 1)] * 2, requests
 
         for name, detected_on in (("head-change.bin", "HEAD"), ("get-change.bin", "GET")):
             configure_origin(server, gate=True)
@@ -202,7 +210,7 @@ def check_origin_variants(executable, env, root, output, server, origin):
             assert (output / name).read_bytes() == changed
             assert any(request and request[0] == 0 and validator is None
                        for request, validator in server.requests)
-            assert any(validator == ETAG for _, validator in server.requests) == (detected_on == "GET")
+            assert any(validator == ETAG for _, validator in server.requests)
 
 
 def check_seeded_resume(executable, env, root, output, database, server, origin):
@@ -290,7 +298,7 @@ def status_events(pipe, job, buffer, events, terminal="Error"):
 
 
 def check_disk_full(executable, env, root, output, database, server, origin):
-    for stage, count in (("ALLOCATE", 0), ("WRITE", 2)):
+    for stage in ("ALLOCATE", "WRITE"):
         configure_origin(server, body=SEGMENTED[:2 * MIB], ranges=False)
         failing_env = {**env, f"CDM_TEST_DISK_FULL_{stage}": "1"}
         with running_daemon(executable, failing_env, root / f"disk-{stage}.txt") as daemon:
@@ -303,16 +311,15 @@ def check_disk_full(executable, env, root, output, database, server, origin):
                       f"no disk-full failure event: {stage}")
                 assert "Done" not in events and events.count("Retrying") == 1, events
             assert f"Daemon: running (pid {daemon.pid})" in status(executable, failing_env)
-            assert len(server.requests) == count, server.requests
+            assert len(server.requests) == 2, server.requests
 
         with closing(sqlite3.connect(database)) as db:
             assert db.execute("SELECT status,last_error FROM downloads WHERE id=?",
                               (job,)).fetchone() == ("ERROR", "Insufficient disk space")
-        progress = chunks(database, job)
+        assert not chunks(database, job), "non-Range offsets cannot be resumed"
         if stage == "WRITE":
-            assert 0 < progress[0][2] < 2 * MIB, progress
-        else:
-            assert not progress
+            with (output / f"disk-{stage}.bin").open("rb") as partial:
+                assert partial.read(4096) == SEGMENTED[:4096]
 
 
 def main():

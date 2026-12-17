@@ -43,10 +43,9 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
         target_sources(${TEST_NAME} PRIVATE
             ${CMAKE_SOURCE_DIR}/src/engine/engine_runner.c
         )
-        # The test supplies a deterministic probe stub. Wrap the real symbol so
-        # other core objects can still pull curl_client.o without a collision.
+        # The coordinator test supplies a deterministic HTTP transfer fixture.
         target_link_options(${TEST_NAME} PRIVATE
-            -Wl,--wrap=curl_client_head_interruptible
+            -Wl,--wrap=http_download_run
             -Wl,--wrap=hls_run_download
             -Wl,--wrap=dash_run_download
             -Wl,--wrap=hls_discard_state
@@ -134,6 +133,10 @@ if(UNIX AND NOT WIN32)
         add_test(NAME test_download_controls
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_download_controls.py
+                         $<TARGET_FILE:cdm>)
+        add_test(NAME test_http_segmented
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_http_segmented.py
                          $<TARGET_FILE:cdm>)
         add_test(NAME test_cli_batch
                  COMMAND ${Python3_EXECUTABLE} -B

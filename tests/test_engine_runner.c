@@ -1,12 +1,13 @@
 #include "../src/core/queue_manager.h"
 #include "../src/engine/engine_runner.h"
 #include "../src/engine/hls.h"
-#include "../src/engine/worker_pool.h"
+#include "../src/engine/http_download.h"
 #include "../src/persistence/db.h"
 #include "../src/platform/curl_client.h"
 #include "../src/platform/file_io.h"
 #include "../src/utils/config.h"
 #include <criterion/criterion.h>
+#include <sqlite3.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <fcntl.h>
@@ -66,103 +67,37 @@ Test(engine_runner, dash_dispatch_preserves_lost_context_guard) {
  cr_assert_eq(engine_run_download(&d), -7); d.requires_browser_context = true;
  cr_assert_eq(engine_run_download(&d), -5);
 }
-/* Mocks for external dependencies */
-int __wrap_curl_client_head_interruptible(const char *url,
-                                          const RequestContext *ctx,
-                                          FileInfo *out,
-                                          const _Atomic bool *cancel,
-                                          const _Atomic bool *pause) {
-  (void)url;
-  (void)ctx;
-  if (atomic_load(cancel) || atomic_load(pause))
-    return -1;
-  memset(out, 0, sizeof(*out));
-  out->total_size = fallback_scenario ? fallback_size : 1000;
-  out->supports_ranges = true;
+/* Exercise the coordinator with an HTTP fixture that supplies just headers and
+ * bytes. Loopback integration tests drive the actual libcurl transfer. */
+int __wrap_http_download_run(Download *d, const RequestContext *request,
+                             FileHandle file, ByteInterval *complete, size_t count,
+                             HttpPrepareOutput prepare) {
+  (void)request;
+  cr_assert_eq(file, INVALID_FILE_HANDLE);
+  cr_assert_eq(count, 0);
+  free(complete);
+
+  FileInfo info = {.total_size = fallback_scenario ? fallback_size : 1000};
   if (filename_scenario)
-    strcpy(out->content_disposition,
-           "attachment; filename=\"server-name.bin\"");
+    strcpy(info.content_disposition, "attachment; filename=\"server-name.bin\"");
   if (validator_scenario) {
-    strcpy(out->etag, "\"version-1\"");
-    strcpy(out->last_modified, "Wed, 21 Oct 2015 07:28:00 GMT");
+    strcpy(info.etag, "\"version-1\"");
+    strcpy(info.last_modified, "Wed, 21 Oct 2015 07:28:00 GMT");
   }
+  int result = prepare(d, &info, &file);
+  if (result != 0)
+    return result;
+  file_close(file);
+  if (fallback_scenario && ++fallback_call == 1) {
+    fill_file(d->dest_path, 'B', 4096);
+    atomic_store(&d->bytes_downloaded, 4096);
+    return -1;
+  }
+  if (fallback_scenario)
+    fill_file(d->dest_path, 'Z', fallback_size);
+  atomic_store(&d->bytes_downloaded, info.total_size);
   return 0;
 }
-
-WorkerPoolResult worker_pool_run(const char *url, const Range *ranges,
-                                 int n_workers, const char *dest_path,
-                                 _Atomic uint64_t *total_bytes_downloaded,
-                                 _Atomic bool *cancel_flag,
-                                 _Atomic bool *pause_flag,
-                                 _Atomic uint64_t **chunk_progress_slots,
-                                 uint64_t total_speed_limit_bps,
-                                 const RequestContext *ctx_in,
-                                 RebalancePool *rebalance,
-                                 uint32_t download_id) {
-  (void)download_id;
-  (void)url;
-  (void)ranges;
-  (void)total_bytes_downloaded;
-  (void)cancel_flag;
-  (void)pause_flag;
-  (void)chunk_progress_slots;
-  (void)total_speed_limit_bps;
-  (void)ctx_in;
-  (void)rebalance;
-  if (fallback_scenario) {
-    fallback_call++;
-    WorkerPoolResult attempt = {.all_succeeded = false};
-    if (fallback_call == 1) {
-      cr_assert_gt(n_workers, 1);
-      atomic_store(chunk_progress_slots[0], 1024);
-      atomic_store(total_bytes_downloaded, 1024);
-      return attempt;
-    }
-    if (fallback_call == 2) {
-      cr_assert_eq(n_workers, 1);
-      cr_assert(ranges[0].whole_file);
-      cr_assert_eq(ranges[0].end, fallback_size - 1);
-      fill_file(dest_path, 'B', 4096);
-      atomic_store(total_bytes_downloaded, 4096);
-      return attempt;
-    }
-    cr_assert_eq(fallback_call, 3);
-    cr_assert_gt(n_workers, 1);
-    fill_file(dest_path, 'Z', fallback_size);
-    atomic_store(total_bytes_downloaded, fallback_size);
-    attempt.all_succeeded = true;
-    attempt.total_bytes_downloaded = fallback_size;
-    return attempt;
-  }
-  WorkerPoolResult res = {.all_succeeded = true,
-                          .total_bytes_downloaded = 1000};
-  for (int i = 0; i < n_workers; i++) {
-    res.chunk_succeeded[i] = true;
-  }
-  if (!filename_scenario)
-    file_preallocate(dest_path, 1000);
-  return res;
-}
-
-RebalancePool *rebalance_pool_create(const Range *ranges, int n_ranges,
-                                     _Atomic uint64_t **progress_slots,
-                                     uint64_t min_steal_bytes,
-                                     RebalanceSplitFn on_split,
-                                     RebalanceMutationLockFn lock_mutation,
-                                     RebalanceMutationLockFn unlock_mutation,
-                                     void *userdata) {
-  (void)ranges;
-  (void)n_ranges;
-  (void)progress_slots;
-  (void)min_steal_bytes;
-  (void)on_split;
-  (void)lock_mutation;
-  (void)unlock_mutation;
-  (void)userdata;
-  return NULL;
-}
-
-void rebalance_pool_destroy(RebalancePool *pool) { (void)pool; }
 
 /* Setup / teardown */
 static void setup_engine_test(void) {
@@ -239,6 +174,7 @@ Test(engine_runner, run_success) {
            (long)getpid());
   unlink(d.dest_path);
 
+  cr_assert_eq(db_insert_download(d.id, d.url, d.dest_path, NULL), 0);
   int rc = engine_run_download(&d);
   cr_assert_eq(rc, 0, "engine_run_download should return 0 on success");
 
@@ -345,7 +281,7 @@ Test(engine_runner, missing_resume_file_is_terminal_and_clears_ranges) {
   cr_assert_eq(atomic_load(&d.bytes_downloaded), 0);
 }
 
-Test(engine_runner, failed_single_stream_fallback_restarts_with_fresh_plan) {
+Test(engine_runner, failed_unvalidated_stream_restarts_with_a_reset_output) {
   fallback_scenario = 1;
   Download d = {0};
   d.id = 88;
@@ -356,14 +292,14 @@ Test(engine_runner, failed_single_stream_fallback_restarts_with_fresh_plan) {
   cr_assert_eq(db_insert_download(d.id, d.url, d.dest_path, NULL), 0);
 
   cr_assert_eq(engine_run_download(&d), -1);
-  cr_assert_eq(fallback_call, 2);
+  cr_assert_eq(fallback_call, 1);
   cr_assert_eq(d.chunk_count, 0);
   DbChunkRow chunks[QM_MAX_CHUNKS];
   cr_assert_eq(db_load_chunks(d.id, chunks, QM_MAX_CHUNKS), 0);
-  cr_assert_neq(access(d.dest_path, F_OK), 0);
+  cr_assert_eq(access(d.dest_path, F_OK), 0);
 
   cr_assert_eq(engine_run_download(&d), 0);
-  cr_assert_eq(fallback_call, 3);
+  cr_assert_eq(fallback_call, 2);
   cr_assert_eq(file_get_size(d.dest_path), fallback_size);
   int fd = open(d.dest_path, O_RDONLY);
   cr_assert_geq(fd, 0);
@@ -376,4 +312,48 @@ Test(engine_runner, failed_single_stream_fallback_restarts_with_fresh_plan) {
   }
   close(fd);
   unlink(d.dest_path);
+}
+
+Test(engine_runner, retains_the_output_when_checkpoint_delete_fails) {
+  char db_path[] = "/tmp/cdm-checkpoint-db-XXXXXX";
+  char output[] = "/tmp/cdm-checkpoint-output-XXXXXX";
+  int database = mkstemp(db_path);
+  int writer = mkstemp(output);
+  cr_assert_geq(database, 0);
+  cr_assert_geq(writer, 0);
+  cr_assert_eq(close(database), 0);
+  cr_assert_eq(write(writer, "old-data", 8), 8);
+  cr_assert_eq(close(writer), 0);
+  cr_assert_eq(db_init(db_path), 0);
+  Download d = {.id = 90, .reserved_file = true, .chunk_count = 1, .total_size = 8};
+  strcpy(d.url, "http://localhost/file");
+  strcpy(d.dest_path, output);
+  d.chunks[0] = (DownloadChunk){0, 7, 8};
+  cr_assert_eq(db_insert_reserved_download(d.id, d.url, output, NULL), 0);
+  cr_assert_eq(db_insert_chunk(d.id, 0, 7), 0);
+  cr_assert_eq(db_update_chunk_progress(d.id, 0, 8), 0);
+  sqlite3 *connection = NULL;
+  cr_assert_eq(sqlite3_open(db_path, &connection), SQLITE_OK);
+  cr_assert_eq(sqlite3_exec(connection,
+      "CREATE TRIGGER test_reject_delete BEFORE DELETE ON chunks "
+      "BEGIN SELECT RAISE(ABORT, 'checkpoint delete failed'); END;",
+      NULL, NULL, NULL), SQLITE_OK);
+  sqlite3_close(connection);
+
+  int result = engine_run_download(&d);
+  DbChunkRow saved;
+  int rows = db_load_chunks(d.id, &saved, 1);
+  FILE *stream = fopen(output, "rb");
+  cr_assert_not_null(stream);
+  char bytes[9] = {0};
+  size_t length = fread(bytes, 1, 8, stream);
+  fclose(stream);
+  db_close();
+  unlink(output);
+  unlink(db_path);
+  cr_assert_eq(result, -1);
+  cr_assert_eq(rows, 1);
+  cr_assert_eq(saved.bytes_done, 8);
+  cr_assert_eq(length, 8);
+  cr_assert_str_eq(bytes, "old-data");
 }

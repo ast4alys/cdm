@@ -6,7 +6,6 @@
 #include "../core/queue_manager.h"
 #include "../core/scheduler.h"
 #include "../persistence/db.h"
-#include "../platform/bandwidth.h"
 #include "../platform/file_io.h"
 #include "../platform/ipc_socket.h"
 #include "../platform/install_source.h"
@@ -503,7 +502,6 @@ int run_daemon(void) {
     int64_t next_tick = dm_monotonic_ms() + 200;
     scheduler_tick();
     scheduler_report_progress();
-    bandwidth_tick();
     int64_t remaining = next_tick - dm_monotonic_ms();
     do {
       ipc_server_poll(remaining > 0 ? (int)remaining : 0);

@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
   uint64_t total_size; // 0 = unknown
   bool supports_ranges;
+  bool strong_last_modified; // established by the streaming HTTP probe
   char content_disposition[512]; // Empty if no usable header was received.
   char etag[256]; // Raw ETag value, including quotes or W/ prefix.
   char last_modified[128]; // Raw Last-Modified date.

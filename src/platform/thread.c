@@ -61,6 +61,13 @@ int dm_thread_detach(dm_thread_t *thread) {
 
 void dm_thread_sleep_ms(unsigned int ms) { Sleep((DWORD)ms); }
 int64_t dm_monotonic_ms(void) { return (int64_t)GetTickCount64(); }
+int64_t dm_monotonic_us(void) {
+  LARGE_INTEGER count, frequency;
+  if (!QueryPerformanceCounter(&count) || !QueryPerformanceFrequency(&frequency))
+    return dm_monotonic_ms() * 1000;
+  return count.QuadPart / frequency.QuadPart * 1000000 +
+         count.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart;
+}
 bool dm_local_time(time_t stamp, struct tm *out) {
   return localtime_s(out, &stamp) == 0;
 }
@@ -140,6 +147,12 @@ int64_t dm_monotonic_ms(void) {
   struct timespec now = {0};
   clock_gettime(CLOCK_MONOTONIC, &now);
   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int64_t dm_monotonic_us(void) {
+  struct timespec now = {0};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
 }
 
 bool dm_local_time(time_t stamp, struct tm *out) {

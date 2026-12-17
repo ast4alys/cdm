@@ -27,9 +27,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Length", "1")
-        self.end_headers()
+        self.do_HEAD()
         self.wfile.write(b"x")
 
 
