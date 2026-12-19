@@ -15,8 +15,8 @@ or page reload. Quality choices keep stable IDs during refresh.
 Combined MP4 files use the ordinary HTTP engine. Adaptive video and audio use
 cdm's built-in SABR downloader and the browser's bounded, memory-only playback
 context; no browser cookies are forwarded. Advertised format IDs can be selected
-without first playing that quality. Optional ffmpeg combines the tracks; if it
-is missing or fails, cdm retains video and companion audio separately. Available
+without first playing that quality. CDM remuxes the tracks in process. If remuxing
+fails, it retains video and companion audio separately. Available
 resolutions and sizes depend on the video. Restarting the daemon or browser can
 require a fresh offer. Expired SABR sessions remain unusable, but the picker
 keeps non-secret format metadata and requests fresh playback authorization on
@@ -36,9 +36,9 @@ succeeds, offer video resolution/bitrate choices with codec metadata. DASH also
 supports selecting one audio representation. Selection IDs contain only an
 ordinal and bandwidth; signed manifest/variant URLs stay in daemon memory.
 Stale or reordered selections fail with a refreshable error instead of silently
-choosing another track. HLS alternate audio renditions and HLS/DASH subtitle
-output are visible only as unsupported metadata and are not offered as working
-choices. Unknown size is explicit; the size of a manifest is never presented as
+choosing another track. The native remuxer exposes matching HLS alternate audio
+and standalone HLS/DASH subtitle renditions for selection. HLS with external
+captions and DASH with a selected standalone subtitle use Matroska output. Unknown size is explicit; the size of a manifest is never presented as
 the size of the video. Detection is bounded and heuristic, and does not
 guarantee support for every site or browser-playable stream.
 
@@ -55,9 +55,9 @@ message numbers and database columns remain reserved for upgrade compatibility.
 | Format | Implemented path | Limits |
 |---|---|---|
 | Direct video and combined YouTube MP4 | `src/engine/engine_runner.c` ordinary HTTP engine | Requires a usable direct media URL; protected and blob URLs are unsupported by the ordinary HTTP engine. |
-| YouTube adaptive MP4 | `src/engine/youtube_download.c`, SABR parser and transfer helpers | Requires valid playing-browser context; optional ffmpeg for combined output; no live/protected streams. |
-| HLS | `src/engine/hls.c`, `hls_parse()` and `hls_run_download()` | Finite VOD with `#EXT-X-ENDLIST`; automatic highest or explicit validated video variant; AES-128 identity keys and whole-file initialization maps. Browser-selected video and companion audio playlists can be combined into MP4 with FFmpeg. No live reload, byte ranges, discontinuities, DRM, or subtitle output. |
-| DASH | `src/engine/dash.c`, `dash_parse_selected()` and `dash_run_download()` | Static single-period MPD with inherited BaseURL, SegmentTemplate/SegmentList and finite timelines; automatic highest or explicit validated video/audio representation, first on ties. Selection is mixed into resume identity. No dynamic/live, DRM, SegmentBase, byte ranges, multiple periods, or subtitle output. |
+| YouTube adaptive MP4 | `src/engine/youtube_download.c`, SABR parser and transfer helpers | Requires valid playing-browser context; in-process stream copy for combined output; no live/protected streams. |
+| HLS | `src/engine/hls.c`, `hls_parse()` and `hls_run_download()` | Finite VOD with `#EXT-X-ENDLIST`; automatic highest or explicit validated video variant; AES-128 identity keys, initialization maps and explicit or inherited byte ranges. Browser-selected video and companion audio playlists can be combined into MP4. The native remuxer can select alternate audio and WebVTT renditions whose segments share one timestamp translation. Live reload, discontinuities, DRM, and changing caption timestamp maps are outside the supported HLS layouts. |
+| DASH | `src/engine/dash.c`, `dash_parse_selected()` and `dash_run_download()` | Static single-period MPD with inherited BaseURL, SegmentTemplate, SegmentList with byte ranges, self-contained SegmentBase and finite timelines; automatic highest or explicit validated video/audio representation, first on ties. Selection is mixed into resume identity. One standalone WebVTT or SRT rendition can be selected for Matroska output. Dynamic or multi-period presentations, DRM, and external SegmentBase initialization/indexes are outside the supported DASH layouts. |
 
 HLS and DASH accept bounded 1 MiB manifests and at most 4096 segments per
 track. HLS uses OpenSSL Crypto for AES-128 CBC; DASH parses XML with libxml2
@@ -71,38 +71,13 @@ The resume journal tracks manifest layout, validators and SHA-256 digests.
 Missing or changed validators and damaged assets trigger another download.
 Browser context lives in memory and is lost on daemon restart.
 
-After a complete HLS transfer, cdm tries a fixed-argument `ffmpeg -c copy`
-remux when ffmpeg was found at startup. Missing or failed ffmpeg retains the
-native output for a plain HLS download. An explicit HLS MP4 output requires
-a successful remux. DASH downloads video and audio separately and tries a
-fixed-argument merge; when ffmpeg is unavailable or fails, it keeps both
-tracks and persists the companion audio path in `downloads.companion_path`.
-On Windows, publication records the paths and identities together in SQLite.
-The scheduler reports completion after the configured scanner has accepted
-the published outputs.
-
-CDM resolves the optional FFmpeg executable when the daemon starts. To select
-a specific installation, add the absolute executable path to `config.toml`.
-For example, on Windows:
-
-```toml
-[tools]
-ffmpeg_path = 'C:\Tools\FFmpeg\bin\ffmpeg.exe'
-```
-
-Restart the daemon after changing this setting or its `PATH`. With the setting
-omitted or empty, CDM searches the daemon's `PATH`. On Windows it also checks
-the per-user WinGet Links directory, which works when the desktop launches CDM
-with an older `PATH`. An invalid explicit path makes FFmpeg unavailable.
-
-On Windows, CDM offers to install FFmpeg the first time a YouTube download
-needs it and no executable can be found. Choose **Yes** to download a pinned
-build from Gyan's FFmpeg releases and continue merging the current download.
-CDM verifies the archive and executable before use and stores the tool in its
-per-user cache. Choose **No** to remember that choice for future downloads, or
-**Cancel** to skip setup for this download. CDM keeps both tracks if setup
-fails. To reset the choice, stop the daemon and remove `ffmpeg-consent` from
-the state directory reported by `cdm doctor`.
+After a complete HLS transfer, CDM tries to remux the staged output in
+process. Plain HLS downloads can retain their original container if remuxing
+fails. Explicit MP4 or alternate rendition output requires a successful
+remux. DASH can retain both downloaded tracks and persist the companion
+audio path in `downloads.companion_path`. On Windows, publication records the
+paths and identities together in SQLite. The scheduler reports completion
+after the configured scanner has accepted the published outputs.
 
 Run `cmake --build build -j` and
 `ctest --test-dir build --output-on-failure`. Focused tests include
@@ -111,3 +86,36 @@ Run `cmake --build build -j` and
 `test_browser_media_selection`.
 HTTP fixtures bind to `127.0.0.1`. Installed-browser and real-stream behavior
 remain manual release checks; see `docs/RELEASE_CHECKLIST.md`.
+
+### Capture and acquisition
+
+The browser combines passive MIME observation with DOM and YouTube player
+probes. It records the tab and frame generation at request start and drops
+late responses after navigation. Manifest references group child streams
+with their parent when the relationship is known.
+
+Browser offers can include a versioned media descriptor with page metadata,
+track catalogs and request headers scoped to the offer origin. The native
+host validates the descriptor before forwarding the selected transport
+using the existing daemon offer contract. The versioned metadata field
+carries title and author into native remuxing as fallbacks when the source
+container lacks those tags.
+
+DASH and HLS share the segment worker path. Manifest-specified byte ranges
+require a matching HTTP 206 and exact Content-Range. A self-contained DASH
+SegmentBase downloads the complete asset, preserving embedded index offsets.
+Authenticated segmented transfers remain scoped to the manifest origin.
+
+### Native remux dependencies
+
+The Linux and Windows media runtimes link libavformat, libavcodec and
+libavutil. Linux discovers the libraries using pkg-config. The Windows
+vcpkg manifest includes the shared libraries, and desktop staging follows
+their PE imports to collect the runtime DLLs.
+
+The muxer copies compressed packets from local staged files and applies
+container-specific reframing where required. Libavformat may decode a
+small amount of input during probing to determine codec parameters.
+Output packets bypass encoders. HLS and SABR use MP4 for compatible tracks.
+HLS subtitles use Matroska, and DASH selects MP4, WebM or Matroska according
+to the selected tracks.

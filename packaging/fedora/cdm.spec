@@ -21,6 +21,9 @@ BuildRequires:  libcurl-devel
 BuildRequires:  sqlite-devel
 BuildRequires:  openssl-devel
 BuildRequires:  libxml2-devel
+BuildRequires:  libavformat-free-devel
+BuildRequires:  libavcodec-free-devel
+BuildRequires:  libavutil-free-devel
 BuildRequires:  libxkbcommon-devel
 BuildRequires:  libxkbcommon-x11-devel
 BuildRequires:  libxcb-devel

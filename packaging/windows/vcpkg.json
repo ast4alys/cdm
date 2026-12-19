@@ -4,6 +4,7 @@
     { "name": "curl", "default-features": false, "features": ["schannel"] },
     "libxml2",
     "openssl",
-    "sqlite3"
+    "sqlite3",
+    { "name": "ffmpeg", "default-features": false, "features": ["avcodec", "avformat"] }
   ]
 }

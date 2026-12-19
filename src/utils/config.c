@@ -71,8 +71,6 @@ static char g_ui_theme[8] = "system";
 /* Config reload writes and engine workers read under g_network_mutex. */
 static char g_scanner_command[1024];
 static char g_scanner_args[2048];
-static char g_ffmpeg_path[4096];
-static bool g_ffmpeg_path_configured;
 /* Logging settings are applied to the logger after the snapshot swap. */
 static char g_log_level[16] = CDM_CONFIG_LOG_LEVEL_DEFAULT;
 static char g_log_categories[1024] = CDM_CONFIG_LOG_CATEGORIES_DEFAULT;
@@ -362,8 +360,6 @@ static void apply_config(const char *path,
   copy_string(g_scanner_command, sizeof(g_scanner_command),
               config->scanner_command);
   copy_string(g_scanner_args, sizeof(g_scanner_args), config->scanner_args);
-  copy_string(g_ffmpeg_path, sizeof(g_ffmpeg_path), config->ffmpeg_path);
-  g_ffmpeg_path_configured = config->ffmpeg_path_configured;
   copy_string(g_log_level, sizeof(g_log_level), config->log_level);
   copy_string(g_log_categories, sizeof(g_log_categories),
               config->log_categories);
@@ -524,18 +520,6 @@ static ConfigReadResult config_read_file(const char *path,
               sizeof(loaded->scanner_command));
   read_string(security, "scanner_args", loaded->scanner_args,
               sizeof(loaded->scanner_args));
-
-  toml_datum_t tools = toml_get(root, "tools");
-  if (tools.type == TOML_TABLE) {
-    toml_datum_t ffmpeg = toml_get(tools, "ffmpeg_path");
-    loaded->ffmpeg_path_configured = ffmpeg.type != TOML_UNKNOWN &&
-        (ffmpeg.type != TOML_STRING || ffmpeg.u.str.len != 0);
-    if (ffmpeg.type == TOML_STRING &&
-        (size_t)ffmpeg.u.str.len < sizeof(loaded->ffmpeg_path) &&
-        strlen(ffmpeg.u.str.ptr) == (size_t)ffmpeg.u.str.len) {
-      copy_string(loaded->ffmpeg_path, sizeof(loaded->ffmpeg_path), ffmpeg.u.str.ptr);
-    }
-  }
 
   toml_datum_t timeouts = toml_get(root, "timeouts");
   read_int(timeouts, "connect_sec", &loaded->connect_timeout_sec);
@@ -881,8 +865,6 @@ void config_get(DownloadManagerConfig *out) {
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
-  copy_string(out->ffmpeg_path, sizeof(out->ffmpeg_path), g_ffmpeg_path);
-  out->ffmpeg_path_configured = g_ffmpeg_path_configured;
   out->proxy_mode = g_proxy_mode;
   copy_string(out->proxy_url, sizeof(out->proxy_url), g_proxy_url);
   copy_string(out->proxy_username, sizeof(out->proxy_username),
@@ -939,8 +921,6 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
-  copy_string(out->ffmpeg_path, sizeof(out->ffmpeg_path), g_ffmpeg_path);
-  out->ffmpeg_path_configured = g_ffmpeg_path_configured;
   out->proxy_mode = g_proxy_mode;
   copy_string(out->proxy_url, sizeof(out->proxy_url), g_proxy_url);
   copy_string(out->proxy_username, sizeof(out->proxy_username),

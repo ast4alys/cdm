@@ -107,6 +107,9 @@ add_library(cdm_vendor STATIC
 target_include_directories(cdm_vendor PUBLIC src/vendor)
 
 include(cmake/ClientAssets.cmake)
+if(WIN32 OR NOT DOWNLOADMGR_FOUNDATION_ONLY)
+    include(cmake/MediaMuxer.cmake)
+endif()
 
 # Windows shares the foundation dependencies and fixtures with its lifecycle build.
 if(WIN32 OR DOWNLOADMGR_FOUNDATION_ONLY)
@@ -273,6 +276,8 @@ add_library(downloadmgr_core STATIC
     ${PERSISTENCE_SOURCES}
     ${UPDATE_SOURCES}
 )
+target_sources(downloadmgr_core PRIVATE src/engine/media_remux.c)
+target_link_libraries(downloadmgr_core PRIVATE cdm_native_muxer)
 downloadmgr_enable_warnings(downloadmgr_core)
 downloadmgr_enable_sanitizer(downloadmgr_core)
 
@@ -363,6 +368,7 @@ target_link_libraries(cdm_native_host PRIVATE downloadmgr_core)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
+    cdm_add_muxer_test()
     add_executable(test_hls tests/test_hls.c)
     add_executable(test_dash tests/test_dash.c)
     downloadmgr_enable_warnings(test_dash)

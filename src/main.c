@@ -12,7 +12,6 @@
 #include "utils/log.h"
 
 #if defined(_WIN32) && defined(CDM_WINDOWS_LIFECYCLE)
-#include "platform/ffmpeg_setup_windows.h"
 #include "platform/update_cli_windows.h"
 #endif
 
@@ -234,8 +233,6 @@ int main(int argc, char **argv) {
   (void)log_init(&log_options);
 
 #if defined(_WIN32) && defined(CDM_WINDOWS_LIFECYCLE)
-  if (argc == 2 && strcmp(argv[1], "--ffmpeg-consent") == 0)
-    return ffmpeg_setup_prompt();
   if (argc >= 2 && strcmp(argv[1], "update") == 0)
     return cdm_windows_update_command(argc - 1, argv + 1);
 #endif

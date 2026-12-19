@@ -209,7 +209,8 @@
     for (const media of document.querySelectorAll("video, audio")) {
       if (!(media.readyState >= 1) || !/^https?:\/\//i.test(media.currentSrc)) continue;
       sources.set(media.currentSrc, {url: media.currentSrc,
-        kind: media.localName === "audio" ? "audio" : "video", height: media.videoHeight || 0});
+        kind: media.localName === "audio" ? "audio" : "video", height: media.videoHeight || 0,
+        duration: Number.isFinite(media.duration) ? media.duration : 0, thumbnailUrl: media.poster || ""});
       if (sources.size >= 8) break;
     }
     return [...sources.values()];
@@ -243,7 +244,7 @@
     if (!playing && (sourceSignature === reportedSources || !sources.length)) return;
     refreshing = true;
     try {
-      const found = await api.runtime.sendMessage({type: "cdm_media_list_tab",
+      const found = await api.runtime.sendMessage({type: "cdm_media_list_tab", pageUrl: page,
         sources: sourceSignature === reportedSources ? [] : sources,
         title: mediaTitle(), height: playing?.videoHeight || 0,
         inspect: !!playing});

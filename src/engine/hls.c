@@ -194,18 +194,6 @@ static HlsResult parse_selection(const char *text, HlsSelection *selection,
   return HLS_OK;
 }
 
-static HlsResult validate_download_selection(const char *text, char *error,
-                                             size_t error_size) {
-  HlsSelection selection;
-  HlsResult result = parse_selection(text, &selection, error, error_size);
-  if (result == HLS_OK && (selection.has_audio || selection.has_subtitles)) {
-    message(error, error_size,
-            "Separate HLS audio/subtitle selection is unsupported");
-    return HLS_UNSUPPORTED;
-  }
-  return result;
-}
-
 HlsResult hls_select_variant(HlsPlaylist *playlist, const char *video_id,
                              char *error, size_t error_size) {
   message(error, error_size, "");
@@ -219,11 +207,6 @@ HlsResult hls_select_variant(HlsPlaylist *playlist, const char *video_id,
       parse_selection(video_id, &selection, error, error_size);
   if (result != HLS_OK)
     return result;
-  if (selection.has_audio || selection.has_subtitles) {
-    message(error, error_size,
-            "Separate HLS audio/subtitle selection is unsupported");
-    return HLS_UNSUPPORTED;
-  }
   size_t chosen = playlist->selected_variant;
   if (!selection.has_video) {
     chosen = 0;
@@ -243,10 +226,35 @@ HlsResult hls_select_variant(HlsPlaylist *playlist, const char *video_id,
       return HLS_INVALID;
     }
   }
+  const HlsVariant *variant = &playlist->variants[chosen];
+  if ((selection.has_audio &&
+       (selection.audio_ordinal >= playlist->audio_rendition_count ||
+        strcmp(playlist->audio_renditions[selection.audio_ordinal].group_id,
+               variant->audio_group) != 0)) ||
+      (selection.has_subtitles &&
+       (selection.subtitle_ordinal >= playlist->subtitle_rendition_count ||
+        strcmp(playlist->subtitle_renditions[selection.subtitle_ordinal].group_id,
+               variant->subtitle_group) != 0))) {
+    message(error, error_size, "Selected HLS rendition is unavailable for this variant");
+    return HLS_INVALID;
+  }
+  playlist->selected_audio = selection.has_audio ? (size_t)selection.audio_ordinal : SIZE_MAX;
+  playlist->selected_subtitle = selection.has_subtitles ? (size_t)selection.subtitle_ordinal : SIZE_MAX;
   playlist->selected_variant = chosen;
   playlist->selected_bandwidth = playlist->variants[chosen].bandwidth;
   strcpy(playlist->selected_url, playlist->variants[chosen].url);
   return HLS_OK;
+}
+
+const char *hls_selection_extension(const char *text) {
+  HlsSelection selection;
+  if (parse_selection(text, &selection, NULL, 0) == HLS_OK) {
+    if (selection.has_subtitles)
+      return ".mkv";
+    if (selection.has_audio)
+      return ".mp4";
+  }
+  return NULL;
 }
 
 typedef struct {
@@ -382,6 +390,10 @@ HlsResult hls_catalog_json(const HlsPlaylist *playlist, char *output,
       json_string(&json, rendition->language, sizeof(rendition->language));
       json_key(&json, ",\"default\":");
       json_literal(&json, rendition->is_default ? "true" : "false");
+      json_key(&json, ",\"autoselect\":");
+      json_literal(&json, rendition->autoselect ? "true" : "false");
+      json_key(&json, ",\"forced\":");
+      json_literal(&json, rendition->forced ? "true" : "false");
       json_key(&json, ",\"kind\":");
       json_literal(&json, kind ? "\"subtitles\"" : "\"audio\"");
       json_literal(&json, "}");
@@ -575,6 +587,11 @@ static HlsResult parse_key(char *value, const char *base, HlsKey *key,
   return HLS_OK;
 }
 
+static bool rendition_flag(const Attribute *value, bool *flag) {
+  *flag = value && strcmp(value->value, "YES") == 0;
+  return !value || (!value->quoted && (*flag || strcmp(value->value, "NO") == 0));
+}
+
 static bool metadata_copy(const char *source, char *destination,
                           size_t capacity) {
   size_t length = strlen(source);
@@ -607,6 +624,35 @@ static bool resolution(const Attribute *attribute, uint32_t *width,
   return true;
 }
 
+static bool parse_byte_range(const char *value, HlsByteRange *range, bool *implicit) {
+  char length[21];
+  const char *at = strchr(value, '@');
+  size_t digits = at ? (size_t)(at - value) : strlen(value);
+  if (!digits || digits >= sizeof(length))
+    return false;
+  memcpy(length, value, digits);
+  length[digits] = 0;
+  *implicit = at == NULL;
+  *range = (HlsByteRange){0};
+  return integer(length, &range->length) && range->length > 0 &&
+         (!at || integer(at + 1, &range->start)) &&
+         range->start <= INT64_MAX &&
+         range->length <= (uint64_t)INT64_MAX - range->start;
+}
+
+static bool resolve_byte_range(HlsByteRange *range, bool implicit, const char *url,
+                               const HlsPlaylist *playlist) {
+  if (!implicit)
+    return true;
+  if (!playlist->segment_count)
+    return false;
+  const HlsSegment *previous = &playlist->segments[playlist->segment_count - 1];
+  if (!previous->range.length || strcmp(previous->url, url) != 0)
+    return false;
+  range->start = previous->range.start + previous->range.length;
+  return range->length <= (uint64_t)INT64_MAX - range->start;
+}
+
 HlsResult hls_parse(const char *text, size_t length, const char *base_url,
                     HlsPlaylist *out, char *error, size_t error_size) {
   if (out)
@@ -633,12 +679,14 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
   }
   memcpy(copy, text, length);
   copy[length] = '\0';
-  HlsPlaylist p = {.version = 1};
+  HlsPlaylist p = {.version = 1, .selected_audio = SIZE_MAX, .selected_subtitle = SIZE_MAX};
   HlsKey key = {0};
   bool explicit_iv = false, header = false, media_tags = false;
   bool version_seen = false, target_seen = false, sequence_seen = false;
   bool pending_segment = false, pending_variant = false;
   HlsVariant variant = {0};
+  HlsByteRange segment_range = {0};
+  bool implicit_range = false;
   double segment_duration = 0;
   size_t map_index = HLS_NO_MAP, segment_capacity = 0;
   HlsResult result = HLS_OK;
@@ -713,10 +761,14 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
         }
         HlsSegment *segment = &p.segments[p.segment_count];
         memset(segment, 0, sizeof(*segment));
-        if (!resolve(base, line, segment->url)) {
+        if (!resolve(base, line, segment->url) ||
+            !resolve_byte_range(&segment_range, implicit_range, segment->url, &p)) {
           result = HLS_INVALID;
           break;
         }
+        segment->range = segment_range;
+        segment_range = (HlsByteRange){0};
+        implicit_range = false;
         segment->duration = segment_duration;
         segment->sequence = p.media_sequence + p.segment_count;
         segment->map_index = map_index;
@@ -824,6 +876,8 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
       const Attribute *language = attribute(&attrs, "LANGUAGE");
       const Attribute *uri = attribute(&attrs, "URI");
       const Attribute *is_default = attribute(&attrs, "DEFAULT");
+      const Attribute *autoselect = attribute(&attrs, "AUTOSELECT");
+      const Attribute *forced = attribute(&attrs, "FORCED");
       if (!group || !group->quoted || !name || !name->quoted ||
           !metadata_copy(group->value, rendition.group_id,
                          sizeof(rendition.group_id)) ||
@@ -834,10 +888,9 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
             !metadata_copy(language->value, rendition.language,
                            sizeof(rendition.language)))) ||
           (uri && !uri->quoted) || (subtitles && !uri) ||
-          (is_default &&
-           (is_default->quoted ||
-            (strcmp(is_default->value, "YES") != 0 &&
-             strcmp(is_default->value, "NO") != 0)))) {
+          !rendition_flag(is_default, &rendition.is_default) ||
+          !rendition_flag(autoselect, &rendition.autoselect) ||
+          !rendition_flag(forced, &rendition.forced) || (forced && !subtitles)) {
         result = HLS_INVALID;
         break;
       }
@@ -845,8 +898,6 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
         result = HLS_INVALID;
         break;
       }
-      rendition.is_default =
-          is_default && strcmp(is_default->value, "YES") == 0;
       if (audio)
         p.audio_renditions[p.audio_rendition_count++] = rendition;
       else
@@ -875,34 +926,43 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
       }
       sequence_seen = true;
       media_tags = true;
-    } else if (strcmp(line, "#EXT-X-KEY") == 0) {
-      if (p.is_master || !value) {
+    } else if (strcmp(line, "#EXT-X-KEY") == 0 ||
+               strcmp(line, "#EXT-X-SESSION-KEY") == 0) {
+      bool session = strcmp(line, "#EXT-X-SESSION-KEY") == 0;
+      if ((!session && p.is_master) || !value) {
         result = HLS_INVALID;
         break;
       }
-      result = parse_key(value, base, &key, &explicit_iv);
+      HlsKey session_key = {0};
+      bool session_iv = false;
+      result = parse_key(value, base, session ? &session_key : &key,
+                         session ? &session_iv : &explicit_iv);
       if (result != HLS_OK) {
-        reason = result == HLS_UNSUPPORTED
-                     ? "Unsupported encryption or key format"
-                     : reason;
+        if (result == HLS_UNSUPPORTED)
+          reason = "Unsupported HLS encryption or DRM";
         break;
       }
-      media_tags = true;
+      if (session && !session_key.encrypted) {
+        result = HLS_INVALID;
+        break;
+      }
+      if (!session)
+        media_tags = true;
     } else if (strcmp(line, "#EXT-X-MAP") == 0) {
       Attributes attrs;
       if (p.is_master || !value || !attributes(value, &attrs)) {
         result = HLS_INVALID;
         break;
       }
-      if (attribute(&attrs, "BYTERANGE")) {
-        result = HLS_UNSUPPORTED;
-        reason = "Initialization byte ranges are unsupported";
-        break;
-      }
       const Attribute *uri = attribute(&attrs, "URI");
+      const Attribute *byte_range = attribute(&attrs, "BYTERANGE");
       HlsMap map = {.key = key};
+      bool implicit_map = false;
       if (!uri || !uri->quoted || !resolve(base, uri->value, map.url) ||
-          (key.encrypted && !explicit_iv)) {
+          (key.encrypted && !explicit_iv) ||
+          (byte_range && (!byte_range->quoted ||
+            !parse_byte_range(byte_range->value, &map.range, &implicit_map) ||
+            !resolve_byte_range(&map.range, implicit_map, map.url, &p)))) {
         result = HLS_INVALID;
         break;
       }
@@ -927,8 +987,14 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
       }
       p.end_list = true;
       media_tags = true;
-    } else if (strcmp(line, "#EXT-X-BYTERANGE") == 0 ||
-               strcmp(line, "#EXT-X-DISCONTINUITY") == 0 ||
+    } else if (strcmp(line, "#EXT-X-BYTERANGE") == 0) {
+      if (p.is_master || !value || segment_range.length ||
+          !parse_byte_range(value, &segment_range, &implicit_range)) {
+        result = HLS_INVALID;
+        break;
+      }
+      media_tags = true;
+    } else if (strcmp(line, "#EXT-X-DISCONTINUITY") == 0 ||
                strcmp(line, "#EXT-X-I-FRAMES-ONLY") == 0 ||
                strcmp(line, "#EXT-X-GAP") == 0 ||
                strcmp(line, "#EXT-X-SKIP") == 0) {
@@ -939,7 +1005,7 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
     /* Ignore comments and unknown advisory tags, as specified by RFC 8216. */
   }
   if (result == HLS_OK) {
-    if (!header || pending_segment || pending_variant ||
+    if (!header || pending_segment || pending_variant || segment_range.length ||
         (p.is_master ? !p.selected_url[0] : (!target_seen || !p.segment_count)))
       result = HLS_INVALID;
     for (size_t i = 0; result == HLS_OK && i < p.segment_count; i++)
@@ -965,7 +1031,7 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
 #include "../platform/bandwidth.h"
 #include "../platform/curl_client.h"
 #include "../platform/file_io.h"
-#include "../platform/spawn.h"
+#include "media_remux.h"
 #include "../platform/thread.h"
 #include "../utils/config.h"
 #include "../utils/log.h"
@@ -1034,6 +1100,7 @@ typedef struct {
   HlsSegmentQueue *queue;
   const char *url;
   const HlsKey *key;
+  HlsByteRange range;
   const RequestContext *context;
   DownloadManagerConfig config;
   char path[HLS_PATH_MAX];
@@ -1310,6 +1377,73 @@ static bool append_stream(FileHandle output, FILE *input, Download *d,
   return ok && !stopped(d);
 }
 
+static bool webvtt_offset(const char *line, int64_t *offset) {
+  const char *local = strstr(line, "LOCAL:"), *transport = strstr(line, "MPEGTS:");
+  unsigned hours = 0, minutes, seconds, millis;
+  unsigned long long ticks;
+  int consumed = 0;
+  if (!local || !transport ||
+      sscanf(transport + 7, "%10llu%n", &ticks, &consumed) != 1 ||
+      ticks >= (1ULL << 33) || !strchr(",\r\n", transport[7 + consumed]))
+    return false;
+  local += 6;
+  if (sscanf(local, "%8u:%2u:%2u.%3u%n", &hours, &minutes, &seconds, &millis,
+             &consumed) != 4) {
+    hours = 0;
+    if (sscanf(local, "%2u:%2u.%3u%n", &minutes, &seconds, &millis, &consumed) != 3)
+      return false;
+  }
+  if (minutes >= 60 || seconds >= 60 || !strchr(",\r\n", local[consumed]))
+    return false;
+  *offset = (int64_t)(ticks * 100 / 9) -
+            (((int64_t)hours * 3600 + minutes * 60 + seconds) * 1000 + millis) * 1000;
+  return true;
+}
+
+/* Standalone WebVTT segments share a clock when their timestamp maps
+ * give the same translation. Keep one header and copy the cues verbatim. */
+static bool append_webvtt(FileHandle output, FILE *input, Download *d,
+                          uint64_t *bytes, bool first, int64_t *offset) {
+  if (!input)
+    return false;
+  char line[1024];
+  bool valid = fgets(line, sizeof(line), input) && strchr(line, '\n');
+  if (valid) {
+    const char *signature = strncmp(line, "\xef\xbb\xbf", 3) == 0 ? line + 3 : line;
+    valid = strncmp(signature, "WEBVTT", 6) == 0 &&
+            strchr(" \t\r\n", signature[6]) != NULL;
+  }
+  int64_t mapped = 0;
+  bool has_map = false, ended = false;
+  for (unsigned i = 0; valid && i < 64 && fgets(line, sizeof(line), input); ++i) {
+    if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0) {
+      ended = true;
+      break;
+    }
+    if (!strchr(line, '\n')) {
+      valid = false;
+    } else if (strncmp(line, "X-TIMESTAMP-MAP=", 16) == 0) {
+      valid = !has_map && webvtt_offset(line + 16, &mapped);
+      has_map = true;
+    }
+  }
+  valid = valid && ended && (first || *offset == mapped);
+  if (valid && first) {
+    *offset = mapped;
+    valid = fseek(input, 0, SEEK_SET) == 0;
+  }
+  if (valid && !first) {
+    valid = *bytes <= (uint64_t)INT64_MAX - 2 &&
+            file_pwrite(output, "\n\n", 2, *bytes) == 0;
+    if (valid)
+      *bytes += 2;
+  }
+  if (valid)
+    return append_stream(output, input, d, bytes);
+  fclose(input);
+  return false;
+}
+
 /* EVP's default padding is PKCS#7, as required for HLS AES-128 CBC. */
 static bool decrypt_file(HlsJob *job, const unsigned char *key) {
   char temporary[HLS_PATH_MAX];
@@ -1476,6 +1610,25 @@ static bool transfer_segment(HlsJob *job, const FileInfo *info,
                              resolved, sizeof(resolved)))
     return false;
 #endif
+  if (job->range.length) {
+    uint64_t end = job->range.start + job->range.length;
+    if (end > info->total_size)
+      return false;
+    ranges[0] = (Range){.start = job->range.start, .end = end - 1};
+    slots[0] = progress;
+    RequestContext ranged = *transfer;
+    ranged.required_range_total = info->total_size;
+    ranged.compact_range = true;
+    WorkerPoolResult result = worker_pool_run(
+        job->url, ranges, 1, path,
+#ifdef _WIN32
+        &job->identity,
+#endif
+        &job->download->bytes_downloaded, &job->download->cancel_requested,
+        &job->download->pause_requested, slots, job->speed_limit, &ranged, NULL,
+        job->download->id);
+    return result.all_succeeded && atomic_load(progress) == job->range.length;
+  }
   int count = borrow_range_slots(job, info);
   if (count > 1) {
     segmenter_plan(info->total_size, count, ranges);
@@ -1555,7 +1708,7 @@ static int download_segment(HlsJob *job) {
                          &job->download->cancel_requested,
                          &job->download->pause_requested) == 0;
     if (ready)
-      observe_segment_size(job, info.total_size);
+      observe_segment_size(job, job->range.length ? job->range.length : info.total_size);
     const char *validator = info.etag[0] && strncmp(info.etag, "W/", 2) != 0
                                 ? info.etag
                                 : info.last_modified;
@@ -1575,7 +1728,7 @@ static int download_segment(HlsJob *job) {
       return 0;
     }
     _Atomic uint64_t progress = 0;
-    ready = ready && reset_segment(job, 0);
+    ready = ready && reset_segment(job, job->range.length);
     if (ready) {
       RequestContext transfer = *job->context;
       char headers[4608];
@@ -1770,10 +1923,12 @@ static int segment_queue_worker(void *arg) {
     if (index < playlist->map_count) {
       job.url = playlist->maps[index].url;
       job.key = &playlist->maps[index].key;
+      job.range = playlist->maps[index].range;
     } else {
       const HlsSegment *segment = &playlist->segments[index - playlist->map_count];
       job.url = segment->url;
       job.key = &segment->key;
+      job.range = segment->range;
       job.duration = segment->duration;
     }
     bool ok = item_path(queue->directory, index, job.path, sizeof(job.path)) &&
@@ -1843,10 +1998,13 @@ static void discard_state(const char *destination, bool with_companion) {
     return;
   }
   if (with_companion) {
-    n = snprintf(path, sizeof(path), "%s/audio.m4a", directory);
-    if (n >= 0 && (size_t)n < sizeof(path)) {
-      discard_state(path, false);
-      unlink(path);
+    const char *names[] = {"audio.m4a", "captions"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+      n = snprintf(path, sizeof(path), "%s/%s", directory, names[i]);
+      if (n >= 0 && (size_t)n < sizeof(path)) {
+        discard_state(path, false);
+        unlink(path);
+      }
     }
   }
   for (size_t i = 0; i < HLS_MAX_SEGMENTS + HLS_MAX_MAPS; i++) {
@@ -1880,6 +2038,8 @@ void hls_discard_state(const char *destination) {
 }
 
 static int remux_file(Download *d, const char *input, const char *audio,
+                      const char *subtitle, MuxerFormat format,
+                      const MuxerTrackMetadata *renditions,
                       const char *output, uint64_t *bytes) {
   atomic_store(&d->finishing, true);
   int fd = create_file(output);
@@ -1888,10 +2048,8 @@ static int remux_file(Download *d, const char *input, const char *audio,
   close(fd);
   DownloadManagerConfig config;
   config_get(&config);
-  int result = audio ? spawn_ffmpeg_merge(input, audio, output, &d->cancel_requested,
-                                          &d->pause_requested, config.transfer_timeout_sec)
-                     : spawn_ffmpeg_remux(input, output, &d->cancel_requested,
-                                 &d->pause_requested, config.transfer_timeout_sec);
+  int result = media_remux_native(input, audio, subtitle, NULL, output, format, d,
+                                         config.transfer_timeout_sec, renditions);
   if (result == 0) {
     fd = open(output, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     struct stat info;
@@ -1910,11 +2068,6 @@ static int remux_file(Download *d, const char *input, const char *audio,
 
 static int remux_output(Download *d, const char *directory) {
   atomic_store(&d->finishing, true);
-  if (!spawn_ffmpeg_available()) {
-    LOG_WARN("HLS download %u: ffmpeg unavailable; retained native output",
-             d->id);
-    return 0;
-  }
   if (d->request && d->request->expected_sha256[0]) {
     LOG_INFO("HLS download %u: retain checksum-verified native output", d->id);
     return 0;
@@ -1924,12 +2077,12 @@ static int remux_output(Download *d, const char *directory) {
   if (n < 0 || (size_t)n >= sizeof(temporary))
     return 0;
   uint64_t bytes = 0;
-  int rc = remux_file(d, d->dest_path, NULL, temporary, &bytes);
+  int rc = remux_file(d, d->dest_path, NULL, NULL, MUXER_MP4, NULL, temporary, &bytes);
   if (rc != 0 || stopped(d)) {
     unlink(temporary);
     if (stopped(d))
       return -1;
-    LOG_WARN("HLS download %u: ffmpeg failed (%d); retained native output",
+    LOG_WARN("HLS download %u: remux failed (%d); retained native output",
              d->id, rc);
     return 0;
   }
@@ -1990,8 +2143,16 @@ static int remux_output(Download *d, const char *directory) {
 
 #endif
 
-static int fetch_companion_audio(Download *d, const RequestContext *context,
-                                 const char *url, const char *path
+static int run_asset_playlist(Download *d, const char *destination,
+                              const HlsPlaylist *provided, const char *identity,
+                              uint64_t *output_bytes, bool last_track, int64_t *caption_offset
+#ifdef _WIN32
+                              , MediaStage *stage
+#endif
+                              );
+
+static int fetch_companion(Download *d, const RequestContext *context,
+                                 const char *url, const char *path, int64_t *caption_offset
 #ifdef _WIN32
                                  , MediaStage *stage
 #endif
@@ -2005,18 +2166,18 @@ static int fetch_companion_audio(Download *d, const RequestContext *context,
   int result = -1;
   if (fetch_body(d, context, url, &body, base, NULL) &&
       hls_parse((char *)data, body.size, base, &playlist, error, sizeof(error)) == HLS_OK &&
-      playlist.end_list) {
+      playlist.end_list && (!caption_offset || playlist.map_count == 0)) {
     memcpy(data + body.size, base, strlen(base));
 #ifdef _WIN32
     if (digest_bytes(data, body.size + strlen(base), fingerprint))
-      result = hls_run_asset_playlist(d, stage, path, &playlist, fingerprint,
-                                      NULL, true);
+      result = run_asset_playlist(d, path, &playlist, fingerprint,
+                                  NULL, true, caption_offset, stage);
 #else
     int fd = digest_bytes(data, body.size + strlen(base), fingerprint) ? create_file(path) : -1;
     if (fd >= 0) {
       close(fd);
-      result = hls_run_asset_playlist(d, path, &playlist, fingerprint, NULL,
-                                      true);
+      result = run_asset_playlist(d, path, &playlist, fingerprint, NULL,
+                                  true, caption_offset);
     }
 #endif
   }
@@ -2027,7 +2188,7 @@ static int fetch_companion_audio(Download *d, const RequestContext *context,
 
 static int run_asset_playlist(Download *d, const char *destination,
                               const HlsPlaylist *provided, const char *identity,
-                              uint64_t *output_bytes, bool last_track
+                              uint64_t *output_bytes, bool last_track, int64_t *caption_offset
 #ifdef _WIN32
                               , MediaStage *stage
 #endif
@@ -2043,11 +2204,25 @@ static int run_asset_playlist(Download *d, const char *destination,
              strcasecmp(destination + destination_length - 4, ".mp4") == 0;
   const RequestOptions *r = d->request;
   const char *selection_id = d->site_format_id;
+  const char *rendition_extension = provided ? NULL : hls_selection_extension(selection_id);
+  MuxerFormat format = rendition_extension && strcmp(rendition_extension, ".mkv") == 0
+                           ? MUXER_MATROSKA : MUXER_MP4;
+  bool required_remux = mp4 || rendition_extension;
+#ifndef _WIN32
+  if (rendition_extension &&
+      (destination_length < 4 || strcasecmp(destination + destination_length - 4,
+                                            rendition_extension) != 0)) {
+    queue_manager_set_site_error(d->id, "Choose a filename matching the selected HLS container");
+    return -9;
+  }
+#endif
+  HlsRendition chosen_renditions[2] = {0};
   bool selection_pending = !provided && selection_id[0];
   if (selection_pending) {
     char selection_error[128];
-    HlsResult selection_result = validate_download_selection(
-        selection_id, selection_error, sizeof(selection_error));
+    HlsSelection selection;
+    HlsResult selection_result = parse_selection(
+        selection_id, &selection, selection_error, sizeof(selection_error));
     if (selection_result != HLS_OK) {
       queue_manager_set_site_error(d->id, selection_error);
       return selection_result == HLS_NO_MEMORY ? -1 : -9;
@@ -2174,6 +2349,10 @@ static int run_asset_playlist(Download *d, const char *destination,
             hls_playlist_free(&playlist);
             break;
           }
+          if (playlist.selected_audio != SIZE_MAX)
+            chosen_renditions[0] = playlist.audio_renditions[playlist.selected_audio];
+          if (playlist.selected_subtitle != SIZE_MAX)
+            chosen_renditions[1] = playlist.subtitle_renditions[playlist.selected_subtitle];
           selection_pending = false;
         }
         if (depth == 4) {
@@ -2304,16 +2483,19 @@ static int run_asset_playlist(Download *d, const char *destination,
                      d, &bytes);
         previous_map = segment->map_index;
       }
-      all_ok =
-          all_ok &&
-          item_path(directory, playlist.map_count + i, path, sizeof(path)) &&
-          append_stream(assembled,
+      if (all_ok && item_path(directory, playlist.map_count + i, path, sizeof(path))) {
+        FILE *input =
 #ifdef _WIN32
-              read_asset(stage, path, &(uint64_t){0}),
+            read_asset(stage, path, &(uint64_t){0});
 #else
-              read_owned_file(path, &(uint64_t){0}),
+            read_owned_file(path, &(uint64_t){0});
 #endif
-              d, &bytes);
+        all_ok = caption_offset ? append_webvtt(assembled, input, d, &bytes, i == 0, caption_offset)
+                                : append_stream(assembled, input, d, &bytes);
+      } else {
+        all_ok = false;
+      }
+
     }
     if (assembled != INVALID_FILE_HANDLE) {
 #ifdef _WIN32
@@ -2323,41 +2505,59 @@ static int run_asset_playlist(Download *d, const char *destination,
 #endif
       file_close(assembled);
     }
+    const char *audio_url = chosen_renditions[0].uri[0] ? chosen_renditions[0].uri :
+                           (!provided && r && r->hls_audio_url[0] ? r->hls_audio_url : NULL);
+    const char *caption_url = chosen_renditions[1].uri[0] ? chosen_renditions[1].uri : NULL;
+    MuxerTrackMetadata metadata[] = {
+        {.language = chosen_renditions[0].language, .title = chosen_renditions[0].name,
+         .is_default = chosen_renditions[0].is_default},
+        {.language = chosen_renditions[1].language, .title = chosen_renditions[1].name,
+         .is_default = chosen_renditions[1].is_default, .forced = chosen_renditions[1].forced},
+    };
+    const MuxerTrackMetadata *renditions = rendition_extension ? metadata : NULL;
 #ifdef _WIN32
     bool checksum = !provided && r && r->expected_sha256[0];
     const char *finished = concat;
     const char *audio = NULL;
     char desired[IPC_MAX_PATH_LEN];
-    if (all_ok && !provided && r && r->hls_audio_url[0]) {
+    const char *subtitle = NULL;
+    if (all_ok && audio_url) {
       audio = "audio.m4a";
-      all_ok = mp4 && fetch_companion_audio(d, &context, r->hls_audio_url,
-                                            audio, stage) == 0;
+      all_ok = required_remux && fetch_companion(d, &context, audio_url, audio, NULL, stage) == 0;
       if (!all_ok && !stopped(d)) {
         queue_manager_set_site_error(d->id, "Could not assemble the audio for the selected MP4");
+        result = -9;
+      }
+    }
+    if (all_ok && caption_url) {
+      subtitle = "captions";
+      all_ok = fetch_companion(d, &context, caption_url, subtitle, &metadata[1].offset_us, stage) == 0;
+      if (!all_ok && !stopped(d)) {
+        queue_manager_set_site_error(d->id, "Could not assemble the selected HLS subtitles");
         result = -9;
       }
     }
     if (all_ok && !provided) {
       strcpy(desired, destination);
       atomic_store(&d->finishing, true);
-      if (mp4 || (!checksum && spawn_ffmpeg_available() &&
-                  media_output_path(destination, ".mp4", desired, sizeof(desired)))) {
-        int remux = media_asset_remux(d, stage, concat, audio, "remux.mp4", false);
+      if (rendition_extension &&
+          !media_output_path(destination, rendition_extension, desired, sizeof(desired)))
+        all_ok = false;
+      if (all_ok && (required_remux || (!checksum &&
+                  media_output_path(destination, ".mp4", desired, sizeof(desired))))) {
+        int remux = media_asset_remux(d, stage, concat, audio, subtitle, NULL,
+                                      "remux.mp4", format, renditions);
         if (remux == 0) {
           finished = "remux.mp4";
-        } else if (remux == SPAWN_FFMPEG_CLEANUP_FAILED) {
-          queue_manager_set_site_error(d->id, "Could not confirm FFmpeg exited");
-          result = -4;
-          all_ok = false;
-        } else if (mp4) {
+        } else if (required_remux) {
           all_ok = false;
           if (!stopped(d)) {
-            queue_manager_set_site_error(d->id, "Could not create the MP4 video with FFmpeg");
+            queue_manager_set_site_error(d->id, "Could not remux the selected media as MP4");
             result = -9;
           }
         } else {
           strcpy(desired, destination);
-          LOG_WARN("HLS download %u: ffmpeg failed (%d); retained native output", d->id, remux);
+          LOG_WARN("HLS download %u: remux failed (%d); retained native output", d->id, remux);
         }
       }
     }
@@ -2373,7 +2573,7 @@ static int run_asset_playlist(Download *d, const char *destination,
       if (output_bytes)
         *output_bytes = bytes;
       result = provided ? 0 : media_publish_assets(d, stage, finished, desired, NULL, NULL);
-      if (result != 0 && !mp4 && finished != concat && !stopped(d)) {
+      if (result != 0 && !required_remux && finished != concat && !stopped(d)) {
         DbMediaPublication publication;
         if (db_load_media_publication(d->id, &publication) == 0)
           result = media_publish_assets(d, stage, concat, destination, NULL, NULL);
@@ -2386,27 +2586,43 @@ static int run_asset_playlist(Download *d, const char *destination,
     const char *finished = concat;
     char audio_path[HLS_PATH_MAX] = "";
     const char *audio = NULL;
-    if (all_ok && !provided && r && r->hls_audio_url[0]) {
+    char subtitle_path[HLS_PATH_MAX] = "";
+    const char *subtitle = NULL;
+    if (all_ok && audio_url) {
       int length = snprintf(audio_path, sizeof(audio_path), "%s/audio.m4a", directory);
-      if (!mp4 || length < 0 || (size_t)length >= sizeof(audio_path)) {
+      if (!required_remux || length < 0 || (size_t)length >= sizeof(audio_path)) {
         audio_path[0] = 0;
         all_ok = false;
       } else {
         audio = audio_path;
-        all_ok = fetch_companion_audio(d, &context, r->hls_audio_url, audio_path) == 0;
+        all_ok = fetch_companion(d, &context, audio_url, audio_path, NULL) == 0;
       }
       if (!all_ok && !stopped(d)) {
         queue_manager_set_site_error(d->id, "Could not assemble the audio for the selected MP4");
         result = -9;
       }
     }
-    if (all_ok && mp4) {
+    if (all_ok && caption_url) {
+      int length = snprintf(subtitle_path, sizeof(subtitle_path), "%s/captions", directory);
+      if (length < 0 || (size_t)length >= sizeof(subtitle_path)) {
+        subtitle_path[0] = 0;
+        all_ok = false;
+      } else {
+        subtitle = subtitle_path;
+        all_ok = fetch_companion(d, &context, caption_url, subtitle_path, &metadata[1].offset_us) == 0;
+      }
+      if (!all_ok && !stopped(d)) {
+        queue_manager_set_site_error(d->id, "Could not assemble the selected HLS subtitles");
+        result = -9;
+      }
+    }
+    if (all_ok && required_remux) {
       int length = snprintf(remuxed, sizeof(remuxed), "%s/remux.mp4", directory);
       if (length < 0 || (size_t)length >= sizeof(remuxed) ||
-          remux_file(d, concat, audio, remuxed, &bytes) != 0) {
+          remux_file(d, concat, audio, subtitle, format, renditions, remuxed, &bytes) != 0) {
         all_ok = false;
         if (!stopped(d)) {
-          queue_manager_set_site_error(d->id, "Could not create the MP4 video with FFmpeg");
+          queue_manager_set_site_error(d->id, "Could not remux the selected media as MP4");
           result = -9;
         }
       } else {
@@ -2455,12 +2671,16 @@ static int run_asset_playlist(Download *d, const char *destination,
         db_update_total_size(d->id, bytes);
         dm_mutex_unlock(mutex);
         atomic_store(&d->bytes_downloaded, bytes);
-        result = mp4 ? 0 : remux_output(d, directory);
+        result = required_remux ? 0 : remux_output(d, directory);
       }
     }
     if (audio_path[0]) {
       unlink(audio_path);
       discard_state(audio_path, false);
+    }
+    if (subtitle_path[0]) {
+      unlink(subtitle_path);
+      discard_state(subtitle_path, false);
     }
     if (finished != concat)
       unlink(finished);
@@ -2509,11 +2729,11 @@ int hls_run_download(Download *d) {
   MediaStage *stage = media_stage_open(d->id, d->dest_path, &d->file_identity);
   if (!stage)
     return -1;
-  int result = run_asset_playlist(d, d->dest_path, NULL, NULL, NULL, true, stage);
+  int result = run_asset_playlist(d, d->dest_path, NULL, NULL, NULL, true, NULL, stage);
   media_close_assets(d, stage, result);
   return result;
 #else
-  return run_asset_playlist(d, d->dest_path, NULL, NULL, NULL, true);
+  return run_asset_playlist(d, d->dest_path, NULL, NULL, NULL, true, NULL);
 #endif
 }
 
@@ -2530,7 +2750,7 @@ int hls_run_asset_playlist(Download *d, const char *destination,
       (playlist->map_count && !playlist->maps))
     return -1;
   return run_asset_playlist(d, destination, playlist, fingerprint, bytes,
-                            last_track
+                            last_track, NULL
 #ifdef _WIN32
                             , stage
 #endif

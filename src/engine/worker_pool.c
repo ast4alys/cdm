@@ -358,7 +358,9 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
     }
   }
 
-  if (file_pwrite(ctx->fd, data, writable, current_offset) != 0) {
+  uint64_t output_offset = ctx->request_ctx && ctx->request_ctx->compact_range
+                               ? current_offset - ctx->range.start : current_offset;
+  if (file_pwrite(ctx->fd, data, writable, output_offset) != 0) {
     ctx->output_error = true;
 #ifdef _WIN32
     ctx->disk_full = file_download_disk_full();
@@ -592,6 +594,14 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
     }
   }
 
+  bool compact = ctx_in && ctx_in->compact_range;
+  if (compact && (n_workers != 1 || rebalance || !ctx_in->required_range_total ||
+                  ranges[0].whole_file || ranges[0].unknown_size ||
+                  ranges[0].end >= ctx_in->required_range_total)) {
+    result.all_succeeded = false;
+    return result;
+  }
+
 #ifdef _WIN32
   FileHandle fd = file_download_open_owned(dest_path, identity);
 #else
@@ -606,7 +616,8 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
   uint64_t length;
   if (ctx_in && ctx_in->required_range_total &&
       (!file_download_handle_size(fd, &length) ||
-       length != ctx_in->required_range_total)) {
+       length != (compact ? ranges[0].end - ranges[0].start + 1
+                          : ctx_in->required_range_total))) {
     file_close(fd);
     result.all_succeeded = false;
     result.output_error = true;

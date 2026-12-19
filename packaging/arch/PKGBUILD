@@ -13,6 +13,7 @@ depends=(
   'sqlite'
   'openssl'
   'libxml2'
+  'ffmpeg'
   'glib2'
   'libxkbcommon'
   'libxkbcommon-x11'

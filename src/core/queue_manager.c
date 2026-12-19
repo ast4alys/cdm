@@ -65,7 +65,8 @@ static bool request_options_present(const RequestOptions *opts) {
          (opts->cookie[0] != '\0' || opts->referrer[0] != '\0' ||
           opts->extra_headers[0] != '\0' || opts->expected_sha256[0] != '\0' ||
           opts->speed_limit_bps != 0 || opts->auth_user[0] != '\0' ||
-          opts->auth_password[0] != '\0');
+          opts->auth_password[0] != '\0' || opts->media_title[0] ||
+          opts->media_author[0] || opts->media_cover_base64[0]);
 }
 
 static void clear_browser_request(Download *download) {

@@ -119,9 +119,7 @@ Test(hls, malformed_and_unsupported_inputs_fail_without_partial_output) {
   }
   const char *unsupported[] = {
       "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n",
-      "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"drm\"\n",
-      "#EXTM3U\n#EXT-X-BYTERANGE:4@0\n",
-      "#EXTM3U\n#EXT-X-MAP:URI=\"i\",BYTERANGE=\"4@0\"\n"};
+      "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"drm\"\n"};
   for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
     HlsPlaylist p = {0};
     char error[128];
@@ -218,7 +216,22 @@ Test(hls, explicit_variant_selection_and_rendition_catalog) {
                HLS_INVALID);
   cr_assert_str_eq(p.selected_url, "https://example.invalid/path/low.m3u8",
                "stale selection must not change the current variant");
-  cr_assert_eq(hls_select_variant(&p, "v0.100|a0", error, sizeof(error)),
-               HLS_UNSUPPORTED);
+  cr_assert_eq(hls_select_variant(&p, "v0.100|a0|s0", error, sizeof(error)),
+               HLS_OK, "%s", error);
+  cr_assert_eq(hls_select_variant(&p, "v0.100|a1", error, sizeof(error)),
+               HLS_INVALID);
   hls_playlist_free(&p);
+}
+
+Test(hls, protected_master_does_not_offer_its_clear_looking_child) {
+  const char *manifest = "#EXTM3U\n"
+      "#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.apple.streamingkeydelivery\",URI=\"skd://fixture\"\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=500\nvideo.m3u8\n";
+  HlsPlaylist p = {0};
+  char error[128] = "";
+  HlsResult result = hls_parse(manifest, strlen(manifest), "https://example.invalid/master.m3u8",
+                               &p, error, sizeof(error));
+  hls_playlist_free(&p);
+  cr_assert_eq(result, HLS_UNSUPPORTED);
+  cr_assert_not_null(strstr(error, "DRM"));
 }

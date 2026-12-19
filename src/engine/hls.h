@@ -31,7 +31,12 @@ typedef struct {
 } HlsKey;
 
 typedef struct {
+  uint64_t start, length; // length zero means the entire resource
+} HlsByteRange;
+
+typedef struct {
   char url[HLS_URL_MAX];
+  HlsByteRange range;
   HlsKey key; // snapshot at EXT-X-MAP; encrypted maps require explicit IV
 } HlsMap;
 
@@ -39,6 +44,7 @@ typedef struct {
   char url[HLS_URL_MAX];
   double duration; // seconds
   uint64_t sequence;
+  HlsByteRange range;
   HlsKey key; // snapshot at segment, independent of subsequent key rotations
   size_t map_index; // HLS_NO_MAP, or index into playlist maps
 } HlsSegment;
@@ -59,7 +65,7 @@ typedef struct {
   HlsRenditionKind kind;
   char uri[HLS_URL_MAX]; // resolved URI; empty for muxed audio without URI
   char group_id[128], name[128], language[64];
-  bool is_default;
+  bool is_default, autoselect, forced;
 } HlsRendition;
 
 typedef struct {
@@ -69,6 +75,7 @@ typedef struct {
   uint64_t
       selected_bandwidth; // bits/second; first variant wins equal bandwidth
   char selected_url[HLS_URL_MAX]; // master: caller fetches and parses this next
+  size_t selected_audio, selected_subtitle; // SIZE_MAX when not explicitly selected
   size_t selected_variant; // master: index into variants
   HlsVariant variants[HLS_MAX_VARIANTS];
   size_t variant_count;
@@ -87,7 +94,7 @@ typedef struct {
  * stays zero; optional error contains a bounded description without URLs.
  * Media playlists need TARGETDURATION and at least one segment; ENDLIST is
  * reported, not required (live capture/reload is a downloader policy).
- * Byte ranges, discontinuities, I-frame-only and DRM are explicitly
+ * Byte ranges are supported. Discontinuities, I-frame-only and DRM are
  * unsupported. Unknown advisory tags are ignored per RFC 8216; no live/LL-HLS
  * reconstruction. Master catalogs retain at most 32 video variants, 16 audio
  * renditions and 16 subtitle renditions; exceeding a bound returns HLS_LIMIT.
@@ -95,6 +102,8 @@ typedef struct {
 HlsResult hls_parse(const char *text, size_t length, const char *base_url,
                     HlsPlaylist *out, char *error, size_t error_size);
 void hls_playlist_free(HlsPlaylist *playlist);
+
+const char *hls_selection_extension(const char *selection);
 
 /* Select a master variant by "v<ordinal>.<bandwidth>" (for example,
  * "v2.1400000"). The ordinal is the variant's document-order catalog index.
@@ -119,9 +128,8 @@ HlsResult hls_catalog_json(const HlsPlaylist *playlist, char *output,
 /* RequestOptions.site_format_id carries the compact selection descriptor
  * "v<ordinal>.<bandwidth>|a<ordinal>|s<ordinal>" (at most 63 characters).
  * Components are optional; the canonical order is video, audio, subtitles.
- * HLS currently supports video-only selection. Any audio or subtitle component
- * fails explicitly before transfer; alternate-rendition downloading/muxing is
- * not implemented. Empty selects the automatic highest-bandwidth variant.
+ * Native remux builds support matching alternate audio and WebVTT
+ * subtitle renditions with a common timestamp translation. Empty selects the automatic highest-bandwidth variant.
  */
 struct Download;
 /* VOD engine; same return convention as engine_run_download. */

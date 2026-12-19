@@ -27,7 +27,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 - `BUILD_TESTING=ON` requires Criterion. A fresh configure builds tests by default; an existing `build/` may have it cached `OFF`, so reconfigure or use a new directory.
-- Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. ffmpeg and yt-dlp are optional runtime tools, never bundled.
+- Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. Media builds link libavformat, libavcodec, and libavutil. The portable foundation-only build on Linux omits the media runtime.
 - `scripts/version.py` is the only reader of `.release.toml`; it generates `cdm_version.h` and emits the C/Rust/JSON/package encodings. Use `python3 scripts/version.py check` to verify checked-in version references.
 - The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo (Rust 1.85+). The DEB, RPM, and Arch packages enable it and install `cdm-gui`. Both `cdm gui` and browser offers require a matching `cdm-gui` at runtime. `cmake --preset dev` enables the GUI, tests, and debug symbols; `cmake --preset core` builds without Rust.
 - Single test: `ctest --test-dir build -R test_db --output-on-failure`. For Criterion filtering, run the binary directly: `build/tests/test_db --filter 'pattern'` (note `test_dash`/`test_hls` are built at `build/`, not `build/tests/`).

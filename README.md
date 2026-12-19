@@ -126,6 +126,11 @@ sudo pacman -U "$(find packaging/arch -maxdepth 1 -name 'cdm-*.pkg.tar.zst' ! -n
 
 ## Install from source
 
+CDM remuxes HLS, DASH, and adaptive YouTube media in process with libavformat.
+Linux builds require the libavformat, libavcodec, and libavutil development
+libraries. Portable tarballs require the matching shared-library ABI on the
+target system.
+
 Install the build dependencies for your Linux distribution first. The package
 lists and helper scripts are in [CONTRIBUTING.md](CONTRIBUTING.md#development-dependencies).
 These commands install cdm system-wide under `/usr/local`; the install also

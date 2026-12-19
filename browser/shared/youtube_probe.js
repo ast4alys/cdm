@@ -135,7 +135,10 @@ globalThis.CdmYouTubeProbe = {
       [itag, contentBytes(format) || estimatedBytes(format)]);
     formats.sort((a, b) => (parseInt(b.quality, 10) || 0) -
       (parseInt(a.quality, 10) || 0));
-    return {videoId, title, formats, audioSizes};
+    const details = response.videoDetails;
+    const thumbnailUrl = details.thumbnail?.thumbnails?.[0]?.url || "";
+    return {videoId, title, formats, audioSizes, author: String(details.author || ""),
+      thumbnailUrl, duration: Number(details.lengthSeconds) || 0};
   },
   // Serialized on demand after an explicit refresh/selection. The page event
   // waiter only nudges playback; the background separately waits for a fresh

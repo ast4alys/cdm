@@ -259,3 +259,24 @@ reviewers for `windows-signing` and `windows-qualification`. The existing
 
 References for [WiX Bundle signing](https://docs.firegiant.com/wix/tools/signing/)
 and [SignTool verification](https://learn.microsoft.com/windows/win32/seccrypto/using-signtool-to-verify-a-file-signature).
+
+### Native media qualification
+
+After bootstrapping the pinned vcpkg revision and entering the x64 developer
+shell, use a separate build directory for native media qualification. To open
+the VM later from the Linux host, run `~/win-vm/run-win.sh ssh`. In the VM,
+enter the repository checkout and the x64 developer shell before running the
+commands below.
+
+```powershell
+cmake --preset windows-x64-native-media
+cmake --build --preset windows-x64-native-media --parallel
+ctest --test-dir build-windows-x64-native-media --output-on-failure
+python -B packaging/windows/stage_desktop.py stage --build-dir build-windows-x64-native-media --stage-dir build-windows-x64-native-media/staged
+```
+
+The normal desktop build records the vcpkg DLL hashes. The staging script
+walks the PE import graph and copies its transitive runtime DLLs and vcpkg
+notices. The manifest requests the FFmpeg libraries without the CLI or
+GPL/nonfree features. The pinned port may include built-in codecs. The
+runtime backend copies packets without opening an encoder.

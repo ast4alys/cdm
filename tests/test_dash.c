@@ -116,7 +116,7 @@ Test(dash, unsupported_layouts) {
          DASH_UNSUPPORTED);
   reject("<MPD><Period><AdaptationSet contentType='video'><Representation "
          "bandwidth='1'><SegmentList><SegmentURL media='x' "
-         "mediaRange='0-1'/></SegmentList></Representation></AdaptationSet></"
+         "indexRange='0-1'/></SegmentList></Representation></AdaptationSet></"
          "Period></MPD>",
          DASH_UNSUPPORTED);
 }

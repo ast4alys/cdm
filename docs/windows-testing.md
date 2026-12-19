@@ -228,7 +228,7 @@ native host registrations ending in `org.cdm.browser.windows`.
 - Repeat capture, confirm/dismiss and progress for synthetic HLS, DASH and
   supported YouTube/SABR fixtures. Use the [media guide](media.md) and the
   ffmpeg/ffprobe loopback media tests. Record which offers reached the native
-  dialog and whether the saved output played. Include missing-ffmpeg behavior.
+  dialog and whether the saved output played. Use an empty tool path to verify that remuxing works without an external tool.
 
 ## Linux regression and VM power checks
 

@@ -35,7 +35,7 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 - [ ] On a release desktop, inspect queue schedules/actions, category editing, tray controls, clipboard review, and both GUI themes. Confirm dialogs before destructive actions.
 - [ ] In installed Chromium and Firefox, load each extension and register its native host. Verify confirmation/progress, context consent, filters/exclusions, context menus, and URL refresh against a local HTTP server.
 - [ ] Download ffmpeg-generated HLS and DASH VOD over `127.0.0.1` and verify both published outputs contain playable video and audio with ffprobe (2026-09-28).
-- [ ] Confirm direct video/HLS/DASH offers through the in-frame picker in both installed browsers; verify missing-ffmpeg behavior and that unsupported YouTube site streams are not offered.
+- [ ] Confirm direct video/HLS/DASH offers through the in-frame picker in both installed browsers; verify in-process remuxing and confirm that unsupported YouTube site streams are not offered.
 - [ ] Confirm staged `/etc/xdg/autostart/cdm-daemon.desktop`, desktop launcher, browser extension files, `cdm-gui` (DEB/RPM), and native-host binary are present (`DESTDIR` install and DEB/RPM file-list inspection, 2026-12-03).
 
 ## Package checks

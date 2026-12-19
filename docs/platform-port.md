@@ -36,7 +36,7 @@ Implement in this dependency order:
    where possible, so the CLI daemon remains usable when a desktop service is
    absent.
 5. **Browser native messaging and media tools.** Install signed/absolute host
-   manifests, then port child-process cancellation, HLS/DASH staging, ffmpeg,
+   manifests, then port child-process cancellation, HLS/DASH staging, native remuxing,
    and scanner hooks.
 6. **Package and release gates.** Build, install/uninstall, upgrade, and test
    under a standard account. Verify privacy, path quoting, and browser handoff.
@@ -50,7 +50,7 @@ Implement in this dependency order:
 | `src/daemon/daemon.c:97-147`, `:190`, `:250-253` use HOME/XDG, double fork, `isatty`, POSIX signals. | Foreground worker process launched detached through `CreateProcess`; process handle or named mutex for singleton; console-control/shutdown handler. | Foreground process supervised by per-user launchd agent, avoiding double fork under launchd; signal handling retained. | GUI/CLI auto-start, second-daemon rejection, graceful shutdown and database close. |
 | `src/platform/file_io.c:11-133`, `src/engine/finalize.c:110-151`, `src/platform/diskspace.c:3-34` use `open`, `pwrite`, `link`, `statvfs`, POSIX modes. | Use wide path APIs, exclusive creation, positioned `WriteFile`, volume free-space query, and atomic no-replace quarantine publication. | Existing POSIX calls mostly apply; validate APFS permissions, file naming and durability. | Paths with spaces/non-ASCII, collision safety, resume writes and quarantine all pass. |
 | `src/engine/hls.c:543-550`, `:1546`; `src/engine/dash.c:724-725`, `:1009`; HLS and DASH guard staging with POSIX files and `flock`. | Implement private staging, locking and durable publish without symlink/reparse-point escapes; keep format/restart compatibility. | Reuse POSIX path with macOS filesystem tests; verify `flock`/rename behavior. | HLS/DASH restart, lock collision and companion cleanup tests pass. |
-| `src/platform/spawn.c:11-101`, `:128-243`, `:381-602` use fork/exec or `posix_spawn`, pipes, `waitpid`, signals. | One argv-safe `CreateProcessW` helper with redirected standard handles, timeout, process-tree termination and reaping; adapt ffmpeg/scanner/post-action. | Existing POSIX helper is a starting point; verify sandboxed path lookup and process-tree cancellation. | Missing tool, nonzero exit, timeout, cancel, spaces/quotes and long paths are covered. |
+| `src/platform/spawn.c:11-101`, `:128-243`, `:381-602` use fork/exec or `posix_spawn`, pipes, `waitpid`, signals. | One argv-safe `CreateProcessW` helper with redirected standard handles, timeout, process-tree termination and reaping; adapt scanner and post-action spawning. | Existing POSIX helper is a starting point; verify sandboxed path lookup and process-tree cancellation. | Missing tool, nonzero exit, timeout, cancel, spaces/quotes and long paths are covered. |
 | `src/platform/daemon_autostart.c:38-81`, `resources/autostart/cdm-daemon.desktop.in`, `CMakeLists.txt:349-357` use XDG autostart. | Per-user opt-in startup registration owned by installer or user command; uninstall removes only cdm's entry. | Per-user LaunchAgent with a foreground `cdm daemon`; enable/disable/status map to launchd state. | Login start is idempotent, opt-in status accurate, uninstall clean. |
 | `src/platform/tray.c:7-11`, `:190-280` use StatusNotifier/GLib D-Bus; `src/daemon/daemon.c:35-84` owns action requests. | OS tray adapter behind `src/platform/tray.h`; callbacks post atomic requests to daemon owner. | macOS menu-bar adapter behind same header; daemon/GUI process ownership must be settled. | Pause/resume/quit work without cross-thread queue mutations. |
 | `src/utils/notify.c:7-59` uses libnotify or a silent stub. | Add native toast adapter with app identity and permission/activation handling. | Add native user-notification adapter with authorization handling. | Complete/error notifications work and degrade quietly when denied. |
@@ -148,7 +148,7 @@ macOS app bundle signing and notarization need native qualification.
 | Configure/build with warnings and `BUILD_TESTING=ON` | Run the native desktop preset and CTest | Native runner required |
 | Unit tests: thread, file, config, DB, IPC codec, curl, engine | Run all; use 127.0.0.1 fixtures | Run all; use 127.0.0.1 fixtures |
 | Integration: daemon singleton, CLI, GUI, native host | Test under a standard user with non-ASCII/space paths | Test under a standard user with a signed bundle path |
-| Media: HLS/DASH/site resume, ffmpeg, scanner quarantine | Test cancellation and process-tree cleanup | Test cancellation and launchd process ownership |
+| Media: HLS/DASH/site resume, native remuxing, scanner quarantine | Test cancellation and process-tree cleanup | Test cancellation and launchd process ownership |
 | Desktop: autostart, tray, notification, theme | Interactive session required | Interactive session required |
 | Browser registration | Installed Chromium-family and Firefox; confirm absolute host path | Installed Chromium-family and Firefox; confirm bundle host path |
 | Update check | Verify signed x64 setup selection and the `msi` install-source marker | Confirm the universal/arm64 asset and `app-bundle` detection |

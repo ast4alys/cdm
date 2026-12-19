@@ -4,7 +4,7 @@
 #include "youtube_transfer.h"
 #include "../core/queue_manager.h"
 #include "../persistence/db.h"
-#include "../platform/spawn.h"
+#include "media_remux.h"
 #include "../platform/thread.h"
 #include "../utils/config.h"
 #include "../utils/log.h"
@@ -675,27 +675,15 @@ static int download_selected_windows(Download *d, YoutubeSelection *selection) {
   if (result == 0 && stopped(d))
     result = -1;
   if (result == 0) {
-    bool has_ffmpeg = spawn_ffmpeg_prepare(&d->cancel_requested, &d->pause_requested);
-    int merge = has_ffmpeg
-        ? media_asset_remux(d, stage, video_name, audio_name, merged_name, !copy_audio)
-        : -1;
-    if (merge == SPAWN_FFMPEG_CLEANUP_FAILED) {
-      queue_manager_set_site_error(d->id, "Could not confirm FFmpeg exited");
-      media_stage_close(stage);
-      return -4;
-    }
+    int merge = media_asset_remux(d, stage, video_name, audio_name, NULL, NULL,
+                                  merged_name, MUXER_MP4, NULL);
     if (stopped(d)) {
       result = -1;
     } else if (merge == 0) {
       result = media_publish_assets(d, stage, merged_name, d->dest_path, NULL, NULL);
     } else {
       char companion[IPC_MAX_PATH_LEN];
-      if (has_ffmpeg)
-        LOG_WARN("YouTube download %u: FFmpeg merge failed (%d); retaining tracks", d->id, merge);
-      else
-        LOG_WARN("YouTube download %u: FFmpeg unavailable; retaining tracks. "
-                 "Install FFmpeg or set tools.ffmpeg_path in config.toml, then restart the daemon",
-                 d->id);
+      LOG_WARN("YouTube download %u: remux failed (%d); retaining tracks", d->id, merge);
       result = stage_path(d->dest_path, copy_audio ? ".audio.m4a" : ".audio.webm",
                           companion, sizeof(companion))
           ? media_publish_assets(d, stage, video_name, d->dest_path, audio_name, companion)
@@ -779,30 +767,23 @@ int youtube_run_download(Download *d) {
   if (result != 0 || stopped(d)) goto clean_stage;
   const char *primary = video_path;
   bool merged = false;
-  if (spawn_ffmpeg_available()) {
-    int output_fd = mkstemp(merged_path);
-    if (output_fd >= 0) {
-      close(output_fd);
-      DownloadManagerConfig config;
-      config_get(&config);
-      int rc = selection->audio_itag == 140
-          ? spawn_ffmpeg_merge(video_path, audio_path, merged_path,
-              &d->cancel_requested, &d->pause_requested,
-              config.transfer_timeout_sec)
-          : spawn_ffmpeg_merge_opus(video_path, audio_path, merged_path,
-          &d->cancel_requested, &d->pause_requested,
-          config.transfer_timeout_sec);
-      int fd = open(merged_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-      struct stat st;
-      merged = rc == 0 && owned_regular(fd) && fstat(fd, &st) == 0 &&
-               st.st_size > 0 && fsync(fd) == 0;
-      if (fd >= 0) close(fd);
-    }
-    if (merged) primary = merged_path;
+  int output_fd = mkstemp(merged_path);
+  if (output_fd >= 0) {
+    close(output_fd);
+    DownloadManagerConfig config;
+    config_get(&config);
+    int rc = media_remux_native(video_path, audio_path, NULL, NULL, merged_path, MUXER_MP4,
+                                d, config.transfer_timeout_sec, NULL);
+    int fd = open(merged_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    merged = rc == 0 && owned_regular(fd) && fstat(fd, &st) == 0 &&
+             st.st_size > 0 && fsync(fd) == 0;
+    if (fd >= 0) close(fd);
   }
+  if (merged) primary = merged_path;
   if (stopped(d)) { result = -1; goto clean_stage; }
   if (!merged)
-    LOG_WARN("YouTube download %u: ffmpeg unavailable or failed; retaining tracks",
+    LOG_WARN("YouTube download %u: remux failed; retaining tracks",
              d->id);
   if (!publish_unique(primary, original, published)) {
     result = -1;

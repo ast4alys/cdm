@@ -177,10 +177,10 @@ def write_payload(source, files, target):
     user_state = {
         "[LocalAppDataFolder]cdm": [
             "downloads.db", "downloads.db-wal", "downloads.db-shm", "downloads.db-journal",
-            "downloads.db.backup.*", "daemon.log", "ffmpeg-*-cdm.exe",
+            "downloads.db.backup.*", "daemon.log",
         ],
         "[AppDataFolder]cdm": [
-            "config.toml", "update-state.json", "ffmpeg-consent", "daemon.log", "daemon.log.*",
+            "config.toml", "update-state.json", "daemon.log", "daemon.log.*",
             "gui.log", "gui.log.*", "native-host.log", "native-host.log.*",
         ],
     }

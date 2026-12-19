@@ -6,6 +6,7 @@
 
 #include "download_record.h"
 #include "../platform/file_io.h"
+#include "../platform/ipc_protocol.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -37,6 +38,8 @@ typedef struct RequestOptions {
   char site_format_id[64]; // legacy persisted format ID
   bool site_format_has_audio;
   bool public_audio_context; // only a companion URL and optional public player origin
+  char media_cover_base64[IPC_MEDIA_COVER_BASE64_MAX + 1];
+  char media_title[385], media_author[257]; // optional browser metadata
   char hls_audio_url[2048]; // ephemeral companion playlist
   char youtube_sabr_url[2048]; // ephemeral, signed browser stream URL
   char youtube_request_b64[22000]; // ephemeral, includes playback token

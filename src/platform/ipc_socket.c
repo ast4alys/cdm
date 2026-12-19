@@ -25,7 +25,7 @@
 #include "curl_client.h"
 #include "file_io.h"
 #include "thread.h"
-#include "spawn.h"
+#include "../engine/media_remux.h"
 
 #include "cdm_version.h"
 
@@ -537,6 +537,20 @@ static bool browser_parse_offer(const char *json, IpcBrowserOffer *out,
         browser_header_valid(context->cookie) &&
         browser_header_valid(context->user_agent) &&
         browser_header_valid(context->referrer);
+    const cJSON *metadata = cJSON_GetObjectItemCaseSensitive(root, "media_metadata");
+    if (metadata) {
+      const cJSON *version = cJSON_GetObjectItemCaseSensitive(metadata, "version");
+      valid = valid && *media_kind != IPC_BROWSER_MEDIA_NONE &&
+          cJSON_IsObject(metadata) && cJSON_IsNumber(version) && version->valuedouble == 1 &&
+          browser_json_string(metadata, "title", context->media_title,
+                              sizeof(context->media_title), false) &&
+          browser_json_string(metadata, "author", context->media_author,
+                              sizeof(context->media_author), false) &&
+          browser_json_string(metadata, "cover_base64", context->media_cover_base64,
+                              sizeof(context->media_cover_base64), false) &&
+          browser_header_valid(context->media_title) &&
+          browser_header_valid(context->media_author);
+    }
     const cJSON *height = cJSON_GetObjectItemCaseSensitive(root,
                                                            "youtube_height");
     if (height) {
@@ -1016,6 +1030,24 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
       return response;
     }
   }
+  char rendition_path[IPC_MAX_PATH_LEN];
+  const char *extension = opts.media_kind == DOWNLOAD_MEDIA_HLS
+                             ? hls_selection_extension(opts.site_format_id) : NULL;
+  if (extension) {
+    const char *leaf = dest;
+    for (const char *p = dest; *p; ++p)
+      if (*p == '/' || *p == '\\')
+        leaf = p + 1;
+    const char *dot = strrchr(leaf, '.');
+    size_t stem = dot && dot != leaf ? (size_t)(dot - dest) : strlen(dest);
+    if (stem + strlen(extension) >= sizeof(rendition_path)) {
+      browser_clear(&opts, sizeof(opts));
+      return response;
+    }
+    memcpy(rendition_path, dest, stem);
+    strcpy(rendition_path + stem, extension);
+    dest = rendition_path;
+  }
   if (slot->youtube_itag) {
     int count = snprintf(opts.site_format_id, sizeof(opts.site_format_id),
                          "%u", slot->youtube_itag);
@@ -1187,8 +1219,13 @@ static void media_info_hls(cJSON *root, const HlsPlaylist *playlist) {
       char id[24];
       snprintf(id, sizeof(id), "%c%zu", kind ? 's' : 'a', i);
       media_info_track(arrays[kind], id, rendition->name, 0, 0, 0, "",
-                       rendition->language, false);
+                       rendition->language, true);
     }
+  cJSON *capabilities = cJSON_GetObjectItemCaseSensitive(root, "capabilities");
+  cJSON_SetBoolValue(cJSON_GetObjectItemCaseSensitive(capabilities, "alternate_audio"),
+                     playlist->audio_rendition_count != 0);
+  cJSON_SetBoolValue(cJSON_GetObjectItemCaseSensitive(capabilities, "subtitles"),
+                     playlist->subtitle_rendition_count != 0);
 }
 
 static void media_info_dash(cJSON *root, const DashManifest *manifest) {
@@ -1225,8 +1262,14 @@ static void media_info_dash(cJSON *root, const DashManifest *manifest) {
     snprintf(id, sizeof(id), "s%zu", i);
     snprintf(label, sizeof(label), "%s",
              entry->language[0] ? entry->language : "Subtitles");
+    bool supported = dash_subtitle_supported(entry);
     media_info_track(subtitles, id, label, entry->bandwidth, 0, 0,
-                     entry->codecs, entry->language, false);
+                     entry->codecs, entry->language, supported);
+    if (supported) {
+      cJSON *capabilities = cJSON_GetObjectItemCaseSensitive(root, "capabilities");
+      cJSON *flag = cJSON_GetObjectItemCaseSensitive(capabilities, "subtitles");
+      cJSON_SetBoolValue(flag, true);
+    }
   }
 }
 
@@ -1284,10 +1327,7 @@ static int media_info_worker(void *argument) {
       goto finished;
     }
     const char *selection = job->context.site_format_id;
-    if (job->context.hls_audio_url[0] && !spawn_ffmpeg_available()) {
-      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                        "unsupported", "FFmpeg is required to combine this video and its audio");
-    } else if (!playlist.is_master && !playlist.end_list) {
+    if (!playlist.is_master && !playlist.end_list) {
       media_info_simple(job->client_fd, job->offer_id, job->offer_version,
                         "unsupported", "Live HLS downloads are unsupported");
     } else if (*selection && hls_select_variant(&playlist, selection, error,
@@ -1299,7 +1339,7 @@ static int media_info_worker(void *argument) {
                                         playlist.is_master ? "ready" : "automatic");
       if (root) {
         cJSON_AddStringToObject(root, "selection", selection);
-        cJSON_AddBoolToObject(root, "mp4_output", spawn_ffmpeg_available());
+        cJSON_AddBoolToObject(root, "mp4_output", true);
         media_info_hls(root, &playlist);
       }
       media_info_json_reply(job->client_fd, root);

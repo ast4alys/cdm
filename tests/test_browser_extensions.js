@@ -19,6 +19,8 @@ async function verify(directory, globalName, expectedBrowser) {
   let headerListener;
   let mediaListener;
   let mediaRedirectListener;
+  let mediaRequestListener;
+  let historyListener;
   let youtubeRequestListener;
   let tabUpdatedListener;
   let runtimeListener;
@@ -94,6 +96,7 @@ async function verify(directory, globalName, expectedBrowser) {
       setBadgeBackgroundColor() {},
       setTitle() {}
     },
+    webNavigation: {onHistoryStateUpdated: {addListener(listener) { historyListener = listener; }}},
     tabs: {onUpdated: {addListener(listener) { tabUpdatedListener = listener; }},
       query() { return Promise.resolve([{id: 7, url: activeTabUrl}]); }},
     scripting: {
@@ -129,8 +132,8 @@ async function verify(directory, globalName, expectedBrowser) {
       getAll() { cookieReads++; return Promise.resolve(cookieRows); }
     },
     webRequest: {onBeforeRequest: {addListener(listener, filter, options) {
-      youtubeRequestListener = listener;
-      assert.deepEqual(Array.from(options), ["requestBody"]);
+      if (options?.includes("requestBody")) youtubeRequestListener = listener;
+      else mediaRequestListener = listener;
     }}, onBeforeRedirect: {addListener(listener) { mediaRedirectListener = listener; }},
     onHeadersReceived: {addListener(listener, filter, options) {
       mediaListener = listener;
@@ -438,10 +441,16 @@ async function verify(directory, globalName, expectedBrowser) {
   const sabrBody = new Uint8Array([0x2a, 3, 1, 2, 3,
     0x82, 1, 3, 8, 0x8c, 1, 0x8a, 1, 3, 8, 0x91, 3,
     0x9a, 1, 34, 0x12, 32, ...Array(32).fill(7)]);
-  youtubeRequestListener({method: "POST", tabId: 7,
+  const playback = {method: "POST", tabId: 7, frameId: 3, documentUrl: youtubePage,
     initiator: "https://www.youtube.com",
     url: "https://rr1.googlevideo.com/videoplayback?sabr=1",
-    requestBody: {raw: [{bytes: sabrBody.buffer}]}});
+    requestBody: {raw: [{bytes: sabrBody.buffer}]}};
+  youtubeRequestListener(playback);
+  const differentFrame = await callTabRuntime({type: "cdm_youtube_formats_tab"},
+    7, 0, youtubePage);
+  assert.equal(differentFrame.at(-1).refreshRequired, true,
+    "SABR authorization must stay in the frame that generated it");
+  youtubeRequestListener({...playback, frameId: 0, documentUrl: undefined});
   const adaptiveRows = await callTabRuntime({type: "cdm_youtube_formats_tab"},
     7, 0, youtubePage);
   assert.equal(adaptiveRows.length, 2);
@@ -475,6 +484,11 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: pageRows[0].id})).ok, true);
   assert.equal(messages.at(-1).type, "media_offer");
   assert.equal(messages.at(-1).kind, "video");
+  const descriptor = messages.at(-1).media_descriptor;
+  assert.equal(descriptor?.version, 1);
+  assert.equal(descriptor.page_url, "https://example.invalid/page");
+  assert.equal(descriptor.video_tracks[0].transport, "http");
+  assert.equal(descriptor.video_tracks[0].url, messages.at(-1).url);
   assert.equal((await callTabRuntime({type: "cdm_media_list_tab"}))[0].id, pageRows[0].id);
   tabUpdatedListener(7, {status: "loading"});
   await mediaListener({...response, frameId: 1,
@@ -614,6 +628,7 @@ high.m3u8
   const opaqueFrame = "https://example.invalid/player";
   const redirected = "https://vod.cf.dmcdn.net/opaque/playlist.m3u8";
   const requestId = "master-redirect";
+  mediaRequestListener?.({...response, frameId: 2, requestId, url: catalog});
   mediaRedirectListener({...response, frameId: 2, requestId, url: catalog, redirectUrl: redirected});
   await mediaListener({...response, frameId: 2, requestId, url: redirected});
   for (const height of [480, 720, 1080])
@@ -666,6 +681,16 @@ high.m3u8
 
   tabUpdatedListener(7, {status: "loading"});
   await mediaListener(response);
+  const oldFrameRequest = {...response, frameId: 3, requestId: "late-old-frame",
+    documentUrl: "https://example.invalid/player#old",
+    url: "https://example.invalid/old-frame.m3u8"};
+  mediaRequestListener?.(oldFrameRequest);
+  historyListener?.({tabId: 7, frameId: 3, url: "https://example.invalid/player#new"});
+  await mediaListener(oldFrameRequest);
+  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"}, 7, 3)).length, 0,
+    "a response from the previous frame navigation must not create a media item");
+  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"})).length, 1,
+    "subframe navigation must preserve captures in the top frame");
   granted = false;
   permissionRemovedListener({origins: ["https://example.invalid/*"]});
   assert.equal((await callTabRuntime({type: "cdm_media_list_tab"})).length, 0);

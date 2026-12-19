@@ -3,7 +3,7 @@
   "name": "Core Download Manager",
   "description": "Offer browser downloads to cdm.",
   "version": "0.5.1.2",
-  "permissions": ["downloads", "nativeMessaging", "activeTab", "contextMenus", "storage", "scripting", "webRequest"],
+  "permissions": ["downloads", "nativeMessaging", "activeTab", "contextMenus", "storage", "scripting", "webRequest", "webNavigation"],
   "options_ui": {"page": "options.html", "open_in_tab": true},
   "optional_permissions": ["cookies"],
   "host_permissions": ["http://*/*", "https://*/*"],

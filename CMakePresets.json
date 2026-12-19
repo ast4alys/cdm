@@ -80,6 +80,12 @@
         "BUILD_TESTING": "ON",
         "DOWNLOADMGR_BUILD_RUST_GUI": "ON"
       }
+    },
+    {
+      "name": "windows-x64-native-media",
+      "displayName": "Windows x64 desktop with native media remuxing",
+      "inherits": "windows-x64-desktop",
+      "binaryDir": "${sourceDir}/build-windows-x64-native-media"
     }
   ],
   "buildPresets": [
@@ -106,6 +112,10 @@
     {
       "name": "windows-x64-desktop",
       "configurePreset": "windows-x64-desktop"
+    },
+    {
+      "name": "windows-x64-native-media",
+      "configurePreset": "windows-x64-native-media"
     },
     {
       "name": "windows-x64-core-check",

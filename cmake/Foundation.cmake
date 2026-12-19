@@ -48,7 +48,6 @@ if(WIN32)
         src/platform/curl_client.c
         src/platform/diskspace.c
         src/platform/download_file_windows.c
-        src/platform/ffmpeg_setup_windows.c
         src/platform/file_io.c
         src/platform/install_source.c
         src/platform/ipc_framing.c
@@ -77,6 +76,8 @@ if(WIN32)
     target_link_libraries(cdm_windows_runtime PRIVATE cdm_vendor cdm_segmenter CURL::libcurl
         ${sqlite_target} LibXml2::LibXml2 OpenSSL::Crypto advapi32 bcrypt ntdll
         powrprof shell32 user32)
+    target_sources(cdm_windows_runtime PRIVATE src/engine/media_remux.c)
+    target_link_libraries(cdm_windows_runtime PRIVATE cdm_native_muxer)
     downloadmgr_enable_warnings(cdm_windows_runtime)
     downloadmgr_enable_sanitizer(cdm_windows_runtime)
     target_compile_definitions(cdm_windows_runtime PRIVATE
@@ -144,6 +145,9 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+    if(TARGET cdm_native_muxer)
+        cdm_add_muxer_test()
+    endif()
     add_executable(test_foundation tests/test_foundation.c)
     downloadmgr_enable_warnings(test_foundation)
     target_link_libraries(test_foundation PRIVATE cdm_segmenter cdm_vendor
@@ -212,13 +216,6 @@ if(BUILD_TESTING)
             set_tests_properties(test_media_storage_windows PROPERTIES TIMEOUT 75)
             add_executable(test_spawn_windows tests/test_spawn_windows.c)
             target_link_libraries(test_spawn_windows PRIVATE cdm_windows_runtime)
-            if(TARGET CURL::libcurl_shared)
-                # The media tests copy this executable into isolated tool directories.
-                # Load curl only when the fixture exercises FFmpeg setup itself.
-                target_link_libraries(test_spawn_windows PRIVATE delayimp)
-                target_link_options(test_spawn_windows PRIVATE
-                    "/DELAYLOAD:$<TARGET_FILE_NAME:CURL::libcurl_shared>")
-            endif()
             downloadmgr_enable_warnings(test_spawn_windows)
             add_test(NAME test_spawn_windows COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_spawn_windows.py"
@@ -238,8 +235,7 @@ if(BUILD_TESTING)
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_youtube_context COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_youtube_context.py"
-                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:test_spawn_windows>"
-                "$<TARGET_FILE:windows_scanner_fixture>")
+                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")
             set_tests_properties(test_windows_youtube_context PROPERTIES TIMEOUT 60
                 RESOURCE_LOCK cdm_windows_daemon)
             add_executable(hls_download_driver tests/hls_download_driver.c)
@@ -249,7 +245,7 @@ if(BUILD_TESTING)
             foreach(media IN ITEMS hls dash)
                 add_test(NAME test_${media}_download COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/test_${media}_download.py"
-                    "$<TARGET_FILE:hls_download_driver>" "$<TARGET_FILE:test_spawn_windows>")
+                    "$<TARGET_FILE:hls_download_driver>")
                 set_tests_properties(test_${media}_download PROPERTIES TIMEOUT 120)
             endforeach()
             add_test(NAME test_windows_scanner COMMAND "${Python3_EXECUTABLE}" -B
@@ -259,8 +255,7 @@ if(BUILD_TESTING)
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_media COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_media.py"
-                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>"
-                "$<TARGET_FILE:test_spawn_windows>")
+                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")
             set_tests_properties(test_windows_media PROPERTIES TIMEOUT 120
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_post_actions COMMAND "${Python3_EXECUTABLE}" -B

@@ -11,7 +11,6 @@
 #include "../platform/install_source.h"
 #include "../platform/paths.h"
 #include "../platform/thread.h"
-#include "../platform/spawn.h"
 #include "../platform/tray.h"
 #include "../update/service.h"
 #include "../utils/config.h"
@@ -411,11 +410,6 @@ int run_daemon(void) {
 #endif
 
   config_init(NULL);
-  DownloadManagerConfig media_config;
-  config_get(&media_config);
-  spawn_media_tools_init_with_path(media_config.ffmpeg_path_configured
-                                      ? media_config.ffmpeg_path : NULL);
-
   if (g_daemon_log_migrated)
     LOG_INFO("Migrated daemon log from %s to %s", g_old_daemon_log_path,
              g_daemon_log_path);

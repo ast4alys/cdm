@@ -251,13 +251,13 @@ choose a quality. Confirm the
 filename and folder in CDM. The choices stay available if you cancel the offer.
 CDM uses the player title when available. For embedded Dailymotion videos
 whose catalog cannot be read, the menu can offer resolutions observed during
-playback. FFmpeg combines separate video and audio streams into the suggested MP4.
+playback. CDM remuxes compatible separate video and audio streams into the suggested MP4 in process.
 
 CDM detects direct audio and video using response types, filenames, and the
 source the player loaded. It also detects HLS and DASH manifests requested by
 web players, including players whose video element uses a Blob URL. Playable
 HLS and DASH variants depend on the native engines. See [media.md](media.md)
-for supported stream formats and optional ffmpeg muxing. DRM-protected
+for supported stream formats and native remuxing. DRM-protected
 playback, unsupported live streams, and browser-only Blob/data media with no
 transferable HTTP(S) source are outside this workflow.
 

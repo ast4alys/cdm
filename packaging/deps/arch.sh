@@ -9,6 +9,6 @@ fi
 
 sudo pacman -S "${pacman_args[@]}" base-devel pacman-contrib rsync file \
     cmake pkgconf git python rust \
-    libnotify mesa curl sqlite openssl libxml2 glib2 \
+    libnotify mesa curl sqlite openssl libxml2 ffmpeg glib2 \
     libxkbcommon libxkbcommon-x11 libxcb libxau libxdmcp wayland \
     fontconfig freetype2

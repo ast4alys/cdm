@@ -6,17 +6,12 @@
 #include "../src/utils/config.h"
 #include <stdio.h>
 #include <string.h>
-#include "../src/platform/spawn.h"
 #include <stdlib.h>
 
 static int run(int argc, char **argv) {
   if (argc != 5 && argc != 6)
     return 2;
   config_init(argv[4]);
-  DownloadManagerConfig config;
-  config_get(&config);
-  spawn_media_tools_init_with_path(config.ffmpeg_path_configured
-                                       ? config.ffmpeg_path : NULL);
   if (db_init(argv[3]) != 0)
     return 3;
   if (db_restore_queue() != 0)
@@ -24,9 +19,15 @@ static int run(int argc, char **argv) {
   Download *d = queue_manager_find_by_id(1);
   if (!d) {
     RequestOptions options = {0};
+    const char *cover = getenv("CDM_TEST_MEDIA_COVER_BASE64");
+    if (cover)
+      snprintf(options.media_cover_base64, sizeof(options.media_cover_base64), "%s", cover);
     options.media_kind = argc == 6 && strncmp(argv[5], "dash", 4) == 0
                              ? DOWNLOAD_MEDIA_DASH
                              : DOWNLOAD_MEDIA_HLS;
+    if (argc == 6 && (strncmp(argv[5], "dash:", 5) == 0 || strncmp(argv[5], "hls:", 4) == 0))
+      snprintf(options.site_format_id, sizeof(options.site_format_id), "%s", strchr(argv[5], ':') + 1);
+
     if (argc == 6 && (strcmp(argv[5], "context") == 0 ||
                       strcmp(argv[5], "dash-context") == 0)) {
       options.browser_context = true;

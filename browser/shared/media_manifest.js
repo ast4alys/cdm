@@ -77,7 +77,7 @@ globalThis.CdmMediaManifest = (() => {
   function inspectHls(source, references, variants) {
     const lines = source.replace(/^\uFEFF/, "").split(/\r?\n/);
     const tracks = {video: [], audio: [], subtitle: []};
-    let isManifest = false, pendingVideo = null, encrypted = false;
+    let isManifest = false, pendingVideo = null, encrypted = false, initialization;
     let hasSegments = false, ended = false, pendingSegment = false;
     for (const raw of lines) {
       const line = raw.trim();
@@ -90,6 +90,10 @@ globalThis.CdmMediaManifest = (() => {
       if (line.startsWith("#EXT-X-MAP:")) {
         const map = attributes(line.slice(line.indexOf(":") + 1));
         if (map.URI && references.length < MAX_REFERENCES) references.push(map.URI);
+        const range = /^([0-9]+)@([0-9]+)$/.exec(map.BYTERANGE || "");
+        if (!initialization && map.URI && (!map.BYTERANGE || range))
+          initialization = {url: map.URI,
+            ...(range ? {length: integer(range[1]), start: integer(range[2])} : {})};
       }
       if (line === "#EXT-X-ENDLIST") ended = true;
       if (line.startsWith("#EXT-X-KEY:") || line.startsWith("#EXT-X-SESSION-KEY:")) {
@@ -101,7 +105,7 @@ globalThis.CdmMediaManifest = (() => {
         const attr = attributes(line.slice(line.indexOf(":") + 1));
         const bandwidth = integer(attr.BANDWIDTH);
         const resolution = /^([0-9]+)x([0-9]+)$/i.exec(attr.RESOLUTION || "");
-        pendingVideo = {bandwidth, audioGroup: text(attr.AUDIO || "", 128), width: integer(resolution?.[1] || ""),
+        pendingVideo = {bandwidth, fps: Number(attr["FRAME-RATE"]) || 0, audioGroup: text(attr.AUDIO || "", 128), width: integer(resolution?.[1] || ""),
           height: integer(resolution?.[2] || ""), codecs: text(attr.CODECS || "", 256)};
         continue;
       }
@@ -112,11 +116,11 @@ globalThis.CdmMediaManifest = (() => {
           attr.TYPE === "SUBTITLES" ? "subtitle" : "";
         if (!type || !attr.URI) continue;
         const ordinal = tracks[type].length;
-        if (type === "audio" && ordinal < LIMITS.audio) variants.set(`a${ordinal}`, attr.URI);
+        if (ordinal < LIMITS[type]) variants.set(`${type === "audio" ? "a" : "s"}${ordinal}`, attr.URI);
         boundedPush(tracks, type, {id: `${type === "audio" ? "a" : "s"}${ordinal}`,
           ordinal, name: text(attr.NAME || "", 128), language: text(attr.LANGUAGE || "", 32),
           channels: text(attr.CHANNELS || "", 32), group: text(attr["GROUP-ID"] || "", 128),
-          isDefault: attr.DEFAULT === "YES"});
+          isDefault: attr.DEFAULT === "YES", forced: attr.FORCED === "YES"});
         continue;
       }
       if (line.startsWith("#")) continue;
@@ -136,10 +140,10 @@ globalThis.CdmMediaManifest = (() => {
     }
     if (!isManifest || (!hasSegments && !tracks.video.length))
       return {supported: false, reason: "No playable HLS stream found", tracks};
-    if (encrypted) return {supported: false, reason: "This HLS encryption is unsupported", tracks, kind: "hls"};
+    if (encrypted) return {supported: false, reason: "This HLS encryption or DRM is unsupported", tracks, kind: "hls"};
     if (hasSegments && !ended)
       return {supported: false, reason: "Live HLS downloads are unsupported", tracks, kind: "hls"};
-    return {supported: true, reason: "", tracks, kind: "hls"};
+    return {supported: true, reason: "", tracks, kind: "hls", initialization};
   }
 
   function decodeXml(value) {
@@ -191,13 +195,15 @@ globalThis.CdmMediaManifest = (() => {
               /ttml|webvtt|srt|subtitle/.test(mime) ? "subtitle" : "";
           if (!type || tracks[type].length >= LIMITS[type]) continue;
           // Keep native catalog ordinals even when a track cannot be offered.
-          const unsupported = /<ContentProtection\b|<SegmentBase\b/i.test(inherited + representation);
+          const unsupported = /<ContentProtection\b/i.test(inherited + representation);
           const ordinal = tracks[type].length;
           const bandwidth = integer(attr.bandwidth);
           if (type === "video") {
             const width = integer(attr.width), height = integer(attr.height);
+            const [frames, interval = "1"] = String(attr.frameRate || "").split("/");
+            const fps = Number(frames) / Number(interval);
             boundedPush(tracks, type, {id: `v${ordinal}.${bandwidth}`, ordinal, bandwidth,
-              width, height, quality: quality(width, height, bandwidth), unsupported,
+              width, height, fps: fps > 0 && fps <= 1000 ? fps : 0, quality: quality(width, height, bandwidth), unsupported,
               codecs: text(attr.codecs || "", 256)});
           } else {
             boundedPush(tracks, type, {id: `${type === "audio" ? "a" : "s"}${ordinal}`,

@@ -20,6 +20,7 @@ typedef enum {
 } DashResult;
 typedef struct {
   char url[DASH_URL_MAX];
+  uint64_t range_start, range_length;
   uint64_t number, time, duration; /* duration/time in track timescale ticks */
 } DashSegment;
 typedef struct {
@@ -29,6 +30,7 @@ typedef struct {
   size_t catalog_ordinal; /* ordinal among representations of this media kind */
   size_t adaptation_ordinal, representation_ordinal;
   uint64_t timescale, presentation_time_offset;
+  uint64_t initialization_start, initialization_length;
   char initialization_url[DASH_URL_MAX]; /* empty when no initialization */
   DashSegment *segments;
   size_t segment_count;
@@ -48,7 +50,7 @@ typedef struct {
 typedef struct {
   double
       duration; /* finite period duration in seconds, or zero if unspecified */
-  DashTrack video, audio; /* selected tracks; automatic is highest, first tie */
+  DashTrack video, audio, subtitle; /* selected tracks; automatic is highest, first tie */
   DashRepresentation video_catalog[DASH_MAX_VIDEO_REPRESENTATIONS];
   size_t video_catalog_count;
   DashRepresentation audio_catalog[DASH_MAX_AUDIO_REPRESENTATIONS];
@@ -67,8 +69,8 @@ typedef struct {
  * repeats; empty/NULL selects highest bandwidth independently for video/audio.
  * Both ordinal and bandwidth must match an explicit video ID. Audio matches its
  * ordinal. Unknown/stale IDs fail without falling back to another track.
- * Explicit subtitle selection returns DASH_UNSUPPORTED until output/mux support
- * exists; text metadata remains available in text_catalog for diagnostics.
+ * Supported standalone text subtitles can be selected in native-muxer builds.
+ * Other subtitle selections return DASH_UNSUPPORTED.
  * Selection descriptors are metadata only and are never treated as URLs.
  */
 DashResult dash_parse_selected(const char *text, size_t length,
@@ -87,6 +89,7 @@ DashResult dash_parse_selected(const char *text, size_t length,
  */
 DashResult dash_parse(const char *text, size_t length, const char *base_url,
                       DashManifest *out, char *error, size_t error_size);
+bool dash_subtitle_supported(const DashRepresentation *entry);
 void dash_manifest_free(DashManifest *manifest);
 struct Download;
 int dash_run_download(struct Download *download);
