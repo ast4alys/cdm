@@ -34,58 +34,52 @@ if(DOWNLOADMGR_BUILD_RUST_GUI)
     install(PROGRAMS "${CDM_GUI_BINARY}" DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+set(_browser_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/browser")
+set(_browser_bundle_dir "${CMAKE_CURRENT_BINARY_DIR}/browser")
+set(_browser_shared_dir "${_browser_source_dir}/shared")
+file(GLOB _browser_shared_files LIST_DIRECTORIES false CONFIGURE_DEPENDS
+     RELATIVE "${_browser_shared_dir}" "${_browser_shared_dir}/*")
+
 add_custom_target(browser_extension_validate ALL
     COMMAND "${CMAKE_COMMAND}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ValidateBrowserExtensions.cmake"
-    DEPENDS browser/chromium/manifest.json browser/chromium/service_worker.js
-            browser/firefox/manifest.json browser/firefox/background.js
-            browser/chromium/filters.js browser/firefox/filters.js
-            browser/chromium/options.js browser/firefox/options.js
-            browser/chromium/media_overlay.js browser/firefox/media_overlay.js
-            browser/chromium/youtube_probe.js browser/firefox/youtube_probe.js
-            browser/chromium/youtube_sabr_capture.js
-            browser/firefox/youtube_sabr_capture.js
-            browser/chromium/background.js browser/firefox/background.js
-            browser/chromium/media_manifest.js browser/firefox/media_manifest.js
-            browser/chromium/popup.html browser/firefox/popup.html
-            browser/chromium/popup.js browser/firefox/popup.js
-            browser/chromium/popup.css browser/firefox/popup.css
     VERBATIM
 )
 
-set(_browser_bundle_dir "${CMAKE_CURRENT_BINARY_DIR}/browser")
 foreach(_browser IN ITEMS chromium firefox)
+    set(_browser_overlay_dir "${_browser_source_dir}/${_browser}")
+    set(_browser_unpacked "${_browser_bundle_dir}/${_browser}")
     set(_browser_zip "${_browser_bundle_dir}/cdm-${_browser}.zip")
-    if(_browser STREQUAL "chromium")
-        set(_browser_script service_worker.js)
-    else()
-        set(_browser_script background.js)
-    endif()
-    add_custom_command(OUTPUT "${_browser_zip}"
+    file(GLOB _browser_overlay_files LIST_DIRECTORIES false CONFIGURE_DEPENDS
+         RELATIVE "${_browser_overlay_dir}" "${_browser_overlay_dir}/*")
+
+    # Track both file contents and directory entries so removals trigger a rebuild.
+    set(_browser_inputs "${_browser_shared_dir}" "${_browser_overlay_dir}")
+    set(_browser_outputs "${_browser_zip}")
+    foreach(_asset IN LISTS _browser_shared_files)
+        list(APPEND _browser_inputs "${_browser_shared_dir}/${_asset}")
+        list(APPEND _browser_outputs "${_browser_unpacked}/${_asset}")
+    endforeach()
+    foreach(_asset IN LISTS _browser_overlay_files)
+        list(APPEND _browser_inputs "${_browser_overlay_dir}/${_asset}")
+        list(APPEND _browser_outputs "${_browser_unpacked}/${_asset}")
+    endforeach()
+    list(REMOVE_DUPLICATES _browser_outputs)
+
+    add_custom_command(OUTPUT ${_browser_outputs}
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BundleBrowserExtension.py"
-                "${CMAKE_CURRENT_SOURCE_DIR}/browser/${_browser}"
-                "${_browser_zip}"
-        DEPENDS browser/${_browser}/manifest.json
-                browser/${_browser}/${_browser_script}
-                browser/${_browser}/README.md
-                browser/${_browser}/options.html
-                browser/${_browser}/filters.js
-                browser/${_browser}/options.js
-                browser/${_browser}/media_overlay.js
-                browser/${_browser}/youtube_probe.js
-                browser/${_browser}/youtube_sabr_capture.js
-                browser/${_browser}/background.js
-                browser/${_browser}/media_manifest.js
-                browser/${_browser}/popup.html
-                browser/${_browser}/popup.js
-                browser/${_browser}/popup.css
-                cmake/BundleBrowserExtension.py
+                "${_browser_shared_dir}"
+                "${_browser_overlay_dir}"
+                "${_browser_bundle_dir}"
+        DEPENDS ${_browser_inputs} cmake/BundleBrowserExtension.py
+        COMMENT "Bundling the ${_browser} browser extension"
         VERBATIM
     )
     list(APPEND _browser_bundles "${_browser_zip}")
-    install(DIRECTORY "browser/${_browser}"
+    list(APPEND _browser_bundle_outputs ${_browser_outputs})
+    install(DIRECTORY "${_browser_unpacked}"
             DESTINATION "${CMAKE_INSTALL_DATADIR}/cdm/browser")
 endforeach()
-add_custom_target(browser_extension_bundle ALL DEPENDS ${_browser_bundles})
+add_custom_target(browser_extension_bundle ALL DEPENDS ${_browser_bundle_outputs})
 add_dependencies(browser_extension_bundle browser_extension_validate)

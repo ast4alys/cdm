@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
@@ -31,7 +30,10 @@ FILES = (
     "packaging/windows/prepare-msi.py",
     "packaging/windows/browser-setup.html",
     "install.sh",
+    "browser/chromium/README.md",
     "browser/chromium/manifest.json",
+    "browser/chromium/service_worker.js",
+    "browser/firefox/README.md",
     "browser/firefox/manifest.json",
     "cdm-gui/Cargo.toml",
     "cdm-gui/Cargo.lock",
@@ -134,10 +136,14 @@ def check_windows_package(root, product, msi_version):
     (stage / "licenses").mkdir(exist_ok=True)
     for file in ("cdm.exe", "cdm-gui.exe", "cdm_native_host.exe", "licenses/cdm.txt"):
         (stage / file).touch()
+    bundles = root / "browser-build"
     for browser in ("chromium", "firefox"):
-        with zipfile.ZipFile(stage / f"browser/cdm-{browser}.zip", "w") as archive:
-            archive.write(root / f"browser/{browser}/manifest.json", "manifest.json")
-            archive.write(SOURCE / f"browser/{browser}/background.js", "background.js")
+        subprocess.run(
+            [sys.executable, "-B", SOURCE / "cmake/BundleBrowserExtension.py",
+             SOURCE / "browser/shared", root / "browser" / browser, bundles],
+            check=True,
+        )
+        shutil.copy2(bundles / f"cdm-{browser}.zip", stage / "browser")
 
     internal = root / "windows-output"
     output = subprocess.check_output(

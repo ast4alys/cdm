@@ -50,7 +50,7 @@ ctest --test-dir build --output-on-failure
 - OS-specific code belongs behind `src/platform/*`. Linux assumptions (`fork`, `flock`, Unix sockets, XDG paths, libnotify) are pervasive; don't claim portability without an adapter.
 - IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. `docs/ipc.md` can lag; check `IPC_PROTOCOL_VERSION` in the header. Never append fields to an existing wire struct—add a new message type or versioned payload.
 - Schema changes live in `src/persistence/db.c` migrations; bump `PRAGMA user_version` and handle existing installs.
-- `browser/chromium` and `browser/firefox` are parallel implementations. Keep shared behavior in sync; CMake validates both MV3 manifests and required scripts on every build.
+- Shared extension code lives in `browser/shared/`. CMake validates the browser overlays and assembles loadable directories and ZIPs under the build tree's `browser/` directory via `browser_extension_bundle`.
 - Vendored libraries are in `src/vendor/` (cJSON and tomlc17). Avoid adding new third-party dependencies.
 
 ## Runtime state

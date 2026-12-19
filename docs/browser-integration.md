@@ -134,8 +134,8 @@ are available on Linux.
    and choose **Load unpacked**. Select the installed
    `share/cdm/browser/chromium` directory (`/usr/share/cdm/browser/chromium`
    for distro packages or `/usr/local/share/cdm/browser/chromium` for a
-   default source install). The source tree's `browser/chromium` directory
-   also works for development.
+   default source install). For development, load the generated
+   `build/browser/chromium` directory.
 3. Copy the 32-character extension ID shown by the browser. Register the host:
 
    ```sh
@@ -157,8 +157,8 @@ extension and its ID changes, run the install command again with the new ID.
 The Firefox MV3 extension uses the fixed Gecko ID `browser@cdm.local`. For
 development, open `about:debugging#/runtime/this-firefox`, choose **Load
 Temporary Add-on**, and select the installed
-`share/cdm/browser/firefox/manifest.json` file (or the source-tree copy). Then
-register its host:
+`share/cdm/browser/firefox/manifest.json` file or the generated
+`build/browser/firefox/manifest.json`. Then register its host:
 
 ```sh
 cdm browser install --firefox --id browser@cdm.local
@@ -178,6 +178,22 @@ temporary add-on, remove it and load its installed `manifest.json` again in
 `about:debugging`. If a download stays in the browser without a cdm badge or
 popup, inspect the extension's background/service-worker console first: a
 startup error can prevent the download listener from registering.
+
+## Build the extensions for development
+
+From the repository root, configure CMake and build the browser bundle target.
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=OFF
+cmake --build build --target browser_extension_bundle
+```
+
+Use `build/browser/chromium` for Chromium and `build/browser/firefox` for Firefox.
+The same build writes `cdm-chromium.zip` and `cdm-firefox.zip` in `build/browser`.
+Edit shared scripts, pages, and styles in `browser/shared/`. The source folders
+`browser/chromium/` and `browser/firefox/` supply the manifests, browser-specific
+READMEs, and Chromium's service worker. After making a change, rebuild the
+target and reload the extension in the browser.
 
 ## Install Edge, Brave, Opera, or Vivaldi on Linux
 

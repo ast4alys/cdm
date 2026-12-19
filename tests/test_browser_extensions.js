@@ -3,7 +3,17 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-async function verify(file, globalName, expectedBrowser) {
+function readManifest(directory) {
+  return JSON.parse(fs.readFileSync(path.join(directory, "manifest.json"), "utf8"));
+}
+
+function runBackground(directory, sandbox) {
+  const {background} = readManifest(directory);
+  for (const name of background.scripts ?? [background.service_worker])
+    vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), sandbox);
+}
+
+async function verify(directory, globalName, expectedBrowser) {
   let downloadListener;
   let actionListener;
   let headerListener;
@@ -150,19 +160,11 @@ async function verify(file, globalName, expectedBrowser) {
     },
     importScripts(...names) {
       for (const name of names)
-        vm.runInContext(fs.readFileSync(path.join(path.dirname(file), name), "utf8"), sandbox);
+        vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), sandbox);
     }
   };
   const sandbox = vm.createContext(context);
-  if (globalName === "browser")
-    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "filters.js"), "utf8"), sandbox);
-  if (globalName === "browser")
-    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "youtube_probe.js"), "utf8"), sandbox);
-  if (globalName === "browser")
-    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "youtube_sabr_capture.js"), "utf8"), sandbox);
-  if (globalName === "browser")
-    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "media_manifest.js"), "utf8"), sandbox);
-  vm.runInContext(fs.readFileSync(file, "utf8"), sandbox);
+  runBackground(directory, sandbox);
   assert.equal(vm.runInContext("typeof cdmLog", sandbox), "object");
   assert.equal(vm.runInContext("typeof cdmLog.debug", sandbox), "function");
   assert.equal(vm.runInContext("cdmLog._enabled", sandbox), false);
@@ -671,8 +673,7 @@ high.m3u8
 
 }
 
-async function verifyOptions(file, globalName) {
-  const directory = path.dirname(file);
+async function verifyOptions(directory, globalName) {
   const elements = {};
   for (const id of ["filters", "status", "save", "minSizeBytes", "extensionsAllow",
                     "extensionsDeny", "mimeAllow", "mimeDeny", "siteExclusions",
@@ -803,7 +804,7 @@ async function verifyOptions(file, globalName) {
     filters.normalize({mimeAllow: ["*/*"]})), "");
 }
 
-async function verifyEarlyInterception(file) {
+async function verifyEarlyInterception(directory) {
   let earlyListener, createdListener, nativeListener, actionListener;
   const order = [], offers = [], erased = [], restored = [];
   let cookieReads = 0, suggests = 0;
@@ -851,9 +852,9 @@ async function verifyEarlyInterception(file) {
     crypto: {randomUUID: () => "early-request"},
     importScripts(...names) {
       for (const name of names)
-        vm.runInContext(fs.readFileSync(path.join(path.dirname(file), name), "utf8"), sandbox);
+        vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), sandbox);
     }});
-  vm.runInContext(fs.readFileSync(file, "utf8"), sandbox);
+  runBackground(directory, sandbox);
   assert.equal(typeof earlyListener, "function");
   assert.equal(typeof createdListener, "function");
   await actionListener({url: "https://example.invalid/page"});
@@ -883,7 +884,7 @@ async function verifyEarlyInterception(file) {
   assert.equal(erased.length, 1, "a rejected offer must not erase the browser entry");
 }
 
-async function verifyWithUnavailableWebRequest(file, globalName) {
+async function verifyWithUnavailableWebRequest(directory, globalName) {
   let downloadListener;
   let permissionListener;
   let headerRegistrations = 0;
@@ -910,12 +911,9 @@ async function verifyWithUnavailableWebRequest(file, globalName) {
     crypto: {randomUUID() { return "optional-api-fixture"; }},
     importScripts(...names) {
       for (const name of names)
-        vm.runInContext(fs.readFileSync(path.join(path.dirname(file), name), "utf8"), sandbox);
+        vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), sandbox);
     }});
-  for (const dependency of globalName === "browser"
-      ? ["filters.js", "youtube_probe.js", "youtube_sabr_capture.js", "media_manifest.js"] : [])
-    vm.runInContext(fs.readFileSync(path.join(path.dirname(file), dependency), "utf8"), sandbox);
-  vm.runInContext(fs.readFileSync(file, "utf8"), sandbox);
+  runBackground(directory, sandbox);
   assert.equal(typeof downloadListener, "function",
     "automatic downloads must register when the webRequest API is unavailable");
   await downloadListener({id: 42, state: "in_progress",
@@ -933,7 +931,7 @@ async function verifyWithUnavailableWebRequest(file, globalName) {
   assert.equal(mediaRegistrations, 1);
 }
 
-async function verifyMediaOverlay(file, globalName) {
+async function verifyMediaOverlay(directory, globalName) {
   class Element {
     constructor(tag) {
       this.tagName = tag; this.children = []; this.listeners = {}; this.style = {};
@@ -968,7 +966,7 @@ async function verifyMediaOverlay(file, globalName) {
     setInterval(callback) { tick = callback; },
     console
   });
-  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "media_overlay.js"), "utf8"),
+  vm.runInContext(fs.readFileSync(path.join(directory, "media_overlay.js"), "utf8"),
     sandbox);
   assert.equal(root.children.length, 1,
     "playing video should initialize its control");
@@ -977,7 +975,7 @@ async function verifyMediaOverlay(file, globalName) {
   assert.equal(typeof tick, "function");
   assert.equal(root.children.length, 1);
   const host = root.children[0];
-  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "media_overlay.js"), "utf8"),
+  vm.runInContext(fs.readFileSync(path.join(directory, "media_overlay.js"), "utf8"),
     sandbox);
   await new Promise(setImmediate);
   assert.equal(root.children.length, 1, "recovery injection must not duplicate the control");
@@ -1024,8 +1022,8 @@ async function verifyMediaOverlay(file, globalName) {
   assert.equal(host.style.display, "none");
 }
 
-async function verifyYouTubeProbe(file) {
-  const script = path.join(path.dirname(file), "youtube_probe.js");
+async function verifyYouTubeProbe(directory) {
+  const script = path.join(directory, "youtube_probe.js");
   const response = {videoDetails: {videoId: "fixture123", title: "Fixture / video",
     isLive: false}, playabilityStatus: {status: "OK"}, streamingData: {formats: [
     {itag: 18, qualityLabel: "360p", mimeType: 'video/mp4; codecs="avc1, mp4a"',
@@ -1110,7 +1108,7 @@ async function verifyYouTubeProbe(file) {
   assert.equal(calls.length, 2, "page adaptive metadata must not wait for a network probe");
 }
 
-async function verifyYouTubeOverlay(file, globalName) {
+async function verifyYouTubeOverlay(directory, globalName) {
   class Element {
     constructor(tag) {
       this.tagName = tag; this.children = []; this.listeners = {}; this.style = {};
@@ -1145,7 +1143,7 @@ async function verifyYouTubeOverlay(file, globalName) {
     window: {addEventListener() {}}, setInterval(callback) { tick = callback; },
     Date: {now: () => now}, console
   });
-  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), "media_overlay.js"), "utf8"),
+  vm.runInContext(fs.readFileSync(path.join(directory, "media_overlay.js"), "utf8"),
     sandbox);
   await new Promise(setImmediate);
   const host = root.children[0];
@@ -1175,9 +1173,9 @@ async function verifyYouTubeOverlay(file, globalName) {
   assert.equal(button.textContent, "Offered to cdm");
 }
 
-for (const file of [process.argv[2], process.argv[3]]) {
-  const manifest = JSON.parse(fs.readFileSync(
-    path.join(path.dirname(file), "manifest.json"), "utf8"));
+const [chromiumDir, firefoxDir] = process.argv.slice(2);
+for (const directory of [chromiumDir, firefoxDir]) {
+  const manifest = readManifest(directory);
   assert(manifest.permissions.includes("activeTab"));
   assert(manifest.permissions.includes("contextMenus"));
   assert(manifest.permissions.includes("storage"));
@@ -1185,11 +1183,10 @@ for (const file of [process.argv[2], process.argv[3]]) {
   assert.equal(manifest.options_ui.page, "options.html");
   assert.equal(manifest.action.default_popup, "popup.html");
   for (const name of ["popup.html", "popup.js", "popup.css", "media_manifest.js"])
-    assert(fs.existsSync(path.join(path.dirname(file), name)), name);
-  assert(fs.existsSync(path.join(path.dirname(file), "options.html")));
-  assert(fs.readFileSync(path.join(path.dirname(file), "options.html"), "utf8")
+    assert(fs.existsSync(path.join(directory, name)), name);
+  assert(fs.readFileSync(path.join(directory, "options.html"), "utf8")
     .includes('id="verboseLogs"'));
-  assert(fs.readFileSync(path.join(path.dirname(file), "filters.js"), "utf8")
+  assert(fs.readFileSync(path.join(directory, "filters.js"), "utf8")
     .includes("globalThis.cdmLog"));
   assert(manifest.permissions.includes("webRequest"));
   assert.deepEqual(manifest.optional_permissions, ["cookies"]);
@@ -1199,17 +1196,17 @@ for (const file of [process.argv[2], process.argv[3]]) {
   }]);
 }
 Promise.all([
-  verify(process.argv[2], "chrome", "chromium"),
-  verify(process.argv[3], "browser", "firefox"),
-  verifyEarlyInterception(process.argv[2]),
-  verifyWithUnavailableWebRequest(process.argv[2], "chrome"),
-  verifyWithUnavailableWebRequest(process.argv[3], "browser"),
-  verifyOptions(process.argv[2], "chrome"),
-  verifyOptions(process.argv[3], "browser"),
-  verifyMediaOverlay(process.argv[2], "chrome"),
-  verifyMediaOverlay(process.argv[3], "browser"),
-  verifyYouTubeProbe(process.argv[2]),
-  verifyYouTubeProbe(process.argv[3]),
-  verifyYouTubeOverlay(process.argv[2], "chrome"),
-  verifyYouTubeOverlay(process.argv[3], "browser")
+  verify(chromiumDir, "chrome", "chromium"),
+  verify(firefoxDir, "browser", "firefox"),
+  verifyEarlyInterception(chromiumDir),
+  verifyWithUnavailableWebRequest(chromiumDir, "chrome"),
+  verifyWithUnavailableWebRequest(firefoxDir, "browser"),
+  verifyOptions(chromiumDir, "chrome"),
+  verifyOptions(firefoxDir, "browser"),
+  verifyMediaOverlay(chromiumDir, "chrome"),
+  verifyMediaOverlay(firefoxDir, "browser"),
+  verifyYouTubeProbe(chromiumDir),
+  verifyYouTubeProbe(firefoxDir),
+  verifyYouTubeOverlay(chromiumDir, "chrome"),
+  verifyYouTubeOverlay(firefoxDir, "browser")
 ]).catch(error => { console.error(error); process.exitCode = 1; });
