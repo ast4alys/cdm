@@ -19,8 +19,6 @@ BUNDLES = ("browser/cdm-chromium.zip", "browser/cdm-firefox.zip")
 RUST_NOTICES = "desktop-rust-licenses.txt"
 BUILD_FILES = (*PROGRAMS, *BUNDLES, RUST_NOTICES)
 MANIFEST = "desktop-stage.json"
-TRIPLET = "x64-windows"
-VCPKG_BIN = f"vcpkg_installed/{TRIPLET}/bin"
 MSVC_DLL = re.compile(r"(?:vcruntime|msvcp|msvcr|concrt|vccorlib)\d.*\.dll")
 
 
@@ -48,15 +46,17 @@ def digest(path):
 
 def vcpkg_triplet(build):
     cache = build / "CMakeCache.txt"
+    configured = {}
     if cache.is_file():
-        configured = re.search(
-            r"^VCPKG_INSTALLED_DIR:[^=\n]+=([^\n]+)$",
+        configured = dict(re.findall(
+            r"^(VCPKG_(?:INSTALLED_DIR|TARGET_TRIPLET)):[^=\n]+=([^\n]+)$",
             cache.read_text(encoding="utf-8"),
             re.MULTILINE,
-        )
-        if configured:
-            return build / configured[1] / TRIPLET
-    return build / "vcpkg_installed" / TRIPLET
+        ))
+    triplet = configured.get("VCPKG_TARGET_TRIPLET", "x64-windows")
+    if not re.fullmatch(r"[a-z0-9-]+", triplet):
+        raise ValueError(f"invalid vcpkg target triplet: {triplet}")
+    return build / configured.get("VCPKG_INSTALLED_DIR", "vcpkg_installed") / triplet
 
 
 def rust_notices(cargo):
@@ -104,8 +104,9 @@ def rust_notices(cargo):
 
 def record(build, cargo):
     hashes = {name: digest(build / name) for name in (*PROGRAMS, *BUNDLES)}
-    for path in sorted((vcpkg_triplet(build) / "bin").glob("*.dll")):
-        hashes[f"{VCPKG_BIN}/{path.name.lower()}"] = digest(path)
+    triplet = vcpkg_triplet(build)
+    for path in sorted((triplet / "bin").glob("*.dll")):
+        hashes[f"vcpkg_installed/{triplet.name}/bin/{path.name.lower()}"] = digest(path)
     with tempfile.TemporaryDirectory(prefix="desktop-manifest-", dir=build) as scratch:
         temporary = Path(scratch)
         notices = temporary / RUST_NOTICES
@@ -139,7 +140,7 @@ def copy_runtime_closure(payload, triplet, system, hashes):
             if not re.fullmatch(r"[a-z0-9_.+-]+\.dll", name):
                 raise ValueError(f"invalid DLL import {name!r} in {image.name}")
             resolved.add(name)
-            vcpkg_key = f"{VCPKG_BIN}/{name}"
+            vcpkg_key = f"vcpkg_installed/{triplet.name}/bin/{name}"
             if MSVC_DLL.fullmatch(name):
                 candidate = crt / name if crt else None
                 if not candidate or not candidate.is_file():
@@ -163,7 +164,7 @@ def copy_runtime_closure(payload, triplet, system, hashes):
             staged = payload / name
             shutil.copyfile(candidate, staged)
             if candidate.parent == vcpkg_bin and digest(staged) != hashes.get(vcpkg_key):
-                raise ValueError(f"build manifest mismatch: {name}; rebuild windows-x64-desktop")
+                raise ValueError(f"build manifest mismatch: {name}; rebuild the Windows desktop target")
             pending.append(staged)
 
 
@@ -229,7 +230,7 @@ def stage(build, destination):
         raise ValueError(f"stage directory must be empty: {destination}")
     receipt = build / MANIFEST
     if not receipt.is_file():
-        raise ValueError(f"required build manifest is missing: {receipt}; build windows-x64-desktop")
+        raise ValueError(f"required build manifest is missing: {receipt}; build the Windows desktop target")
     hashes = json.loads(receipt.read_text(encoding="utf-8"))
     if not isinstance(hashes, dict):
         raise ValueError(f"invalid desktop build manifest: {receipt}")
@@ -247,7 +248,7 @@ def stage(build, destination):
             target = work / RUST_NOTICES if name == RUST_NOTICES else payload / name
             shutil.copyfile(source, target)
             if digest(target) != hashes.get(name):
-                raise ValueError(f"build manifest mismatch: {name}; rebuild windows-x64-desktop")
+                raise ValueError(f"build manifest mismatch: {name}; rebuild the Windows desktop target")
         copy_runtime_closure(payload, triplet, system, hashes)
         copy_notices(triplet, payload, work / RUST_NOTICES)
         (work / "profile").mkdir()

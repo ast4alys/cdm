@@ -128,13 +128,20 @@ Stop at any failed build or packaging command before proceeding.
 
 ```powershell
 $packageBuild = "build-windows-package-$([guid]::NewGuid().ToString('n').Substring(0, 8))"
-cmake --preset windows-x64-desktop -B $packageBuild -DBUILD_TESTING=OFF -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=
+cmake --preset windows-x64-package -B $packageBuild -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=
 cmake --build $packageBuild --parallel
 .\packaging\windows\stage-desktop.ps1 -BuildDir $packageBuild -StageDir "$packageBuild\stage"
 .\packaging\windows\build-setup.ps1 -SourceDir "$packageBuild\stage" -Out "$packageBuild\setup"
 .\packaging\windows\check-setup.ps1 -Out "$packageBuild\setup"
 Get-ChildItem "$packageBuild\setup" -Filter '*-setup.exe'
 ```
+
+The `windows-x64-package` preset uses Release-only vcpkg dependencies. The
+desktop developer preset keeps the standard triplet with both build types.
+For app changes, reuse `$packageBuild` so CMake and Cargo can reuse build
+outputs, then stage into an empty directory. When changing only installer
+assets or WiX sources, rerun `build-setup.ps1` and `check-setup.ps1` against the
+existing stage from the same build.
 
 Use `cdm-<version>-windows-x86_64-setup.exe` for installer testing. The setup
 includes its MSI and cabinet. Build intermediates are under `setup\internal`.

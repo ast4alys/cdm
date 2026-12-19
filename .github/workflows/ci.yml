@@ -106,10 +106,10 @@ jobs:
           $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
           $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
           $testKey = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
-          cmake --preset windows-x64-desktop -DBUILD_TESTING=ON -DDOWNLOADMGR_RUST_GUI_PROFILE=dev `
+          cmake --preset windows-x64-package -B build-windows-x64 -DBUILD_TESTING=ON -DDOWNLOADMGR_RUST_GUI_PROFILE=dev `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
-          cmake --build --preset windows-x64-desktop
+          cmake --build build-windows-x64
 
       - name: Save Windows vcpkg packages
         if: steps.vcpkg.outputs.archives-hit != 'true'
@@ -125,9 +125,9 @@ jobs:
           . ./packaging/windows/enter-build-shell.ps1
           $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
           python -B tests/test_ipc_protocol_sync.py ./build-windows-x64/cdm-gui.exe
-          $suite = ctest --preset windows-x64-desktop --show-only=json-v1 | ConvertFrom-Json
+          $suite = ctest --test-dir build-windows-x64 --show-only=json-v1 | ConvertFrom-Json
           if ('test_windows_managed_updates' -notin $suite.tests.name) { throw 'Windows managed update test is missing.' }
-          ctest --preset windows-x64-desktop --output-on-failure
+          ctest --test-dir build-windows-x64 --output-on-failure --no-tests=error
           python -B tests/test_windows_stage_desktop.py
           python -B tests/test_windows_package_version.py
           $env:CDM_TEST_WINDOWS_BINARY = (Resolve-Path build-windows-x64/cdm.exe).Path

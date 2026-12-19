@@ -87,6 +87,18 @@
       "displayName": "Windows x64 desktop with native media remuxing",
       "inherits": "windows-x64-desktop",
       "binaryDir": "${sourceDir}/build-windows-x64-native-media"
+    },
+    {
+      "name": "windows-x64-package",
+      "displayName": "Windows x64 desktop with release-only dependencies",
+      "inherits": "windows-x64-desktop",
+      "binaryDir": "${sourceDir}/build-windows-x64-package",
+      "cacheVariables": {
+        "BUILD_TESTING": "OFF",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-release",
+        "VCPKG_HOST_TRIPLET": "x64-windows-release",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/packaging/windows/triplets"
+      }
     }
   ],
   "buildPresets": [
@@ -117,6 +129,10 @@
     {
       "name": "windows-x64-native-media",
       "configurePreset": "windows-x64-native-media"
+    },
+    {
+      "name": "windows-x64-package",
+      "configurePreset": "windows-x64-package"
     },
     {
       "name": "windows-x64-core-check",

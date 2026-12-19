@@ -131,6 +131,28 @@ class StageDesktopTest(unittest.TestCase):
             cache.unlink(missing_ok=True)
             moved.rename(self.triplet)
 
+    def test_stage_uses_configured_release_triplet(self):
+        dependency_root = self.root / "release dependencies"
+        dependency_root.mkdir()
+        moved = dependency_root / "x64-windows-release"
+        cache = self.build / "CMakeCache.txt"
+        receipt = self.receipt.read_text(encoding="utf-8")
+        self.triplet.rename(moved)
+        try:
+            cache.write_text(f"VCPKG_INSTALLED_DIR:PATH={dependency_root.as_posix()}\n"
+                             "VCPKG_TARGET_TRIPLET:STRING=x64-windows-release\n",
+                             encoding="utf-8")
+            self.receipt.write_text(receipt.replace("vcpkg_installed/x64-windows/",
+                                                    "vcpkg_installed/x64-windows-release/"),
+                                    encoding="utf-8")
+            stage = self.stage("release triplet stage")
+            self.assertTrue((stage / "fixture-leaf.dll").is_file())
+            self.assertTrue((stage / "licenses/vcpkg/fixture.txt").is_file())
+        finally:
+            cache.unlink(missing_ok=True)
+            self.receipt.write_text(receipt, encoding="utf-8")
+            moved.rename(self.triplet)
+
     def test_missing_inputs(self):
         for path in (self.build / PROGRAMS[0], self.build / BUNDLES[0],
                      self.triplet / "bin/fixture.dll", self.triplet / "bin/fixture-leaf.dll"):

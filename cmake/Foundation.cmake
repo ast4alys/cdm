@@ -129,7 +129,7 @@ if(WIN32)
         downloadmgr_enable_warnings(cdm_native_host)
         downloadmgr_enable_sanitizer(cdm_native_host)
 
-        if(TARGET cdm_gui AND VCPKG_TARGET_TRIPLET STREQUAL "x64-windows"
+        if(TARGET cdm_gui AND VCPKG_TARGET_TRIPLET MATCHES "^x64-windows(-release)?$"
                 AND CMAKE_BUILD_TYPE STREQUAL "Release")
             add_custom_target(cdm_desktop_stage_manifest ALL
                 COMMAND "${Python3_EXECUTABLE}" -B
