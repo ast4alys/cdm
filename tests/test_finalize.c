@@ -36,6 +36,33 @@ Test(finalize, unknown_size) {
   unlink(UNKNOWN_SIZE_FILE);
 }
 
+Test(finalize, publish_preserves_the_stage_when_destination_exists) {
+  char dir[] = "/tmp/cdm-http-finalize-XXXXXX";
+  cr_assert_not_null(mkdtemp(dir));
+  char partial[256], destination[256];
+  snprintf(partial, sizeof(partial), "%s/stage", dir);
+  snprintf(destination, sizeof(destination), "%s/output", dir);
+  cr_assert_eq(file_preallocate(partial, 4), 0);
+  cr_assert_eq(file_preallocate(destination, 10), 0);
+  FileHandle file = file_open_rw(partial);
+  cr_assert_neq(file, INVALID_FILE_HANDLE);
+  FileIdentity identity;
+  cr_assert(file_handle_identity(file, &identity));
+  cr_assert(file_handle_flush(file));
+  file_close(file);
+
+  cr_assert_neq(engine_publish_http(partial, destination, &identity, 4), 0);
+  cr_assert_eq(file_get_size(partial), 4);
+  cr_assert_eq(file_get_size(destination), 10);
+  cr_assert_eq(unlink(destination), 0);
+  cr_assert_eq(engine_publish_http(partial, destination, &identity, 4), 0);
+  cr_assert_eq(access(partial, F_OK), -1);
+  cr_assert_eq(file_download_owned_status(destination, &identity, NULL), 1);
+  cr_assert_eq(engine_publish_http(partial, destination, &identity, 4), 0);
+  unlink(destination);
+  rmdir(dir);
+}
+
 Test(finalize, quarantine_preserves_existing_name) {
   char dir[] = "/tmp/cdm-finalize-quarantine-XXXXXX";
   cr_assert_not_null(mkdtemp(dir));

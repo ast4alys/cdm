@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Opu Hossain
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "file_io.h"
 #include "../utils/log.h"
 
@@ -31,11 +34,33 @@ char *file_read_bounded(const char *path, size_t limit) {
   return file_read_bounded_sized(path, limit, &length);
 }
 
+bool file_download_partial_path(const char *dest, uint32_t id, char *out,
+                                size_t capacity) {
+  const char *leaf = strrchr(dest, '/');
+#ifdef _WIN32
+  const char *backslash = strrchr(dest, '\\');
+  if (backslash && (!leaf || backslash > leaf))
+    leaf = backslash;
+#endif
+  int prefix = leaf ? (int)(leaf + 1 - dest) : 0;
+  int written = snprintf(out, capacity, "%.*s.cdm-%u.cdm.part", prefix, dest, id);
+  if (written > 0 && (size_t)written < capacity &&
+#ifdef _WIN32
+      _stricmp(out, dest) == 0)
+#else
+      strcmp(out, dest) == 0)
+#endif
+    written = snprintf(out, capacity, "%.*s.cdm-%u-transfer.cdm.part",
+                       prefix, dest, id);
+  return written > 0 && (size_t)written < capacity;
+}
+
 /* POSIX implementation */
 #ifndef _WIN32
 
 #include <fcntl.h>
 #include <libgen.h>
+#include <limits.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -82,23 +107,11 @@ int file_preallocate(const char *path, uint64_t total_size) {
     return (errno == EEXIST) ? -2 : -1;
   }
 
-  if (total_size == 0) {
+  if (!file_handle_preallocate(fd, total_size)) {
+    int error = errno;
     close(fd);
-    LOG_DEBUG("created empty file '%s'", path);
-    return 0;
-  }
-
-  /* Extend to total_size - 1, then write a zero byte to set the length. */
-  if (lseek(fd, (off_t)(total_size - 1), SEEK_SET) == (off_t)-1) {
-    LOG_ERROR("lseek('%s', %llu) failed: %s", path,
-              (unsigned long long)(total_size - 1), strerror(errno));
-    close(fd);
-    return -1;
-  }
-  char zero = '\0';
-  if (write(fd, &zero, 1) != 1) {
-    LOG_ERROR("write('%s') failed: %s", path, strerror(errno));
-    close(fd);
+    unlink(path);
+    errno = error;
     return -1;
   }
   close(fd);
@@ -107,13 +120,13 @@ int file_preallocate(const char *path, uint64_t total_size) {
 }
 
 int file_preallocate_reserved(const char *path, uint64_t total_size) {
-  int fd = open(path, O_WRONLY | O_NOFOLLOW);
+  int fd = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0)
     return -1;
   struct stat st;
   int rc = -1;
   if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 &&
-      ftruncate(fd, (off_t)total_size) == 0)
+      file_handle_preallocate(fd, total_size))
     rc = 0;
   close(fd);
   return rc;
@@ -143,7 +156,8 @@ int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset) {
   }
   const unsigned char *bytes = buf;
   while (n) {
-    ssize_t written = pwrite(fd, bytes, n, (off_t)offset);
+    size_t requested = n > SSIZE_MAX ? SSIZE_MAX : n;
+    ssize_t written = pwrite(fd, bytes, requested, (off_t)offset);
     if (written < 0 && errno == EINTR)
       continue;
     if (written <= 0) {
@@ -184,7 +198,103 @@ bool file_handle_size(FileHandle file, uint64_t *size) {
 
 bool file_handle_resize(FileHandle file, uint64_t size) {
   off_t length = (off_t)size;
-  return length >= 0 && (uint64_t)length == size && ftruncate(file, length) == 0;
+  if (length < 0 || (uint64_t)length != size) {
+    errno = EOVERFLOW;
+    return false;
+  }
+  int result;
+  do {
+    result = ftruncate(file, length);
+  } while (result < 0 && errno == EINTR);
+  return result == 0;
+}
+
+bool file_handle_preallocate(FileHandle file, uint64_t size) {
+  if (!size)
+    return true;
+  off_t length = (off_t)size;
+  if (length <= 0 || (uint64_t)length != size) {
+    errno = EOVERFLOW;
+    return false;
+  }
+  int error;
+  do {
+    error = posix_fallocate(file, 0, length);
+  } while (error == EINTR);
+  if (!error)
+    return true;
+  /* glibc's emulation can report EBADF on a write-only descriptor. The
+   * checked resize still rejects a descriptor that cannot be written. */
+  if (error == EOPNOTSUPP || error == ENOSYS || error == EINVAL || error == EBADF) {
+    uint64_t existing;
+    return file_handle_size(file, &existing) &&
+           (existing >= size || file_handle_resize(file, size));
+  }
+  errno = error;
+  return false;
+}
+
+uint64_t file_handle_allocated_size(FileHandle file) {
+  struct stat st;
+  return fstat(file, &st) == 0 && st.st_blocks > 0
+             ? (uint64_t)st.st_blocks * 512 : 0;
+}
+
+int file_download_owned_status(const char *path, const FileIdentity *identity,
+                               uint64_t *size) {
+  struct stat st;
+  if (lstat(path, &st) != 0)
+    return errno == ENOENT ? 0 : -1;
+  if (!identity || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      identity->device != (uint64_t)st.st_dev ||
+      identity->inode != (uint64_t)st.st_ino) {
+    errno = ESTALE;
+    return -1;
+  }
+  if (size)
+    *size = (uint64_t)st.st_size;
+  return 1;
+}
+
+int file_download_remove_owned(const char *path, const FileIdentity *identity) {
+  return file_download_owned_status(path, identity, NULL) == 1 ? unlink(path) : -1;
+}
+
+int file_download_move_owned(const char *from, const char *to,
+                             const FileIdentity *identity) {
+  const char *source = strrchr(from, '/');
+  const char *target = strrchr(to, '/');
+  size_t source_prefix = source ? (size_t)(source + 1 - from) : 0;
+  size_t target_prefix = target ? (size_t)(target + 1 - to) : 0;
+  if (source_prefix != target_prefix || strncmp(from, to, source_prefix) != 0) {
+    errno = EXDEV;
+    return -1;
+  }
+  char parent[1024];
+  int length = snprintf(parent, sizeof(parent), "%s", to);
+  if (length < 0 || (size_t)length >= sizeof(parent))
+    return -1;
+  int directory = open(dirname(parent), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (directory < 0)
+    return -1;
+  struct stat st;
+  int result = fstatat(directory, from + source_prefix, &st, AT_SYMLINK_NOFOLLOW);
+  if (result == 0) {
+    if (S_ISREG(st.st_mode) && identity->device == (uint64_t)st.st_dev &&
+        identity->inode == (uint64_t)st.st_ino) {
+      result = renameat2(directory, from + source_prefix, directory,
+                         to + target_prefix, RENAME_NOREPLACE);
+    } else {
+      errno = ESTALE;
+      result = -1;
+    }
+  }
+  if (result == 0 && !file_handle_flush(directory))
+    result = -1;
+  int error = errno;
+  close(directory);
+  errno = error;
+  return result;
 }
 
 FILE *file_open_scratch(const char *destination) {

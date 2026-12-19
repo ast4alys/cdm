@@ -57,7 +57,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
                 return
             body = TAIL_BODY
         if self.path == "/oversized-etag.bin":
-            if header and not header.endswith("-"):
+            if header and not header.endswith("-") and tag == TAG:
                 server.oversized.set()
                 etag = '"' + ('Z' * 300) + '"'
             elif server.oversized.is_set():
@@ -85,6 +85,13 @@ class Origin(http.server.BaseHTTPRequestHandler):
             if first_rate_failure:
                 self.retry_after(503)
                 return
+        if self.path == "/unknown-length.bin":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if self.send_body(f"{len(body):x}\r\n".encode()) and self.send_body(body):
+                self.send_body(b"\r\n0\r\n\r\n")
+            return
         if (self.path in ("/unsegmented.bin", "/slow.bin", "/queued-gate.bin",
                          "/cap-cancel.bin", "/cap-small.bin") or not header or
                 (self.path == "/bounded-ignored.bin" and not header.endswith("-"))):
@@ -137,11 +144,6 @@ class Origin(http.server.BaseHTTPRequestHandler):
                 with server.rate_lock:
                     server.socket_bytes += len(block)
             return
-        if self.path == "/rate.bin":
-            if last:
-                server.rate_recovered.set()
-            else:
-                server.rate_recovered.wait(0.75)
         if self.path == "/withheld-tail.bin":
             if not last:
                 server.tail_prefix_sent.wait(3)
@@ -428,10 +430,8 @@ def check_http(cdm, root, env, origin, output, database, only=None):
             elif name == "bounded-ignored.bin":
                 assert any(request[1] is None for request in origin.requests), origin.requests
             elif name == "rate.bin":
-                assert origin.requests[1][1] == "bytes=0-", origin.requests
+                assert origin.requests[1][:3] == ("GET", "bytes=0-", None), origin.requests
                 assert origin.requests[1][3] - first[3] >= 0.95, origin.requests
-                assert any(request[2] == TAG for request in origin.requests[2:]), origin.requests
-                assert origin.rate_recovered.is_set()
             elif name == "rate-segmented.bin":
                 admitted = [request[3] - origin.rate_at for request in origin.requests[1:]]
                 assert not any(0.15 < delay < 0.95 for delay in admitted), origin.requests
@@ -456,10 +456,22 @@ def check_crash(cdm, root, env, origin, output, config, database, redirect=False
     origin.release.clear()
     origin.hold = True
     name = "redirect.bin" if redirect else "crash.bin"
+    destination = output / name
     with daemon_for(cdm, root, env, crash=True) as daemon:
         job = add(cdm, env, origin, output, name, checksum=not redirect)
-        wait_for(lambda: coverage(database, job), "no periodic SQLite checkpoint")
+        saved = wait_for(lambda: coverage(database, job), "no periodic SQLite checkpoint")
         assert job_state(database, job) in ("ACTIVE", "QUEUED")
+        if not redirect:
+            partial = output / f".cdm-{job}.cdm.part"
+            assert partial.exists() and not destination.exists(), list(output.iterdir())
+            stat = partial.stat()
+            assert stat.st_size == len(BODY)
+            if os.name == "nt":
+                assert not stat.st_file_attributes & 0x200  # FILE_ATTRIBUTE_SPARSE_FILE
+            with partial.open("rb") as stream:
+                for start, length in saved:
+                    stream.seek(start)
+                    assert stream.read(length) == BODY[start:start + length]
         daemon.kill()
         daemon.wait(timeout=5)
     saved = coverage(database, job)
@@ -472,7 +484,6 @@ def check_crash(cdm, root, env, origin, output, config, database, redirect=False
     with daemon_for(cdm, root, env):
         wait_for(lambda: job_state(database, job) == "DONE",
                  f"{name} did not recover after a crash")
-        destination = output / name
         if redirect:
             assert destination.read_bytes() == REPLACEMENT, origin.requests
             assert any(request[1] == "bytes=0-" and request[2] is None
@@ -480,6 +491,8 @@ def check_crash(cdm, root, env, origin, output, config, database, redirect=False
             return
 
         assert destination.read_bytes() == BODY
+        assert not partial.exists()
+        assert os.path.samestat(stat, destination.stat()), "publication changed the file identity"
         next_byte = 0
         gaps = []
         for start, length in saved:
@@ -491,6 +504,29 @@ def check_crash(cdm, root, env, origin, output, config, database, redirect=False
         assert [request[1] for request in origin.requests] == gaps, origin.requests
         assert len(gaps) > 1 and all(request[2] == TAG for request in origin.requests)
         assert len({request[4] for request in origin.requests}) == 1, origin.requests
+
+
+def check_publication_recovery(cdm, root, env, origin, output, database):
+    destination = output / "unknown-length.bin"
+    with daemon_for(cdm, root, env):
+        job = add(cdm, env, origin, output, destination.name)
+        wait_for(lambda: job_state(database, job) == "DONE", "chunked job did not finish")
+    assert destination.read_bytes() == BODY
+    original = destination.stat()
+    partial = output / f".cdm-{job}.cdm.part"
+    assert not partial.exists()
+
+    # Simulate a process stop after verification, on either side of the rename.
+    for before_rename in (True, False):
+        if before_rename:
+            destination.rename(partial)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE downloads SET status='ACTIVE' WHERE id=?", (job,))
+        origin.requests.clear()
+        with daemon_for(cdm, root, env):
+            wait_for(lambda: job_state(database, job) == "DONE", "publication was not recovered")
+        assert not partial.exists() and os.path.samestat(original, destination.stat())
+        assert destination.read_bytes() == BODY and not origin.requests
 
 
 def main(cdm, only=None):
@@ -510,7 +546,6 @@ def main(cdm, only=None):
         origin.oversized = threading.Event()
         origin.tail_prefix_sent = threading.Event()
         origin.rate_lock = threading.Lock()
-        origin.rate_recovered = threading.Event()
         origin.cooldown_started = threading.Event()
         origin.cooldown_requests = []
         origin.rate_at = None
@@ -534,6 +569,12 @@ def main(cdm, only=None):
         if only == "reservation":
             check_replaced_reservation(cdm, root, env, origin, output, database)
             return
+        if only == "crash":
+            check_crash(cdm, root, env, origin, output, config, database)
+            return
+        if only == "publication":
+            check_publication_recovery(cdm, root, env, origin, output, database)
+            return
         check_http(cdm, root, env, origin, output, database, only)
         if only:
             return
@@ -546,6 +587,7 @@ def main(cdm, only=None):
         check_crash(cdm, root, env, origin, output, config, database)
         config.write_text(settings, encoding="utf-8")
         check_crash(cdm, root, env, origin, output, config, database, redirect=True)
+        check_publication_recovery(cdm, root, env, origin, output, database)
 
 
 if __name__ == "__main__":

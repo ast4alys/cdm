@@ -106,21 +106,13 @@ static int download_thread_fn(void *arg) {
 
   if (canceled && rc != -6) {
     LOG_INFO("Download %u canceled", dl->id);
-#ifdef _WIN32
     int removed = queue_manager_remove_owned_output(dl);
     if (removed != 0)
       LOG_WARN("Could not remove owned output for download %u", dl->id);
-#endif
     queue_manager_clear_resume_state(dl->id);
     db_delete_chunks(dl->id);
-#ifdef _WIN32
     if (removed == 0)
       db_update_total_size(dl->id, 0);
-#else
-    db_update_total_size(dl->id, 0);
-    if (dl->dest_path[0] != '\0')
-      unlink(dl->dest_path);
-#endif
     db_update_status(dl->id, "CANCELED");
     queue_manager_update_status(dl->id, DOWNLOAD_CANCELED);
     ipc_broadcast_status(dl->id, "Canceled", 0.0f);

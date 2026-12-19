@@ -5,9 +5,7 @@
 #define CORE_QUEUE_MANAGER_H
 
 #include "download_record.h"
-#ifdef _WIN32
 #include "../platform/file_io.h"
-#endif
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -107,10 +105,11 @@ typedef struct Download {
   DownloadChunk chunks[QM_MAX_CHUNKS];
   int chunk_count;
   bool reserved_file;
-#ifdef _WIN32
+  enum { HTTP_OUTPUT_DIRECT, HTTP_OUTPUT_STAGED, HTTP_OUTPUT_READY } http_output;
   bool has_file_identity;
-  bool media_pending_scan; // queue mutex; committed media can resume without browser context
   FileIdentity file_identity;
+#ifdef _WIN32
+  bool media_pending_scan; // queue mutex; committed media can resume without browser context
 #endif
   bool schedule_paused; // queue mutex; persisted so only scheduled pauses resume
   _Atomic bool auto_filename; // daemon may replace URL-derived name after probe
@@ -167,10 +166,8 @@ void queue_manager_seed_next_id(uint32_t min_next_id);
 
 /** Remove a download from the queue (thread‑safe). */
 void queue_manager_remove(uint32_t id);
-#ifdef _WIN32
 /* Caller owns the download or has stopped it and prevents another worker. */
 int queue_manager_remove_owned_output(Download *download);
-#endif
 /* Caller holds queue_manager_get_mutex(). Removes only a non-ACTIVE entry and
  * leaves its destination file untouched. Returns true if an entry was freed. */
 bool queue_manager_forget_locked(uint32_t id);

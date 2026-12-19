@@ -24,15 +24,11 @@ static bool validator_scenario;
 static int hls_result = -1;
 static const uint64_t fallback_size = 4ULL * 1024ULL * 1024ULL;
 
-static void fill_file(const char *path, char value, uint64_t length) {
-  int fd = open(path, O_WRONLY);
-  cr_assert_geq(fd, 0);
+static void fill_file(FileHandle file, char value, uint64_t length) {
   char block[4096];
   memset(block, value, sizeof(block));
   for (uint64_t offset = 0; offset < length; offset += sizeof(block))
-    cr_assert_eq(pwrite(fd, block, sizeof(block), (off_t)offset),
-                 (ssize_t)sizeof(block));
-  close(fd);
+    cr_assert_eq(file_pwrite(file, block, sizeof(block), offset), 0);
 }
 
 /* Keep this coordinator unit test isolated from the real HLS/curl backend.
@@ -87,14 +83,15 @@ int __wrap_http_download_run(Download *d, const RequestContext *request,
   int result = prepare(d, &info, &file);
   if (result != 0)
     return result;
-  file_close(file);
   if (fallback_scenario && ++fallback_call == 1) {
-    fill_file(d->dest_path, 'B', 4096);
+    fill_file(file, 'B', 4096);
+    file_close(file);
     atomic_store(&d->bytes_downloaded, 4096);
     return -1;
   }
   if (fallback_scenario)
-    fill_file(d->dest_path, 'Z', fallback_size);
+    fill_file(file, 'Z', fallback_size);
+  file_close(file);
   atomic_store(&d->bytes_downloaded, info.total_size);
   return 0;
 }
@@ -296,7 +293,10 @@ Test(engine_runner, failed_unvalidated_stream_restarts_with_a_reset_output) {
   cr_assert_eq(d.chunk_count, 0);
   DbChunkRow chunks[QM_MAX_CHUNKS];
   cr_assert_eq(db_load_chunks(d.id, chunks, QM_MAX_CHUNKS), 0);
-  cr_assert_eq(access(d.dest_path, F_OK), 0);
+  char partial[sizeof(d.dest_path)];
+  cr_assert(file_download_partial_path(d.dest_path, d.id, partial, sizeof(partial)));
+  cr_assert_eq(access(partial, F_OK), 0);
+  cr_assert_neq(access(d.dest_path, F_OK), 0);
 
   cr_assert_eq(engine_run_download(&d), 0);
   cr_assert_eq(fallback_call, 2);
@@ -343,13 +343,15 @@ Test(engine_runner, retains_the_output_when_checkpoint_delete_fails) {
   int result = engine_run_download(&d);
   DbChunkRow saved;
   int rows = db_load_chunks(d.id, &saved, 1);
-  FILE *stream = fopen(output, "rb");
+  char partial[sizeof(d.dest_path)];
+  cr_assert(file_download_partial_path(output, d.id, partial, sizeof(partial)));
+  FILE *stream = fopen(partial, "rb");
   cr_assert_not_null(stream);
   char bytes[9] = {0};
   size_t length = fread(bytes, 1, 8, stream);
   fclose(stream);
   db_close();
-  unlink(output);
+  unlink(partial);
   unlink(db_path);
   cr_assert_eq(result, -1);
   cr_assert_eq(rows, 1);

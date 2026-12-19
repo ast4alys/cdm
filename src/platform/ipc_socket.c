@@ -928,7 +928,8 @@ static uint32_t reserve_download(const char *url, const char *dest,
   char unique_dest[IPC_MAX_PATH_LEN];
   uint32_t id = 0;
   for (unsigned int attempt = 0; attempt < 1000000; attempt++) {
-    if (!path_make_unique(dest, unique_dest, sizeof(unique_dest)))
+    if (!path_make_unique_available(dest, NULL, unique_dest, sizeof(unique_dest),
+                                    db_destination_exists))
       break;
 #ifdef _WIN32
     if ((opts->media_kind == DOWNLOAD_MEDIA_HLS || opts->media_kind == DOWNLOAD_MEDIA_DASH ||
@@ -2025,21 +2026,13 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
         break;
       }
       Download *download = queue_manager_find_by_id(id);
-#ifdef _WIN32
       int removed = download ? queue_manager_remove_owned_output(download) : -1;
       if (removed != 0)
         LOG_WARN("Could not remove owned output for download %u", id);
-#endif
       queue_manager_clear_resume_state(id);
       db_delete_chunks(id);
-#ifdef _WIN32
       if (removed == 0)
         db_update_total_size(id, 0);
-#else
-      db_update_total_size(id, 0);
-      if (download && download->dest_path[0] != '\0')
-        file_remove(download->dest_path);
-#endif
       db_update_status(id, "CANCELED");
       ipc_broadcast_status(id, "Canceled", 0.0f);
     }

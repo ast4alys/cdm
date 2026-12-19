@@ -278,8 +278,41 @@ void queue_manager_seed_next_id(uint32_t min_next_id) {
   dm_mutex_unlock(&g_mutex);
 }
 
-#ifdef _WIN32
+static int remove_http_output(Download *download) {
+  FileIdentity identity;
+  if (download->has_file_identity) {
+    identity = download->file_identity;
+  } else {
+#ifndef _WIN32
+    if (db_get_posix_output(download->id, &identity) != 1)
+      return -1;
+#else
+    return -1;
+#endif
+  }
+  char partial[sizeof(download->dest_path)];
+  if (!file_download_partial_path(download->dest_path, download->id,
+                                  partial, sizeof(partial)))
+    return -1;
+  const char *path = partial;
+  int status = file_download_owned_status(path, &identity, NULL);
+  if (status == 0) {
+    path = download->dest_path;
+    status = file_download_owned_status(path, &identity, NULL);
+  }
+  if (status < 0 || (status == 1 && file_download_remove_owned(path, &identity) != 0) ||
+      (download->id && db_set_http_output(download->id, HTTP_OUTPUT_DIRECT) != 0))
+    return -1;
+  download->http_output = HTTP_OUTPUT_DIRECT;
+  download->reserved_file = false;
+  download->has_file_identity = false;
+  return 0;
+}
+
 int queue_manager_remove_owned_output(Download *download) {
+  if (download->http_output != HTTP_OUTPUT_DIRECT)
+    return remove_http_output(download);
+#ifdef _WIN32
   if (!download->has_file_identity)
     return 0;
   if (download->media_kind == DOWNLOAD_MEDIA_HLS ||
@@ -326,8 +359,14 @@ int queue_manager_remove_owned_output(Download *download) {
     return -1;
   download->media_pending_scan = false;
   return 0;
-}
+#else
+  if (download->media_kind == DOWNLOAD_MEDIA_NONE && !download->reserved_file &&
+      !download->chunk_count)
+    return 0;
+  return !download->dest_path[0] || unlink(download->dest_path) == 0 ||
+                 errno == ENOENT ? 0 : -1;
 #endif
+}
 
 void queue_manager_remove(uint32_t id) {
   ensure_mutex();
@@ -344,12 +383,7 @@ void queue_manager_remove(uint32_t id) {
         return;
       }
       *prev_ptr = cur->next;
-#ifdef _WIN32
       (void)queue_manager_remove_owned_output(cur);
-#else
-      if (cur->dest_path[0] != '\0')
-        unlink(cur->dest_path);
-#endif
       free_download(cur);
       break;
     }

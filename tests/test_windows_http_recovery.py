@@ -7,6 +7,7 @@ from ctypes import wintypes as W
 from datetime import datetime, timedelta
 import hashlib
 import msvcrt
+import os
 from pathlib import Path
 import sqlite3
 import struct
@@ -155,6 +156,13 @@ def check_restart(executable, env, root, output, database, server, origin):
         pause_partial(executable, env, job, server)
 
     checkpoint = chunks(database, job)
+    partial = output / f".cdm-{job}.cdm.part"
+    original = partial.stat()
+    assert original.st_size == len(SEGMENTED) and not (output / "segmented.bin").exists()
+    with partial.open("rb") as stream:
+        for first, _, done in checkpoint:
+            stream.seek(first)
+            assert stream.read(done) == SEGMENTED[first:first + done]
     expected = {last + 1 for _, last, done in checkpoint if done and last + 1 < len(SEGMENTED)}
     assert expected, checkpoint
     assert len({request[0] for request, _ in server.requests if request}) == 4
@@ -169,6 +177,7 @@ def check_restart(executable, env, root, output, database, server, origin):
                             if request and tag == ETAG}, server.requests
         assert hashlib.sha256((output / "segmented.bin").read_bytes()).digest() == \
             hashlib.sha256(SEGMENTED).digest()
+        assert not partial.exists() and os.path.samestat(original, (output / "segmented.bin").stat())
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT id, status FROM downloads").fetchall() == [(int(job), "DONE")]
     print(f"Restart resume: SHA-256 {hashlib.sha256(SEGMENTED).hexdigest()}, "
@@ -267,8 +276,9 @@ def check_seeded_resume(executable, env, root, output, database, server, origin)
         command(executable, env, "cli", "resume", jobs[1])
         wait_for_state(executable, env, jobs[1], "DONE")
         assert (output / names[1]).read_bytes() == SEGMENTED
-        assert any(request and request[0] == 0 for request, _ in server.requests)
-        assert all(validator is None for _, validator in server.requests)
+        first, validator = server.requests[0]
+        assert first and first[0] == 0 and validator is None, server.requests
+        assert all(validator == ETAG for _, validator in server.requests[1:]), server.requests
 
         configure_origin(server)
         command(executable, env, "cli", "resume", jobs[2])
@@ -317,8 +327,9 @@ def check_disk_full(executable, env, root, output, database, server, origin):
             assert db.execute("SELECT status,last_error FROM downloads WHERE id=?",
                               (job,)).fetchone() == ("ERROR", "Insufficient disk space")
         assert not chunks(database, job), "non-Range offsets cannot be resumed"
+        assert not (output / f"disk-{stage}.bin").exists()
         if stage == "WRITE":
-            with (output / f"disk-{stage}.bin").open("rb") as partial:
+            with (output / f".cdm-{job}.cdm.part").open("rb") as partial:
                 assert partial.read(4096) == SEGMENTED[:4096]
 
 

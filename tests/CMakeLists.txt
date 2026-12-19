@@ -51,6 +51,8 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
             -Wl,--wrap=dash_run_download
             -Wl,--wrap=hls_discard_state
             -Wl,--wrap=dash_discard_state)
+    elseif(TEST_NAME STREQUAL test_file_io)
+        target_link_options(${TEST_NAME} PRIVATE -Wl,--wrap=posix_fallocate -Wl,--wrap=pwrite)
     elseif(TEST_NAME STREQUAL test_tray AND DOWNLOADMGR_ENABLE_TRAY
            AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
            AND TRAY_GIO_FOUND AND TRAY_MENU_FOUND)

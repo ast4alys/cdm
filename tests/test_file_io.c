@@ -1,5 +1,6 @@
 #include "../src/platform/file_io.h"
 #include <criterion/criterion.h>
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -9,6 +10,27 @@
 #define ZERO_FILE "/tmp/test_file_io_zero.tmp"
 
 TestSuite(file_io);
+
+static int allocation_error;
+static unsigned write_faults;
+int __real_posix_fallocate(int fd, off_t offset, off_t size);
+int __wrap_posix_fallocate(int fd, off_t offset, off_t size) {
+  return allocation_error ? allocation_error : __real_posix_fallocate(fd, offset, size);
+}
+
+ssize_t __real_pwrite(int fd, const void *data, size_t size, off_t offset);
+ssize_t __wrap_pwrite(int fd, const void *data, size_t size, off_t offset) {
+  if (write_faults == 2) {
+    write_faults--;
+    errno = EINTR;
+    return -1;
+  }
+  if (write_faults == 1) {
+    write_faults--;
+    size /= 2;
+  }
+  return __real_pwrite(fd, data, size, offset);
+}
 
 Test(file_io, preallocate_and_pwrite) {
   unlink(PREALLOC_FILE);
@@ -67,6 +89,37 @@ Test(file_io, ensure_directory_creates_missing_parents) {
 
 #include "../src/platform/thread.h"
 #include <stdlib.h>
+
+Test(file_io, unsupported_allocation_still_extends_file) {
+  char path[] = "/tmp/cdm-fallocate-XXXXXX";
+  FileHandle file = mkstemp(path);
+  cr_assert_geq(file, 0);
+  allocation_error = EOPNOTSUPP;
+  cr_assert(file_handle_preallocate(file, 1024 * 1024));
+  cr_assert_eq(file_get_size(path), 1024 * 1024);
+  allocation_error = ENOSPC;
+  cr_assert(!file_handle_preallocate(file, 2 * 1024 * 1024));
+  cr_assert_eq(errno, ENOSPC);
+  cr_assert_eq(file_get_size(path), 1024 * 1024);
+  file_close(file);
+  unlink(path);
+}
+
+Test(file_io, positional_write_retries_interruption_and_short_write) {
+  char path[] = "/tmp/cdm-pwrite-XXXXXX";
+  FileHandle file = mkstemp(path);
+  cr_assert_geq(file, 0);
+  const char expected[] = "positional bytes";
+  const off_t offset = 1234;
+  write_faults = 2;
+  cr_assert_eq(file_pwrite(file, expected, sizeof(expected), offset), 0);
+  char actual[sizeof(expected)];
+  cr_assert_eq(pread(file, actual, sizeof(actual), offset), sizeof(actual));
+  cr_assert_eq(memcmp(actual, expected, sizeof(actual)), 0);
+  cr_assert_eq(lseek(file, 0, SEEK_CUR), 0);
+  file_close(file);
+  unlink(path);
+}
 
 typedef struct {
   FileHandle file;

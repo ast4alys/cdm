@@ -120,6 +120,7 @@ int db_update_site_error(uint32_t id, const char *redacted_error);
 int db_update_media_output(uint32_t id, const char *path, uint64_t size);
 int db_update_resolved_destination(uint32_t id, const char *dest_path);
 bool db_destination_exists(const char *dest_path);
+int db_set_http_output(uint32_t id, int state);
 int db_update_status(uint32_t id, const char *status);
 #ifndef _WIN32
 int db_set_posix_output(uint32_t id, const FileIdentity *identity);

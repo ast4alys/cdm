@@ -160,7 +160,7 @@ int db_init(const char *db_path) {
                                           "site_format_id", "site_format_has_audio", "site_grab_public",
                                           "windows_file_identity", "windows_companion_identity",
                                           "http_resume_fingerprint", "posix_file_identity",
-                                          "http_strong_date"};
+                                          "http_strong_date", "http_output"};
   static const char *migration_types[] = {"TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "INTEGER DEFAULT 0", "INTEGER DEFAULT 0",
@@ -182,7 +182,8 @@ int db_init(const char *db_path) {
                                           "BLOB CHECK(windows_companion_identity IS NULL OR length(windows_companion_identity)=24)",
                                           "TEXT NOT NULL DEFAULT ''",
                                           "BLOB CHECK(posix_file_identity IS NULL OR length(posix_file_identity)=16)",
-                                          "INTEGER NOT NULL DEFAULT 0 CHECK(http_strong_date IN (0,1))"};
+                                          "INTEGER NOT NULL DEFAULT 0 CHECK(http_strong_date IN (0,1))",
+                                          "INTEGER NOT NULL DEFAULT 0 CHECK(http_output BETWEEN 0 AND 2)"};
 
   char *migration_error = NULL;
   /* SQLite requires a NULL default when adding REFERENCES with FK checks
@@ -307,7 +308,7 @@ int db_init(const char *db_path) {
       NULL, NULL, &migration_error) != SQLITE_OK)
     goto action_migration_failed;
 
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 17; COMMIT;", NULL, NULL,
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 18; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -1221,7 +1222,11 @@ bool db_destination_exists(const char *dest_path) {
   if (!db_ready() || !dest_path)
     return false;
 
-  const char *sql = "SELECT 1 FROM downloads WHERE dest_path = ? LIMIT 1";
+  const char *sql = "SELECT 1 FROM downloads WHERE dest_path = ? "
+#ifdef _WIN32
+                    "COLLATE NOCASE "
+#endif
+                    "AND http_output != 0 AND status NOT IN ('DONE','CANCELED') LIMIT 1";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
     return false;
@@ -1229,6 +1234,22 @@ bool db_destination_exists(const char *dest_path) {
   bool exists = sqlite3_step(stmt) == SQLITE_ROW;
   sqlite3_finalize(stmt);
   return exists;
+}
+
+int db_set_http_output(uint32_t id, int state) {
+  sqlite3_stmt *stmt = NULL;
+  const char *sql = state == HTTP_OUTPUT_DIRECT
+      ? "UPDATE downloads SET http_output=?1, reserved_file=0, "
+        "posix_file_identity=NULL, windows_file_identity=NULL WHERE id=?2"
+      : "UPDATE downloads SET http_output=?1 WHERE id=?2";
+  if (!db_ready() || sqlite3_prepare_v2(g_db, sql,
+        -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = sqlite3_bind_int(stmt, 1, state) == SQLITE_OK &&
+            sqlite3_bind_int64(stmt, 2, id) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
 }
 
 int db_update_status(uint32_t id, const char *status) {
@@ -1803,7 +1824,7 @@ int db_restore_queue(void) {
                     "requires_browser_context, media_kind, site_grab, last_error, "
                     "site_format_id, site_format_has_audio, site_grab_public, windows_file_identity, "
                     "EXISTS(SELECT 1 FROM windows_media_publications p WHERE p.download_id=downloads.id "
-                    "AND p.primary_id=downloads.windows_file_identity) "
+                    "AND p.primary_id=downloads.windows_file_identity), http_output "
                     "FROM downloads WHERE status != 'DONE'";
 
   sqlite3_stmt *stmt = NULL;
@@ -1836,6 +1857,7 @@ int db_restore_queue(void) {
       strcpy(d->site_format_id, site_format_id);
     d->site_format_has_audio = sqlite3_column_int(stmt, 25) != 0;
     d->site_grab_public = sqlite3_column_int(stmt, 26) != 0;
+    d->http_output = sqlite3_column_int(stmt, 29);
 #ifdef _WIN32
     d->media_pending_scan = sqlite3_column_int(stmt, 28) != 0;
     if (sqlite3_column_type(stmt, 27) == SQLITE_BLOB &&

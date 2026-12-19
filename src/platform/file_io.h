@@ -39,7 +39,6 @@ int file_download_resize_owned(const char *path, uint64_t size,
                                const FileIdentity *identity);
 int file_download_reset_owned(const char *path, uint64_t size,
                               const FileIdentity *identity);
-int file_download_remove_owned(const char *path, const FileIdentity *identity);
 bool file_download_flush(FileHandle file);
 bool file_download_handle_size(FileHandle file, uint64_t *size);
 bool file_download_disk_full(void);
@@ -67,6 +66,16 @@ typedef struct {
 bool file_handle_identity(FileHandle file, FileIdentity *identity);
 #endif
 
+/* 1 for the expected file, 0 for a missing path, -1 for other failures. */
+int file_download_owned_status(const char *path, const FileIdentity *identity,
+                               uint64_t *size);
+int file_download_remove_owned(const char *path, const FileIdentity *identity);
+/* Same-directory atomic rename that refuses to replace a destination. */
+int file_download_move_owned(const char *from, const char *to,
+                             const FileIdentity *identity);
+bool file_download_partial_path(const char *dest, uint32_t id, char *out,
+                                size_t capacity);
+
 /**
  * Open an existing file for writing.
  *
@@ -77,14 +86,16 @@ FileHandle file_open_rw(const char *path);
 /**
  * Write `n` bytes from `buf` at the exact byte `offset`.
  *
- * Atomic on both POSIX (pwrite) and Windows (WriteFile + OVERLAPPED).
- *
- * @return 0 on success, -1 on partial write or error.
+ * Returns 0 after writing the entire buffer, or -1 on error. A failed write
+ * may leave a partial result that callers must not checkpoint.
  */
 int file_pwrite(FileHandle fd, const void *buf, size_t n, uint64_t offset);
 bool file_handle_flush(FileHandle file);
 bool file_handle_size(FileHandle file, uint64_t *size);
 bool file_handle_resize(FileHandle file, uint64_t size);
+/* Extend the file, reserving storage where supported. */
+bool file_handle_preallocate(FileHandle file, uint64_t size);
+uint64_t file_handle_allocated_size(FileHandle file);
 
 /* Private scratch beside a download destination, or in the temp directory
  * when destination is NULL. Closing the stream removes its backing file. */

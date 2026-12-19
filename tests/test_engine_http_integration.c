@@ -288,7 +288,7 @@ static void check_validator_resume(int mode) {
                sizeof(first_half));
   fclose(file);
 
-  Download d = {.id = 41, .total_size = 64, .chunk_count = 1};
+  Download d = {.id = 41 + mode, .total_size = 64, .chunk_count = 1};
   snprintf(d.url, sizeof(d.url), "http://127.0.0.1:%d/file", g_server_port);
   snprintf(d.dest_path, sizeof(d.dest_path), "%s", g_download_path);
   strcpy(d.etag, "\"old\"");

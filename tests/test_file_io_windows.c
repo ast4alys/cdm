@@ -251,6 +251,13 @@ int main(void) {
   CHECK(!file_path_exists(invalid_path));
   CHECK(file_preallocate(invalid_path, INT64_MAX) == -1);
   CHECK(!file_path_exists(invalid_path));
+  CHECK(file_preallocate(invalid_path, 0) == 0);
+  output = file_open_rw(invalid_path);
+  CHECK(output != INVALID_FILE_HANDLE);
+  CHECK(file_handle_preallocate(output, 1024 * 1024));
+  CHECK(file_handle_allocated_size(output) >= 1024 * 1024);
+  CHECK(file_get_size(invalid_path) == 1024 * 1024);
+  file_close(output);
   output = file_open_rw(path);
   CHECK(output != INVALID_FILE_HANDLE);
   Write writes[] = {{output, boundary - 1, 'A'}, {output, boundary + 7, 'B'}};
@@ -273,6 +280,16 @@ int main(void) {
   CHECK(reader && read_marker(reader, boundary - 1, 'A') &&
         read_marker(reader, boundary, 'A') && read_marker(reader, boundary + 7, 'B') &&
         read_marker(reader, boundary + 8, 'B') && read_marker(reader, 7, 0));
+  fclose(reader);
+  reader = NULL;
+  output = file_open_rw(path);
+  CHECK(output != INVALID_FILE_HANDLE && file_handle_resize(output, 0));
+  CHECK(file_handle_preallocate(output, 1024 * 1024));
+  CHECK(file_handle_allocated_size(output) >= 1024 * 1024);
+  attributes = GetFileAttributesW(file);
+  CHECK(attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_SPARSE_FILE));
+  file_close(output);
+  output = INVALID_FILE_HANDLE;
   CHECK(test_destination_policy(root) == 0);
 
 cleanup:

@@ -46,7 +46,8 @@ static int reserve_auto_destination(struct Download *d, const char *requested,
   if (!cdm_path_download_destination_allowed(requested))
     return 0; /* Keep the URL-derived name if the server's name is unusable. */
   for (unsigned int attempt = 0; attempt < 1000000; ++attempt) {
-    if (!path_make_unique_except(requested, d->dest_path, resolved, size))
+    if (!path_make_unique_available(requested, d->dest_path, resolved, size,
+                                    db_destination_exists))
       return -1;
     if (!d->reserved_file || strcmp(resolved, d->dest_path) == 0)
       return 0;
@@ -91,8 +92,8 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
 #else
         bool linked = !d->reserved_file;
         for (int attempt = 0; attempt < 1000000; attempt++) {
-          if (!path_make_unique_except(requested, d->reserved_file ? old_path : NULL,
-                                       resolved, sizeof(resolved)))
+          if (!path_make_unique_available(requested, d->reserved_file ? old_path : NULL,
+                                          resolved, sizeof(resolved), db_destination_exists))
             return -1;
           if (!d->reserved_file)
             break;
@@ -150,12 +151,8 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
 }
 
 static void remove_partial_file(struct Download *d) {
-#ifdef _WIN32
   if (queue_manager_remove_owned_output(d) != 0)
     LOG_WARN("Could not remove owned output for download %u", d->id);
-#else
-  unlink(d->dest_path);
-#endif
 }
 
 static bool checkpoint_saved(const Download *d, int result) {
@@ -192,32 +189,10 @@ static int clear_resume_state(struct Download *d, bool also_delete_file) {
   return checkpoint_saved(d, saved) ? 0 : -1;
 }
 
-#ifdef _WIN32
 static void report_disk_full(struct Download *d) {
   queue_manager_set_site_error(d->id, "Insufficient disk space");
   LOG_WARN("Insufficient disk space for download %u", d->id);
 }
-
-static int allocate_owned_output(struct Download *d, uint64_t size) {
-  if (!d->has_file_identity) {
-    int result = file_download_reserve(d->dest_path, 0, &d->file_identity);
-    if (result != 0)
-      return result;
-    if (db_set_owned_output(d->id, d->dest_path, &d->file_identity) != 0) {
-      (void)file_download_remove_owned(d->dest_path, &d->file_identity);
-      return -1;
-    }
-    d->reserved_file = true;
-    d->has_file_identity = true;
-  }
-  int result = file_download_reset_owned(d->dest_path, size, &d->file_identity);
-  if (result != 0 && GetLastError() == ERROR_FILE_INVALID)
-    return -2;
-  if (result != 0 && file_download_disk_full())
-    report_disk_full(d);
-  return result;
-}
-#endif
 
 typedef struct {
   struct Download *download;
@@ -364,15 +339,6 @@ static int scan_published_outputs(struct Download *d) {
   return -6;
 }
 
-static int finalize_download(struct Download *d, uint64_t size,
-                             const char *sha256) {
-#ifdef _WIN32
-  return engine_finalize_owned(d->dest_path, size, sha256, &d->file_identity);
-#else
-  return engine_finalize(d->dest_path, size, sha256);
-#endif
-}
-
 #ifdef _WIN32
 static int recover_media_outputs(struct Download *d, bool *handled) {
   DbOwnedMedia output;
@@ -408,73 +374,149 @@ static int recover_media_outputs(struct Download *d, bool *handled) {
 #endif
 
 #ifndef _WIN32
-static int verify_posix_output(const Download *d, FileHandle file, bool created) {
+static int verify_posix_output(Download *d, FileHandle file, bool created) {
   FileIdentity actual, saved;
   if (!file_handle_identity(file, &actual))
     return -1;
   int found = !created && d->id ? db_get_posix_output(d->id, &saved) : 0;
   if (found < 0)
     return -1;
-  if (found > 0)
-    return saved.inode == actual.inode && saved.device == actual.device ? 0 : -3;
+  if (found > 0 && (saved.inode != actual.inode || saved.device != actual.device))
+    return -3;
   uint64_t size;
   if (!file_handle_size(file, &size))
     return -1;
   /* Existing installations lack the identity. Only accept an empty
    * reservation or a file with a plausible legacy transfer checkpoint. */
-  if (size && (!d->chunk_count || size > d->total_size))
+  if (!found && size && (!d->chunk_count || size > d->total_size))
     return -3;
-  return d->id ? db_set_posix_output(d->id, &actual) : 0;
+  if (!found && d->id && db_set_posix_output(d->id, &actual) != 0)
+    return -1;
+  d->file_identity = actual;
+  d->has_file_identity = true;
+  return 0;
 }
 #endif
 
-static int prepare_http_output(Download *d, const FileInfo *info, FileHandle *out) {
-  if (resolve_auto_filename(d, info) != 0)
+static bool load_http_identity(const Download *d, FileIdentity *identity) {
+  if (d->has_file_identity) {
+    *identity = d->file_identity;
+    return true;
+  }
+#ifndef _WIN32
+  return db_get_posix_output(d->id, identity) == 1;
+#else
+  return false;
+#endif
+}
+
+static bool set_http_output(Download *d, int state) {
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  bool saved = checkpoint_saved(d, db_set_http_output(d->id, state));
+  if (saved)
+    d->http_output = state;
+  dm_mutex_unlock(mutex);
+  return saved;
+}
+
+static FileHandle open_http_file(const char *path, const FileIdentity *identity) {
+#ifdef _WIN32
+  return file_download_open_owned(path, identity);
+#else
+  FileHandle file = file_open_rw(path);
+  FileIdentity actual;
+  if (file != INVALID_FILE_HANDLE &&
+      (!file_handle_identity(file, &actual) || actual.device != identity->device ||
+       actual.inode != identity->inode)) {
+    file_close(file);
+    return INVALID_FILE_HANDLE;
+  }
+  return file;
+#endif
+}
+
+static int stage_http_output(Download *d, char *partial, FileIdentity *identity) {
+  if (!file_download_partial_path(d->dest_path, d->id, partial, sizeof(d->dest_path)))
     return -1;
 
+  if (d->http_output == HTTP_OUTPUT_DIRECT) {
 #ifdef _WIN32
-  DiskSpace disk;
-  uint64_t existing = 0;
-  if (d->has_file_identity &&
-      !file_download_size_owned(d->dest_path, &d->file_identity, &existing))
-    return -3;
-  if (!existing && info->total_size && diskspace_get(d->dest_path, &disk) &&
-      disk.free_bytes < info->total_size) {
-    report_disk_full(d);
-    return -1;
-  }
-  if (!checkpoint_saved(d, db_delete_chunks(d->id)))
-    return -1;
-  int allocation = allocate_owned_output(d, info->total_size);
-  if (allocation != 0)
-    return allocation == -2 ? -3 : -1;
-  FileHandle file = file_download_open_owned(d->dest_path, &d->file_identity);
-#else
-  bool created = !(d->reserved_file || d->chunk_count > 0) ||
-                 !file_path_exists(d->dest_path);
-  if (created) {
-    int allocation = file_preallocate(d->dest_path, 0);
-    if (allocation != 0)
-      return allocation == -2 ? -3 : -1;
-  }
-  FileHandle file = file_open_rw(d->dest_path);
-  if (file != INVALID_FILE_HANDLE) {
-    int verified = verify_posix_output(d, file, created);
-    if (created && verified == 0) {
-      dm_mutex_t *mutex = queue_manager_get_mutex();
-      dm_mutex_lock(mutex);
+    if (!d->has_file_identity) {
+      int result = file_download_reserve(d->dest_path, 0, &d->file_identity);
+      if (result != 0)
+        return result == -2 ? -3 : -1;
+      if (db_set_owned_output(d->id, d->dest_path, &d->file_identity) != 0) {
+        (void)file_download_remove_owned(d->dest_path, &d->file_identity);
+        return -1;
+      }
+      d->has_file_identity = true;
       d->reserved_file = true;
-      dm_mutex_unlock(mutex);
     }
-    if (verified != 0 || !checkpoint_saved(d, db_delete_chunks(d->id)) ||
-        !file_handle_resize(file, 0) || !file_handle_resize(file, info->total_size)) {
-      file_close(file);
-      return verified ? verified : -1;
+#else
+    bool created = !d->chunk_count &&
+                   (!d->reserved_file || !file_path_exists(d->dest_path));
+    if (created) {
+      int result = file_preallocate(d->dest_path, 0);
+      if (result != 0)
+        return result == -2 ? -3 : -1;
     }
-  }
+    FileHandle reservation = file_open_rw(d->dest_path);
+    if (reservation == INVALID_FILE_HANDLE)
+      return -4;
+    int verified = verify_posix_output(d, reservation, created);
+    file_close(reservation);
+    if (verified != 0)
+      return verified;
+    d->reserved_file = true;
 #endif
-  if (file == INVALID_FILE_HANDLE)
+    /* Persist the identity and intent before moving the queue reservation. */
+    if (!set_http_output(d, HTTP_OUTPUT_STAGED))
+      return -1;
+  }
+
+  if (!load_http_identity(d, identity))
+    return -4;
+  int status = file_download_owned_status(partial, identity, NULL);
+  if (status < 0)
+    return -3;
+  if (!status && file_download_move_owned(d->dest_path, partial, identity) != 0)
+    return -3;
+  return 0;
+}
+
+static int prepare_http_output(Download *d, const FileInfo *info, FileHandle *out) {
+  if (d->http_output == HTTP_OUTPUT_DIRECT && resolve_auto_filename(d, info) != 0)
     return -1;
+
+  char partial[sizeof(d->dest_path)];
+  FileIdentity identity;
+  int staged = stage_http_output(d, partial, &identity);
+  if (staged != 0)
+    return staged;
+
+  FileHandle file = open_http_file(partial, &identity);
+  if (file == INVALID_FILE_HANDLE)
+    return -4;
+  if (!checkpoint_saved(d, db_delete_chunks(d->id)) || !file_handle_resize(file, 0)) {
+    file_close(file);
+    return -1;
+  }
+
+  DiskSpace disk;
+  bool disk_full = info->total_size && diskspace_get(partial, &disk) &&
+                   disk.free_bytes < info->total_size;
+  if (disk_full || !file_handle_preallocate(file, info->total_size)) {
+#ifdef _WIN32
+    disk_full |= file_download_disk_full();
+#else
+    disk_full |= errno == ENOSPC || errno == EDQUOT;
+#endif
+    file_close(file);
+    if (disk_full)
+      report_disk_full(d);
+    return -1;
+  }
   if (!checkpoint_saved(d, db_update_total_size(d->id, info->total_size)) ||
       (d->id && db_update_http_validators(d->id, info->etag, info->last_modified,
                                             info->strong_last_modified) != 0)) {
@@ -503,21 +545,15 @@ static int open_http_resume(Download *d, FileHandle *file, ByteInterval **comple
       !http_download_validator(d->etag, d->last_modified,
                                !d->etag[0] && db_http_has_strong_date(d->id))[0])
     return 0;
-#ifdef _WIN32
-  *file = file_download_open_owned(d->dest_path, &d->file_identity);
-#else
-  *file = file_open_rw(d->dest_path);
-#endif
+  char partial[sizeof(d->dest_path)];
+  FileIdentity identity;
+  int staged = stage_http_output(d, partial, &identity);
+  if (staged != 0)
+    return staged;
+  *file = open_http_file(partial, &identity);
   if (*file == INVALID_FILE_HANDLE)
     return -4;
-#ifndef _WIN32
-  int verified = verify_posix_output(d, *file, false);
-  if (verified != 0) {
-    file_close(*file);
-    *file = INVALID_FILE_HANDLE;
-    return verified;
-  }
-#endif
+
   uint64_t size;
   int loaded = file_handle_size(*file, &size) &&
 #ifdef _WIN32
@@ -532,14 +568,17 @@ static int open_http_resume(Download *d, FileHandle *file, ByteInterval **comple
     uint64_t received = 0;
     for (size_t i = 0; i < *count; i++)
       received += (*complete)[i].end - (*complete)[i].start;
+    uint64_t allocated = file_handle_allocated_size(*file);
+    uint64_t available = allocated > received ? allocated : received;
     DiskSpace disk;
-    if (d->total_size > received && diskspace_get(d->dest_path, &disk) &&
-        disk.free_bytes < d->total_size - received) {
+    if (d->total_size > available && diskspace_get(partial, &disk) &&
+        disk.free_bytes < d->total_size - available) {
       report_disk_full(d);
       loaded = -1;
     }
 #else
-    if (size != d->total_size && !file_handle_resize(*file, d->total_size))
+    if ((size != d->total_size || file_handle_allocated_size(*file) < d->total_size) &&
+        !file_handle_preallocate(*file, d->total_size))
       loaded = -1;
     else if (!d->reserved_file) {
       dm_mutex_t *mutex = queue_manager_get_mutex();
@@ -559,6 +598,18 @@ static int open_http_resume(Download *d, FileHandle *file, ByteInterval **comple
   return loaded < 0 ? -1 : 0;
 }
 
+static int publish_http_output(Download *d) {
+  char partial[sizeof(d->dest_path)];
+  FileIdentity identity;
+  if (!load_http_identity(d, &identity) ||
+      !file_download_partial_path(d->dest_path, d->id, partial, sizeof(partial)))
+    return -4;
+  if (engine_publish_http(partial, d->dest_path, &identity, d->total_size) != 0)
+    return -3;
+  LOG_INFO("Transfer finished: %s", d->dest_path);
+  return scan_published_outputs(d);
+}
+
 static int engine_run_download_impl(struct Download *d) {
   atomic_store(&d->finishing, false);
   const RequestOptions *request = d->request;
@@ -573,6 +624,10 @@ static int engine_run_download_impl(struct Download *d) {
       return result;
   }
 #endif
+  if (d->http_output == HTTP_OUTPUT_READY) {
+    atomic_store(&d->finishing, true);
+    return publish_http_output(d);
+  }
   if (d->requires_browser_context && (!request || !request->browser_context))
     return -5;
 #ifdef CDM_WINDOWS_LIFECYCLE
@@ -583,7 +638,7 @@ static int engine_run_download_impl(struct Download *d) {
     return -4;
   }
   uint64_t current_size = 0;
-  if (d->has_file_identity &&
+  if (d->http_output == HTTP_OUTPUT_DIRECT && d->has_file_identity &&
       !file_download_size_owned(d->dest_path, &d->file_identity, &current_size)) {
     bool missing = GetLastError() == ERROR_FILE_NOT_FOUND;
     queue_manager_set_site_error(d->id, missing ? "Partial file is missing"
@@ -607,7 +662,7 @@ static int engine_run_download_impl(struct Download *d) {
   }
 
 #ifndef CDM_WINDOWS_LIFECYCLE
-  if (d->chunk_count > 0 && access(d->dest_path, F_OK) != 0 &&
+  if (d->http_output == HTTP_OUTPUT_DIRECT && d->chunk_count > 0 && access(d->dest_path, F_OK) != 0 &&
       errno == ENOENT) {
     LOG_ERROR("Resume file for download %u is missing: %s", d->id,
               d->dest_path);
@@ -665,12 +720,19 @@ static int engine_run_download_impl(struct Download *d) {
   }
 
   atomic_store(&d->finishing, true);
-  if (finalize_download(d, expected, request ? request->expected_sha256 : NULL) != 0) {
+  char partial[sizeof(d->dest_path)];
+  FileIdentity identity;
+  if (!load_http_identity(d, &identity) ||
+      !file_download_partial_path(d->dest_path, d->id, partial, sizeof(partial)))
+    return -4;
+  if (engine_verify_http(partial, &identity, expected,
+                         request ? request->expected_sha256 : NULL) != 0) {
     clear_resume_state(d, true);
     return -2;
   }
-  LOG_INFO("Transfer finished: %s", d->dest_path);
-  return scan_published_outputs(d);
+  if (!set_http_output(d, HTTP_OUTPUT_READY))
+    return -1;
+  return publish_http_output(d);
 }
 
 int engine_run_download(struct Download *d) {
