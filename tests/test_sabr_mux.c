@@ -2,6 +2,9 @@
 #include "../src/engine/muxer.h"
 #include "../src/engine/youtube_transfer.h"
 #include "../src/platform/file_io.h"
+#include "../src/platform/ipc_protocol.h"
+#include "../src/platform/paths.h"
+#include "../src/utils/path.h"
 
 #include <libavformat/avformat.h>
 #include <stdlib.h>
@@ -100,16 +103,24 @@ int main(void) {
   unsigned char ump[8192];
   size_t size = make_track(ump, "video.mp4", 3, 160);
   size += make_track(ump + size, "audio.m4a", 4, 140);
-  CHECK(file_preallocate("video.part", 0) == 0);
-  CHECK(file_preallocate("audio.part", 0) == 0);
-  YoutubeTrackState video = {.file = file_open_rw("video.part"), .itag = 160};
-  YoutubeTrackState audio = {.file = file_open_rw("audio.part"), .itag = 140};
+  char root[IPC_MAX_PATH_LEN] = ".";
+#ifdef _WIN32
+  CHECK(cdm_path_windows_download_root(root, sizeof(root)));
+#endif
+  char video_path[IPC_MAX_PATH_LEN], audio_path[IPC_MAX_PATH_LEN];
+  CHECK(path_join(root, "video.part", video_path, sizeof(video_path)));
+  CHECK(path_join(root, "audio.part", audio_path, sizeof(audio_path)));
+  CHECK(file_preallocate(video_path, 0) == 0);
+  CHECK(file_preallocate(audio_path, 0) == 0);
+  YoutubeTrackState video = {.file = file_open_rw(video_path), .itag = 160};
+  YoutubeTrackState audio = {.file = file_open_rw(audio_path), .itag = 140};
+  CHECK(video.file != INVALID_FILE_HANDLE && audio.file != INVALID_FILE_HANDLE);
   CHECK(youtube_process_ump(ump, size, "fixture1234", &video, &audio));
   CHECK(video.initialized && video.has_segment && video.last_segment == 1);
   CHECK(audio.initialized && audio.has_segment && audio.last_segment == 1);
   file_close(video.file);
   file_close(audio.file);
-  FILE *v = fopen("video.part", "rb"), *a = fopen("audio.part", "rb");
+  FILE *v = file_fopen(video_path, "rb"), *a = file_fopen(audio_path, "rb");
   FILE *captions = fopen("captions.vtt", "rb"), *out = fopen("result.mkv", "w+b");
   CHECK(v && a && captions && out);
   MuxerInput inputs[] = {{.file = v}, {.file = a},
