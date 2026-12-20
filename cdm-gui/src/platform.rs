@@ -354,6 +354,8 @@ fn spawn(opener: &str, target: &str) -> bool {
         .is_ok()
 }
 
+pub(crate) const FIT_BROWSER_OFFER_WINDOW: bool = cfg!(windows);
+
 /// Tell the native host that the GPUI native window exists. The descriptor is
 /// intentionally inherited only for this one-byte handshake.
 #[cfg(unix)]

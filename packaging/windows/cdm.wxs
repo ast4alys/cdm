@@ -29,6 +29,10 @@
       <RegistrySearch Id="RegisteredStartMenu" Root="HKCU" Key="Software\cdm\Installer"
                       Name="StartMenuFolder" Type="raw" />
     </Property>
+    <Property Id="CDM_REGISTERED_DESKTOP_SHORTCUT" Secure="yes">
+      <RegistrySearch Id="RegisteredDesktopShortcut" Root="HKCU" Key="Software\cdm\Installer"
+                      Name="DesktopShortcut" Type="raw" />
+    </Property>
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <MediaTemplate EmbedCab="yes" />
     <SetProperty Id="CdmInstallFolder" Action="CdmUseRegisteredDirectory" Value="[CDM_REGISTERED_DIR]"

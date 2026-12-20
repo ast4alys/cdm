@@ -185,6 +185,13 @@ def write_payload(source, files, target):
         ],
     }
     final_removal = 'Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE'
+    # A legacy component client can also prevent RemoveShortcuts from removing
+    # the installed desktop link. Use the same final-uninstall component as the payload.
+    wix_element(fragment, "SetProperty", Id="CdmDesktopRemovalDir", Value="[DesktopFolder]",
+                After="InstallValidate", Sequence="execute",
+                Condition=final_removal + ' AND CDM_REGISTERED_DESKTOP_SHORTCUT = "#1"')
+    wix_element(cleanup, "RemoveFile", Id="CdmRemoveDesktopShortcut",
+                Property="CdmDesktopRemovalDir", Name="cdm.lnk", On="uninstall")
     for index, (folder, names) in enumerate((cleanup_files | user_state).items()):
         condition = final_removal
         if folder in user_state:

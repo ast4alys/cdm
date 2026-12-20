@@ -47,7 +47,9 @@ class WindowsPackageVersionTest(unittest.TestCase):
                 self.assertEqual(removals[name]["Condition"],
                                  final_removal + ' AND CDM_REMOVE_USER_DATA = "1"')
             self.assertEqual(removals["cdm.exe"]["Condition"], final_removal)
-            self.assertNotIn("cdm.lnk", removals, "MSI shortcut components own shortcut removal")
+            self.assertEqual(removals["cdm.lnk"]["Value"], "[DesktopFolder]")
+            self.assertEqual(removals["cdm.lnk"]["Condition"],
+                             final_removal + ' AND CDM_REGISTERED_DESKTOP_SHORTCUT = "#1"')
 
     def encode(self, version, channel, rc=1):
         with tempfile.TemporaryDirectory() as directory:
