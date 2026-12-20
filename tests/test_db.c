@@ -312,6 +312,13 @@ Test(db, version_four_fixture_migrates_to_named_queues) {
   cr_assert_eq(sqlite3_column_int(statement, 0), 1);
   sqlite3_finalize(statement);
   cr_assert_eq(sqlite3_prepare_v2(reader,
+      "SELECT strict_stream, stream_layout FROM downloads WHERE id=77", -1,
+      &statement, NULL), SQLITE_OK);
+  cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 0);
+  cr_assert_str_eq((const char *)sqlite3_column_text(statement, 1), "");
+  sqlite3_finalize(statement);
+  cr_assert_eq(sqlite3_prepare_v2(reader,
       "SELECT name FROM queues WHERE id=1", -1, &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
   cr_assert_str_eq((const char *)sqlite3_column_text(statement, 0), "Default");
@@ -319,7 +326,7 @@ Test(db, version_four_fixture_migrates_to_named_queues) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 18);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 19);
   sqlite3_finalize(statement);
   cr_assert_eq(sqlite3_prepare_v2(reader,
       "SELECT name,extensions,default_dir FROM categories WHERE id=1",
@@ -419,7 +426,7 @@ Test(db, version_five_migrates_and_categories_round_trip) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 18);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 19);
   sqlite3_finalize(statement);
   sqlite3_close(reader);
   db_close();
@@ -454,7 +461,7 @@ Test(db, legacy_schema_migrates_transactionally) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 18);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 19);
   sqlite3_finalize(statement);
 
   cr_assert_eq(sqlite3_prepare_v2(
@@ -515,6 +522,32 @@ Test(db, automatic_filename_mode_survives_restart) {
   cr_assert(!atomic_load(&download->auto_filename));
   cr_assert_str_eq(download->dest_path, resolved_path);
   queue_manager_remove(81);
+  db_close();
+  unlink(path);
+}
+
+Test(db, version_nineteen_restores_saved_stream_layout) {
+  char path[] = "/tmp/cdm-stream-db-XXXXXX";
+  int fd = mkstemp(path);
+  cr_assert_geq(fd, 0);
+  close(fd);
+  db_close();
+  cr_assert_eq(db_init(path), 0);
+
+  RequestOptions options = {.media_kind = DOWNLOAD_MEDIA_HLS, .strict_stream = true};
+  memset(options.stream_layout, 'a', sizeof(options.stream_layout) - 1);
+  cr_assert_eq(db_insert_reserved_download(82, "https://example.invalid/file.m3u8",
+                                           "/tmp/cdm-stream.mp4", &options), 0);
+  db_close();
+  cr_assert_eq(db_init(path), 0);
+  cr_assert_eq(db_restore_queue(), 0);
+  Download *download = queue_manager_find_by_id(82);
+  cr_assert_not_null(download);
+  cr_assert(download->strict_stream);
+  cr_assert_eq(download->media_kind, DOWNLOAD_MEDIA_HLS);
+  cr_assert_str_eq(download->stream_layout, options.stream_layout);
+
+  queue_manager_remove(82);
   db_close();
   unlink(path);
 }

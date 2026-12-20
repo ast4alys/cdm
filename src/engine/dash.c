@@ -534,6 +534,15 @@ static bool fill_track(Parse *p, xmlNode **levels, const char *base,
     return fail(p, DASH_UNSUPPORTED, "no supported segment scheme");
   xmlNode **nodes = schemes[selected];
   size_t count = counts[selected];
+  track->uses_template = selected == TEMPLATE;
+  if (selected != BASE) {
+    for (size_t i = 0; i < count; i++) {
+      track->external_index |= xmlHasProp(nodes[i], (const xmlChar *)"index") != NULL ||
+                               xmlHasProp(nodes[i], (const xmlChar *)"indexRange") != NULL;
+      for (xmlNode *node = nodes[i]->children; node; node = node->next)
+        track->external_index |= named(node, "RepresentationIndex");
+    }
+  }
   char *delta = inherited(nodes, count, "eptDelta");
   bool shifted = delta && strcmp(delta, "0");
   xmlFree(delta);
@@ -720,6 +729,18 @@ static bool catalog_entry(Parse *p, xmlNode *set, xmlNode *rep,
   }
   entry->adaptation_ordinal = adaptation_ordinal;
   entry->representation_ordinal = representation_ordinal;
+  for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+    for (xmlNode *role = nodes[i]->children; role; role = role->next) {
+      if (!named(role, "Role"))
+        continue;
+      char *scheme = property(role, "schemeIdUri"), *value = property(role, "value");
+      if (scheme && !strcmp(scheme, "urn:mpeg:dash:role:2011") && value &&
+          (!strcmp(value, "main") || !strcmp(value, "default")))
+        entry->main_audio = true;
+      xmlFree(scheme);
+      xmlFree(value);
+    }
+  }
   return catalog_string(p, nodes, 2, "codecs", entry->codecs,
                         sizeof(entry->codecs)) &&
          catalog_string(p, nodes, 2, "lang", entry->language,
@@ -743,9 +764,10 @@ void dash_manifest_free(DashManifest *m) {
   free(m->subtitle.segments);
   memset(m, 0, sizeof(*m));
 }
-DashResult dash_parse_selected(const char *text, size_t length,
-                               const char *base, const char *selection,
-                      DashManifest *out, char *error, size_t error_size) {
+static DashResult parse_manifest(const char *text, size_t length,
+                                 const char *base, const char *selection,
+                                 bool catalog_only, DashManifest *out,
+                                 char *error, size_t error_size) {
   Parse p = {DASH_OK, NULL};
   DashSelection requested = {0};
   DashManifest m = {0};
@@ -919,6 +941,8 @@ DashResult dash_parse_selected(const char *text, size_t length,
         }
       adaptation_ordinal++;
     }
+  if (catalog_only)
+    goto done;
   if (requested.has_video && !video_ordinal_found) {
     fail(&p, DASH_INVALID, "unknown DASH video selection ID");
     goto done;
@@ -1007,6 +1031,12 @@ done:
   return p.result;
 }
 
+DashResult dash_parse_selected(const char *text, size_t length, const char *base,
+                               const char *selection, DashManifest *out,
+                               char *error, size_t error_size) {
+  return parse_manifest(text, length, base, selection, false, out, error, error_size);
+}
+
 DashResult dash_parse(const char *text, size_t length, const char *base,
                       DashManifest *out, char *error, size_t error_size) {
   return dash_parse_selected(text, length, base, NULL, out, error, error_size);
@@ -1018,6 +1048,7 @@ DashResult dash_parse(const char *text, size_t length, const char *base,
 #include "../core/queue_manager.h"
 #include "../persistence/db.h"
 #include "media_remux.h"
+#include "../platform/curl_stream.h"
 #include "../platform/thread.h"
 #include "../utils/config.h"
 #include "../utils/log.h"
@@ -1106,22 +1137,16 @@ static bool selected_fingerprint(const char root[65], const char *selection,
   return true;
 }
 
-static int download_track(Download *d, const DashTrack *track, const char *path,
-                          const char *fingerprint, uint64_t *bytes,
-                          bool last_track
-#ifdef _WIN32
-                          , MediaStage *stage
-#endif
-                          ) {
+static bool asset_playlist(const DashTrack *track, HlsPlaylist *out) {
   HlsPlaylist p = {.end_list = true, .segment_count = track->segment_count};
   p.segments = calloc(p.segment_count, sizeof(*p.segments));
   if (!p.segments)
-    return -1;
+    return false;
   if (track->initialization_url[0]) {
     p.maps = calloc(1, sizeof(*p.maps));
     if (!p.maps) {
       hls_playlist_free(&p);
-      return -1;
+      return false;
     }
     p.map_count = 1;
     strcpy(p.maps[0].url, track->initialization_url);
@@ -1136,6 +1161,277 @@ static int download_track(Download *d, const DashTrack *track, const char *path,
         (double)track->segments[i].duration / track->timescale;
     p.segments[i].map_index = p.map_count ? 0 : HLS_NO_MAP;
   }
+  *out = p;
+  return true;
+}
+
+static MuxerFormat dash_output_format(const DashManifest *manifest) {
+  bool video_webm = manifest->video.present &&
+      strcmp(manifest->video_catalog[manifest->video.catalog_ordinal].mime_type, "video/webm") == 0;
+  bool audio_webm = manifest->audio.present &&
+      strcmp(manifest->audio_catalog[manifest->audio.catalog_ordinal].mime_type, "audio/webm") == 0;
+  if (manifest->subtitle.present || (manifest->video.present && manifest->audio.present &&
+                                    video_webm != audio_webm))
+    return MUXER_MATROSKA;
+  return video_webm || audio_webm ? MUXER_WEBM : MUXER_MP4;
+}
+
+static bool verify_dash_track(const PreflightReader *reader, const DashTrack *track,
+                              MediaSampleRole role, PreflightTrack *sample) {
+  HlsPlaylist playlist = {0};
+  bool ok = asset_playlist(track, &playlist) &&
+            media_preflight_track(reader, &playlist, role, MUXER_MATROSKA, sample);
+  hls_playlist_free(&playlist);
+  return ok;
+}
+
+static bool supported_dash_layout(const DashManifest *manifest) {
+  const DashTrack *tracks[] = {&manifest->video, &manifest->audio, &manifest->subtitle};
+  for (size_t i = 0; i < sizeof(tracks) / sizeof(tracks[0]); i++)
+    if (tracks[i]->present && (tracks[i]->external_index || tracks[i]->presentation_time_offset))
+      return false;
+  return !manifest->subtitle.present ||
+         (!manifest->subtitle.uses_template && !manifest->subtitle.segments[0].range_length);
+}
+
+static FILE *dash_caption_sample(const PreflightReader *reader, const DashTrack *track,
+                                 bool webvtt) {
+  size_t bytes;
+  if (!media_preflight_read(reader, track->segments[0].url, (HlsByteRange){0},
+                            reader->capacity, &bytes))
+    return NULL;
+  FILE *file = file_open_scratch(NULL);
+  if (!file)
+    return NULL;
+  bool ok = fwrite(reader->buffer, 1, bytes, file) == bytes && fseek(file, 0, SEEK_SET) == 0;
+  if (ok && webvtt) {
+    int64_t offset;
+    ok = media_webvtt_header(file, &offset) && offset == 0 && fseek(file, 0, SEEK_SET) == 0;
+  }
+  if (ok)
+    return file;
+  fclose(file);
+  return NULL;
+}
+
+static bool dash_verify_tuple(const PreflightReader *reader, const char *xml, size_t length,
+                              const char *selection, PreflightTrack *video,
+                              DashVerifiedChoice *choice) {
+  if (!media_preflight_time_left(reader))
+    return false;
+  DashManifest manifest = {0};
+  PreflightTrack audio = {0};
+  FILE *caption = NULL;
+  bool ok = dash_parse_selected(xml, length, reader->budget->manifest_url, selection,
+                                &manifest, NULL, 0) == DASH_OK &&
+            manifest.video.present && strcmp(selection, manifest.selection) == 0 &&
+            supported_dash_layout(&manifest);
+  if (!ok)
+    goto cleanup;
+  if (!video->first && !verify_dash_track(reader, &manifest.video, SAMPLE_VIDEO, video)) {
+    ok = false;
+    goto cleanup;
+  }
+  MuxerInput inputs[3] = {{.file = video->first}};
+  MediaSampleRole roles[] = {SAMPLE_VIDEO, SAMPLE_AUDIO, SAMPLE_SUBTITLE};
+  size_t count = 1;
+  MuxerTrackMetadata audio_meta = {0};
+  if (manifest.audio.present) {
+    if (!verify_dash_track(reader, &manifest.audio, SAMPLE_AUDIO, &audio)) {
+      ok = false;
+      goto cleanup;
+    }
+    const DashRepresentation *entry = &manifest.audio_catalog[manifest.audio.catalog_ordinal];
+    audio_meta.language = entry->language;
+    audio_meta.is_default = true;
+    inputs[count++] = (MuxerInput){.file = audio.first, .metadata = &audio_meta};
+  }
+  const DashRepresentation *text = NULL;
+  bool webvtt = false;
+  if (manifest.subtitle.present) {
+    text = &manifest.text_catalog[manifest.subtitle.catalog_ordinal];
+    webvtt = strcmp(text->mime_type, "text/vtt") == 0;
+    caption = dash_caption_sample(reader, &manifest.subtitle, webvtt);
+    if (!caption) {
+      ok = false;
+      goto cleanup;
+    }
+    roles[count] = SAMPLE_SUBTITLE;
+    inputs[count++] = (MuxerInput){.file = caption, .language = text->language};
+  }
+  MuxerFormat format = dash_output_format(&manifest);
+  double duration = manifest.duration > 0 ? manifest.duration : video->duration;
+  if (duration <= 0)
+    duration = (double)(((long double)video->last_video_dts_us -
+                         video->first_info.video.first_dts_us) / 1000000);
+  MediaSample sample, end;
+  ok = media_preflight_mux(reader, inputs, roles, count, format, &sample) &&
+       media_preflight_timing(&sample.av) &&
+       (!text || (strcmp(sample.subtitle.codec, webvtt ? "webvtt" : "subrip") == 0 &&
+                  media_caption_timing(&sample, duration)));
+  if (ok && (video->last || audio.last)) {
+    if (video->last)
+      inputs[0].file = video->last;
+    if (audio.last)
+      inputs[1].file = audio.last;
+    ok = media_preflight_mux(reader, inputs, roles, count - !!text, format, &end) &&
+         media_preflight_timing(&end.av);
+  }
+  if (ok) {
+    *choice = (DashVerifiedChoice){.media = {.sample = sample.av,
+        .duration = duration, .bandwidth = manifest.video.bandwidth}};
+    strcpy(choice->media.selection, manifest.selection);
+    strcpy(choice->media.extension, format == MUXER_MATROSKA ? ".mkv" :
+                                    format == MUXER_WEBM ? ".webm" : ".mp4");
+    if (audio_meta.language)
+      strcpy(choice->media.audio_language, audio_meta.language);
+    if (text) {
+      strcpy(choice->subtitle_codec, sample.subtitle.codec);
+      strcpy(choice->subtitle_language, text->language);
+    }
+  }
+
+cleanup:
+  if (caption)
+    fclose(caption);
+  media_preflight_close(&audio);
+  dash_manifest_free(&manifest);
+  return ok;
+}
+
+static bool better_dash_video(long double pixels, uint64_t bandwidth, size_t index,
+                              long double prior_pixels, uint64_t prior_bandwidth, size_t prior) {
+  if (pixels != prior_pixels)
+    return pixels > prior_pixels;
+  if (bandwidth != prior_bandwidth)
+    return bandwidth > prior_bandwidth;
+  return index < prior;
+}
+
+static bool dash_best_audio(const PreflightReader *reader, const char *xml, size_t length,
+                            const DashManifest *catalog, size_t ordinal,
+                            DashVerifiedChoice *choice) {
+  char id[DASH_SELECTION_MAX];
+  uint64_t bandwidth = catalog->video_catalog[ordinal].bandwidth;
+  PreflightTrack video = {0};
+  bool ok = false;
+  if (!catalog->audio_catalog_count) {
+    snprintf(id, sizeof(id), "v%zu.%llu", ordinal, (unsigned long long)bandwidth);
+    ok = dash_verify_tuple(reader, xml, length, id, &video, choice);
+  }
+  /* A missing declared companion cannot turn a video into a silent offer. */
+  for (unsigned pass = 0; pass < 2 && !ok; pass++)
+    for (size_t i = 0; i < catalog->audio_catalog_count && !ok; i++) {
+      if (catalog->audio_catalog[i].main_audio != (pass == 0) ||
+          !reader->budget->requests_left || !reader->budget->bytes_left)
+        continue;
+      snprintf(id, sizeof(id), "v%zu.%llu|a%zu", ordinal, (unsigned long long)bandwidth, i);
+      ok = dash_verify_tuple(reader, xml, length, id, &video, choice);
+    }
+  media_preflight_close(&video);
+  return ok;
+}
+
+static bool dash_default_choice(const PreflightReader *reader, const char *xml, size_t length,
+                                DashVerifiedChoice *choice) {
+  DashManifest catalog = {0};
+  if (parse_manifest(xml, length, reader->budget->manifest_url, NULL, true,
+                     &catalog, NULL, 0) != DASH_OK)
+    return false;
+
+  bool tried[DASH_MAX_VIDEO_REPRESENTATIONS] = {0};
+  size_t best = SIZE_MAX;
+  while (reader->budget->requests_left && reader->budget->bytes_left && media_preflight_time_left(reader)) {
+    size_t next = SIZE_MAX;
+    for (size_t i = 0; i < catalog.video_catalog_count; i++) {
+      const DashRepresentation *entry = &catalog.video_catalog[i];
+      if (!tried[i] && (next == SIZE_MAX ||
+          better_dash_video((long double)entry->width * entry->height, entry->bandwidth, i,
+              (long double)catalog.video_catalog[next].width * catalog.video_catalog[next].height,
+              catalog.video_catalog[next].bandwidth, next)))
+        next = i;
+    }
+    if (next == SIZE_MAX)
+      break;
+    tried[next] = true;
+    DashVerifiedChoice candidate;
+    if (dash_best_audio(reader, xml, length, &catalog, next, &candidate)) {
+      HlsSampleStream *v = &candidate.media.sample.video, *prior = &choice->media.sample.video;
+      if (best == SIZE_MAX || better_dash_video((long double)v->width * v->height,
+          candidate.media.bandwidth, next, (long double)prior->width * prior->height,
+          choice->media.bandwidth, best)) {
+        *choice = candidate;
+        best = next;
+      }
+    }
+  }
+  dash_manifest_free(&catalog);
+  return best != SIZE_MAX;
+}
+
+bool dash_preflight_read(CurlStreamBudget *budget, const char *selection,
+                         DashVerifiedChoice *choice, HlsPreflightGet get, void *context) {
+  if (!choice)
+    return false;
+  *choice = (DashVerifiedChoice){0};
+  if (!budget || !get || !budget->manifest_url || !budget->bytes_left ||
+      strlen(budget->manifest_url) >= DASH_URL_MAX)
+    return false;
+  const size_t cap = 8 * 1024 * 1024;
+  size_t capacity = budget->bytes_left < cap ? budget->bytes_left : cap;
+  PreflightReader reader = {.budget = budget, .get = get, .context = context,
+      .buffer = malloc(capacity), .capacity = capacity};
+  size_t length, limit = capacity < DASH_MAX_MANIFEST_BYTES ? capacity : DASH_MAX_MANIFEST_BYTES;
+  char *xml = NULL;
+  if (reader.buffer && media_preflight_read(&reader, budget->manifest_url,
+                                           (HlsByteRange){0}, limit, &length)) {
+    xml = malloc(length);
+    if (xml)
+      memcpy(xml, reader.buffer, length);
+  }
+  bool ok = false;
+  DashVerifiedChoice verified = {0};
+  if (xml && selection && *selection) {
+    PreflightTrack video = {0};
+    ok = dash_verify_tuple(&reader, xml, length, selection, &video, &verified);
+    media_preflight_close(&video);
+  } else if (xml) {
+    ok = dash_default_choice(&reader, xml, length, &verified);
+  }
+  if (ok) {
+    stream_layout_init(verified.media.stream_layout);
+    ok = stream_layout_set(verified.media.stream_layout, 0, xml, length);
+  }
+  free(xml);
+  free(reader.buffer);
+  if (!ok || !media_preflight_time_left(&reader))
+    return false;
+  *choice = verified;
+  return true;
+}
+
+bool dash_stream_layout_matches(CurlStreamBudget *budget, const char *layout) {
+  unsigned char *data = malloc(DASH_MAX_MANIFEST_BYTES);
+  if (!data)
+    return false;
+  size_t length;
+  bool ok = hls_fetch_stream_manifest(budget, budget->manifest_url, data,
+                                      DASH_MAX_MANIFEST_BYTES, &length) &&
+            stream_layout_matches(layout, 0, data, length);
+  free(data);
+  return ok;
+}
+
+static int download_track(Download *d, const DashTrack *track, const char *path,
+                          const char *fingerprint, uint64_t *bytes,
+                          bool last_track
+#ifdef _WIN32
+                          , MediaStage *stage
+#endif
+                          ) {
+  HlsPlaylist p = {0};
+  if (!asset_playlist(track, &p))
+    return -1;
 #ifdef _WIN32
   int rc = hls_run_asset_playlist(d, stage, path, &p, fingerprint, bytes, last_track);
 #else
@@ -1246,6 +1542,16 @@ int dash_run_download(Download *d) {
     }
     goto finish;
   }
+  if (d->strict_stream) {
+    const char *suffix = strrchr(d->dest_path, '.');
+    MuxerFormat format = dash_output_format(&manifest);
+    if (!suffix || strcmp(suffix, format == MUXER_WEBM ? ".webm" :
+                          format == MUXER_MATROSKA ? ".mkv" : ".mp4") != 0) {
+      queue_manager_set_site_error(d->id, "Verified DASH output no longer matches the destination");
+      rc = -9;
+      goto finish;
+    }
+  }
   char track_identity[65];
   if (!selected_fingerprint(fingerprint, manifest.selection, track_identity))
     goto finish;
@@ -1302,20 +1608,18 @@ int dash_run_download(Download *d) {
       strcmp(manifest.video_catalog[manifest.video.catalog_ordinal].mime_type, "video/webm") == 0;
   bool audio_webm = manifest.audio.present &&
       strcmp(manifest.audio_catalog[manifest.audio.catalog_ordinal].mime_type, "audio/webm") == 0;
-  MuxerFormat format = MUXER_MP4;
-  if (video_webm || audio_webm) {
-    bool mixed = manifest.video.present && manifest.audio.present && video_webm != audio_webm;
-    format = mixed ? MUXER_MATROSKA : MUXER_WEBM;
-  }
-  if (manifest.subtitle.present)
-    format = MUXER_MATROSKA;
+  MuxerFormat format = dash_output_format(&manifest);
   const char *caption = manifest.subtitle.present ? subtitle : NULL;
   const char *language = caption ? manifest.text_catalog[manifest.subtitle.catalog_ordinal].language : NULL;
+  const char *audio_input = manifest.video.present && manifest.audio.present ? audio : NULL;
+  const char *audio_lang = audio_input && strchr(d->site_format_id, 'a')
+      ? manifest.audio_catalog[manifest.audio.catalog_ordinal].language : NULL;
+  MuxerTrackMetadata renditions[2] = {{.language = audio_lang, .is_default = true}};
+  const MuxerTrackMetadata *metadata = audio_lang && *audio_lang ? renditions : NULL;
   bool muxed = false;
 #ifdef _WIN32
-  int status = media_asset_remux(d, stage, primary,
-      manifest.video.present && manifest.audio.present ? audio : NULL,
-      caption, language, merged, format, NULL);
+  int status = media_asset_remux(d, stage, primary, audio_input, caption, language,
+                                 merged, format, metadata);
   muxed = status == 0;
   if (muxed)
     primary = merged;
@@ -1325,9 +1629,8 @@ int dash_run_download(Download *d) {
   if (reserve_track(merged)) {
     DownloadManagerConfig config;
     config_get(&config);
-    const char *companion = manifest.video.present && manifest.audio.present ? audio : NULL;
-    int status = media_remux_native(primary, companion, caption, language, merged, format, d,
-                                    config.transfer_timeout_sec, NULL);
+    int status = media_remux_native(primary, audio_input, caption, language, merged, format, d,
+                                    config.transfer_timeout_sec, metadata);
     int fd = open(merged, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
     muxed = status == 0 && owned_file(fd) && fstat(fd, &st) == 0 &&
@@ -1345,8 +1648,9 @@ int dash_run_download(Download *d) {
     rc = -1;
     goto finish;
   }
-  if (caption && !muxed) {
-    queue_manager_set_site_error(d->id, "Could not remux the selected DASH subtitle");
+  if ((caption || d->strict_stream) && !muxed) {
+    queue_manager_set_site_error(d->id, d->strict_stream ? "Could not remux the verified DASH output" :
+                                                      "Could not remux the selected DASH subtitle");
     rc = -9;
     goto finish;
   }

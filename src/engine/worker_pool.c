@@ -4,6 +4,7 @@
 #include "worker_pool.h"
 
 #include "../platform/bandwidth.h"
+#include "../platform/curl_stream.h"
 #include "../platform/file_io.h"
 #include "../platform/thread.h"
 
@@ -397,14 +398,15 @@ static void run_one_segment(WorkerContext *ctx) {
 
   DownloadManagerConfig config;
   config_get(&config);
-  CURLcode proxy_result = curl_apply_proxy(curl, &config);
+  const char *stream_origin = ctx->request_ctx ? ctx->request_ctx->stream_origin : NULL;
+  CURLcode proxy_result = stream_origin ? CURLE_OK : curl_apply_proxy(curl, &config);
   if (proxy_result != CURLE_OK) {
     LOG_WARN("Could not configure proxy for worker: %s",
              curl_easy_strerror(proxy_result));
     curl_easy_cleanup(curl);
     return;
   }
-  CURLcode auth_result = curl_apply_basic_auth(curl, ctx->request_ctx);
+  CURLcode auth_result = stream_origin ? CURLE_OK : curl_apply_basic_auth(curl, ctx->request_ctx);
   if (auth_result != CURLE_OK) {
     LOG_WARN("Could not configure authentication for worker: %s",
              curl_easy_strerror(auth_result));
@@ -459,6 +461,11 @@ static void run_one_segment(WorkerContext *ctx) {
   }
   if (headers)
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  if (stream_origin && !curl_stream_configure(curl, stream_origin, ctx->url)) {
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return;
+  }
 
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);

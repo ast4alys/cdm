@@ -27,6 +27,7 @@ typedef struct {
   bool sensitive; // redact request URL in diagnostics
   bool compact_range; // Write a single strict remote range starting at local offset zero.
   uint64_t required_range_total; // Require an exact Content-Range if nonzero.
+  const char *stream_origin; // Apply the strict anonymous stream policy.
 } RequestContext;
 
 typedef struct {

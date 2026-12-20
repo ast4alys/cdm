@@ -7,11 +7,6 @@
   "options_ui": {"page": "options.html", "open_in_tab": true},
   "optional_permissions": ["cookies"],
   "host_permissions": ["http://*/*", "https://*/*"],
-  "content_scripts": [{
-    "matches": ["http://*/*", "https://*/*"],
-    "js": ["media_overlay.js"],
-    "all_frames": true
-  }],
   "background": {"service_worker": "service_worker.js"},
   "action": {"default_title": "Core Download Manager", "default_popup": "popup.html"}
 }

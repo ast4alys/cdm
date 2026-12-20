@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "media_remux.h"
+#include "dash.h"
 #include "muxer.h"
 #include "../platform/file_io.h"
 #include <openssl/evp.h>
@@ -81,8 +82,20 @@ int media_remux_native(const char *input, const char *audio, const char *subtitl
       .timeout_sec = timeout,
   };
   MuxerResult result = MUXER_IO_ERROR;
-  if (out)
-    result = muxer_copy(inputs, count, out, &options);
+  if (out) {
+    if (download->strict_stream) {
+      MediaSampleRole roles[3] = {download->media_kind == DOWNLOAD_MEDIA_DASH ||
+          audio || !download->site_format_has_audio ? SAMPLE_VIDEO : SAMPLE_AV};
+      if (audio)
+        roles[1] = SAMPLE_AUDIO;
+      if (subtitle)
+        roles[count - 1] = SAMPLE_SUBTITLE;
+      result = media_mux_verified(inputs, roles, count, out, &options,
+                                  download->site_format_has_audio);
+    } else {
+      result = muxer_copy(inputs, count, out, &options);
+    }
+  }
   if (options.cover)
     fclose(options.cover);
   if (out && fclose(out) != 0 && result == MUXER_OK)

@@ -46,6 +46,7 @@ if(WIN32)
         src/persistence/export.c
         src/platform/bandwidth.c
         src/platform/curl_client.c
+        src/platform/curl_stream.c
         src/platform/diskspace.c
         src/platform/download_file_windows.c
         src/platform/file_io.c
@@ -75,7 +76,7 @@ if(WIN32)
         PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(cdm_windows_runtime PRIVATE cdm_vendor cdm_segmenter CURL::libcurl
         ${sqlite_target} LibXml2::LibXml2 OpenSSL::Crypto advapi32 bcrypt ntdll
-        powrprof shell32 user32)
+        powrprof shell32 user32 ws2_32)
     target_sources(cdm_windows_runtime PRIVATE src/engine/media_remux.c)
     target_link_libraries(cdm_windows_runtime PRIVATE cdm_native_muxer)
     downloadmgr_enable_warnings(cdm_windows_runtime)

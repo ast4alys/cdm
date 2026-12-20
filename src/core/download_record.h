@@ -6,6 +6,9 @@
 
 #include <stdint.h>
 
+/* SHA-256 hex for the root, video, audio and caption manifests. */
+#define STREAM_LAYOUT_SIZE 257
+
 #ifdef __cplusplus
 extern "C" {
 #endif

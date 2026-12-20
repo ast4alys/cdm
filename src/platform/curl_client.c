@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "curl_client.h"
+#include "curl_stream.h"
 #include "thread.h"
 
 #include "../utils/log.h"
@@ -49,6 +50,14 @@ static void copy_header_value(char *out, size_t capacity, const char *data,
   }
   memcpy(out, value, n);
   out[n] = '\0';
+}
+
+static void clear_unsafe_validator(char *value) {
+  for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+    if (*p < 32 || *p == 127) {
+      value[0] = '\0';
+      return;
+    }
 }
 
 static size_t probe_header_callback(void *data, size_t size, size_t nmemb,
@@ -230,14 +239,15 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
 
   DownloadManagerConfig config;
   config_get(&config);
-  CURLcode proxy_result = curl_apply_proxy(curl, &config);
+  bool strict = ctx && ctx->stream_origin;
+  CURLcode proxy_result = strict ? CURLE_OK : curl_apply_proxy(curl, &config);
   if (proxy_result != CURLE_OK) {
     LOG_WARN("Could not configure proxy for probe: %s",
              curl_easy_strerror(proxy_result));
     curl_easy_cleanup(curl);
     return -1;
   }
-  CURLcode auth_result = curl_apply_basic_auth(curl, ctx);
+  CURLcode auth_result = strict ? CURLE_OK : curl_apply_basic_auth(curl, ctx);
   if (auth_result != CURLE_OK) {
     LOG_WARN("Could not configure authentication for probe: %s",
              curl_easy_strerror(auth_result));
@@ -260,7 +270,7 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
 
   struct curl_slist *headers = NULL;
-  if (ctx) {
+  if (ctx && !strict) {
     if (ctx->cookie && ctx->cookie[0])
       curl_easy_setopt(curl, CURLOPT_COOKIE, ctx->cookie);
     if (ctx->referrer && ctx->referrer[0])
@@ -270,6 +280,10 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
       curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
   }
 
+  if (strict && !curl_stream_configure(curl, ctx->stream_origin, url)) {
+    curl_easy_cleanup(curl);
+    return -1;
+  }
   CURLcode res = curl_perform_interruptible(curl, cancel, pause);
 
   long http_status = 0;
@@ -330,6 +344,10 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
   if (headers)
     curl_slist_free_all(headers);
   curl_easy_cleanup(curl);
+  if (success && strict) {
+    clear_unsafe_validator(out->etag);
+    clear_unsafe_validator(out->last_modified);
+  }
   if (!success)
     memset(out, 0, sizeof(*out));
   return success ? 0 : -1;

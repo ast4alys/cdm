@@ -30,7 +30,7 @@ The download engine, SQLite persistence, and IPC contracts are platform-neutral,
 - **Desktop GUI:** A Rust/GPUI client (`cdm-gui`) for adding single or multiple URLs, managing downloads and queues, viewing speed and ETA, searching history, and choosing Light/Dark/System theme. `cdm gui` launches the matching `cdm-gui` (same IPC protocol) from `$CDM_GUI_BINARY`, the directory containing `cdm`, or `PATH`.
 - **CLI:** Add, pause, resume, cancel, list, and export/import settings and history as JSON.
 - **Browser handoff:** Optional Chrome/Chromium and Firefox extensions offer supported downloads for confirmation; filters, context menus, and optional site-specific browser-session sharing are available.
-- **Video:** Download videos from the in-page control, including available YouTube resolutions and supported streaming video. See [video downloads](#video-downloads).
+- **Video:** Download detected videos from the extension toolbar popup, including available YouTube resolutions and supported streaming video. See [video downloads](#video-downloads).
 - **Desktop extras:** On-demand or login-started daemon, notifications, optional tray and clipboard review, and an optional external antivirus scanner.
 
 ## Install a release
@@ -178,7 +178,7 @@ The optional extensions hand supported GET downloads to cdm. Per-origin consent 
 
 ## Media downloads
 
-Chromium and Firefox detect downloadable audio, video, and supported HLS and DASH streams by default on sites the extensions can access. Start playback and open the toolbar popup, or use **Download with cdm** on the video player. YouTube quality choices update during playback. Choose a file or stream and confirm it in cdm. See [media downloads](docs/media.md) for supported formats.
+Chromium and Firefox detect downloadable audio, video, and supported HLS and DASH streams by default on sites the extensions can access. Start playback and open the extension toolbar popup to choose a file, stream, or available YouTube quality. The selection opens a confirmation in cdm. See [media downloads](docs/media.md) for supported formats.
 
 Browser-captured session values stay in memory. The proxy password uses the OS keyring when one is available (`password = "@keyring"` in `config.toml`), then `CDM_PROXY_PASSWORD`, and only falls back to a plaintext `0600` file on headless systems without a keyring. Cookies and per-download credentials remain plaintext local storage; ordinary JSON exports omit secrets.
 

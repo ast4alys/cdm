@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../src/engine/muxer.h"
+#include "../src/engine/hls.h"
+#include "../src/engine/dash.h"
 
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
@@ -87,10 +89,70 @@ int main(void) {
   CHECK(fwrite(png, 1, sizeof(png), cover) == sizeof(png));
   rewind(cover);
   make_source(audio, samples, sizeof(samples));
+  char path[4096];
+  const char *slash = strrchr(__FILE__, '/');
+  if (!slash)
+    slash = strrchr(__FILE__, '\\');
+  CHECK(slash);
+  size_t directory = (size_t)(slash - __FILE__ + 1);
+  CHECK(snprintf(path, sizeof(path), "%.*sfixtures/remux/audio.ts",
+                 (int)directory, __FILE__) > 0);
+  FILE *sample_audio = fopen(path, "rb");
+  FILE *sample_output = tmpfile();
+  CHECK(sample_audio && sample_output);
+  HlsSample proof = {0};
+  CHECK(hls_mux_sample(sample_audio, NULL, sample_output, true, NULL, 1000, &proof));
+  CHECK(strcmp(proof.audio.codec, "aac") == 0 && !proof.video.codec[0]);
+  rewind(sample_audio);
+  rewind(sample_output);
+  CHECK(!hls_mux_sample(sample_audio, NULL, sample_output, false, NULL, 1000, &proof));
+  CHECK(!proof.audio.codec[0]);
+  fclose(sample_output);
+  fclose(sample_audio);
+  rewind(audio);
   CHECK(fwrite(srt, sizeof(srt) - 1, 1, subtitle) == 1);
   rewind(audio);
   rewind(subtitle);
-  MuxerInput inputs[] = {{.file = audio}, {.file = subtitle, .offset_us = 250000}};
+  MuxerTrackMetadata captions = {.language = "fra", .title = "French"};
+  MuxerInput inputs[] = {{.file = audio}, {.file = subtitle, .offset_us = 250000,
+                                            .metadata = &captions}};
+  CHECK(snprintf(path, sizeof(path), "%.*sfixtures/sabr/video.mp4",
+                 (int)directory, __FILE__) > 0);
+  FILE *sample_video = fopen(path, "rb");
+  CHECK(sample_video);
+  MuxerInput selected[] = {{.file = sample_video}, inputs[0], inputs[1]};
+  MediaSampleRole roles[] = {SAMPLE_VIDEO, SAMPLE_AUDIO, SAMPLE_SUBTITLE};
+  MediaSample verified = {0};
+  sample_output = tmpfile();
+  CHECK(sample_output);
+  CHECK(media_mux_sample(selected, roles, 3, sample_output, MUXER_MATROSKA, NULL, 1000, &verified));
+  CHECK(strcmp(verified.av.video.codec, "mpeg4") == 0 && verified.av.video.width == 16);
+  CHECK(strcmp(verified.av.audio.codec, "pcm_s16le") == 0);
+  CHECK(strcmp(verified.subtitle.codec, "subrip") == 0);
+  CHECK(verified.subtitle.first_dts_us == 1250000);
+  rewind(sample_output);
+  AVFormatContext *checked = avformat_alloc_context();
+  uint8_t *checked_buffer = av_malloc(4096);
+  CHECK(checked && checked_buffer);
+  AVIOContext *checked_io = avio_alloc_context(checked_buffer, 4096, 0,
+                                              sample_output, read_packet, NULL, NULL);
+  CHECK(checked_io);
+  checked->pb = checked_io;
+  checked->flags |= AVFMT_FLAG_CUSTOM_IO;
+  CHECK(avformat_open_input(&checked, NULL, av_find_input_format("matroska"), NULL) == 0);
+  CHECK(checked->nb_streams == 3);
+  CHECK(checked->streams[0]->codecpar->codec_id == AV_CODEC_ID_MPEG4);
+  CHECK(checked->streams[1]->codecpar->codec_id == AV_CODEC_ID_PCM_S16LE);
+  CHECK(checked->streams[2]->codecpar->codec_id == AV_CODEC_ID_SUBRIP);
+  const AVDictionaryEntry *language = av_dict_get(checked->streams[2]->metadata, "language", NULL, 0);
+  CHECK(language && strcmp(language->value, "fra") == 0);
+  avformat_close_input(&checked);
+  av_freep(&checked_io->buffer);
+  avio_context_free(&checked_io);
+  fclose(sample_output);
+  fclose(sample_video);
+  rewind(audio);
+  rewind(subtitle);
   MuxerOptions options = {.format = MUXER_MATROSKA,
                           .title = "Test recording", .artist = "Test author", .cover = cover};
   CHECK(muxer_copy(inputs, 2, output, &options) == MUXER_OK);

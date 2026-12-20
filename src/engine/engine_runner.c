@@ -612,6 +612,8 @@ static int publish_http_output(Download *d) {
 
 static int engine_run_download_impl(struct Download *d) {
   atomic_store(&d->finishing, false);
+  if (d->strict_stream && d->media_kind != DOWNLOAD_MEDIA_HLS && d->media_kind != DOWNLOAD_MEDIA_DASH)
+    return -9;
   const RequestOptions *request = d->request;
   bool youtube = d->media_kind == DOWNLOAD_MEDIA_VIDEO && d->site_format_id[0];
   /* Existing databases may contain jobs from the retired external site tool. */

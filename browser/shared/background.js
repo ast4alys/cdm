@@ -542,7 +542,7 @@ function describeMedia(media, url, headers, cover) {
     .map(track => encodeTrack(track, urls?.get(track.id) || ""));
   const video = tracks("video", 32), audio = tracks("audio", 16);
   if (!video.length && media.kind !== "audio")
-    video.push(encodeTrack({height: media.youtubeHeight || media.playingHeight,
+    video.push(encodeTrack({height: media.youtubeHeight,
       quality: media.quality, initialization},
       media.youtubeSession?.url || url));
   if (!audio.length && (media.kind === "audio" || media.audioUrl || media.youtubeSession))
@@ -742,7 +742,7 @@ cdmApi.contextMenus.onClicked.addListener(async (info, tab) => {
 
 function pruneMedia() {
   for (const [key, value] of mediaCandidates) {
-    if (Date.now() - Math.max(value.at, value.playingAt || 0) > MEDIA_TTL_MS) {
+    if (Date.now() - value.at > MEDIA_TTL_MS) {
       if (value.youtube) CdmYouTubeSabrCapture.clear(value.youtubeSession);
       mediaCandidates.delete(key);
     }
@@ -919,39 +919,16 @@ function playerOrigin(candidate) {
   return dailymotionPlayers.has(origin) ? origin : "https://geo.dailymotion.com";
 }
 
-function rememberPlayer(sender, title, height) {
-  const origin = originFor(sender.url);
-  const name = CdmMediaManifest.cleanFilename(safeValue(title, 384).replace(/[\\/]/g, "-")
-    .replace(/\s+(?:[-|–—]\s+)?Dailymotion(?: video)?$/i, ""));
-  const playing = Number.isInteger(height) && height > 0 && height <= 16384;
-  const now = Date.now();
-  let currentVideo, updated = false;
-  for (const candidate of mediaCandidates.values()) {
-    if (candidate.tabId !== sender.tab.id || candidate.frameId !== sender.frameId ||
-        !["hls", "dash"].includes(candidate.kind)) continue;
-    if (playing && now - (candidate.playingAt || candidate.at) > 60000) {
-      candidate.playingAt = now;
-      updated = true;
-    }
-    if (dailymotionTrack(candidate)?.[2] === "h264" &&
-        (!currentVideo || candidate.at >= currentVideo.at)) currentVideo = candidate;
-    if (dailymotionPlayers.has(origin)) candidate.publicPlayerOrigin ||= origin;
-    if (name && !/^dailymotion(?: (?:video )?player)?$/i.test(name)) candidate.title = name;
-  }
-  if (playing && currentVideo) currentVideo.playingHeight = height;
-  if (updated) void saveMedia();
-}
-
-function publicMedia(candidate, includeTab = false) {
+function publicMedia(candidate) {
   const row = {id: candidate.id, kind: candidate.kind, mime: candidate.mime,
     filename: candidate.filename, title: candidate.title || "", totalBytes: candidate.totalBytes || 0,
-    quality: candidate.quality || (candidate.playingHeight ? `${candidate.playingHeight}p` : ""), refreshRequired: candidate.refreshRequired === true,
+    quality: candidate.quality || "", refreshRequired: candidate.refreshRequired === true,
     supported: candidate.supported !== false,
     reason: safeValue(candidate.reason || "", 160)};
   if (["hls", "dash"].includes(candidate.kind))
     row.tracks = candidate.tracks || {video: [], audio: [], subtitle: []};
-  if (["hls", "dash"].includes(candidate.kind)) row.inspected = !!candidate.tracks;
-  if (includeTab) { row.tabId = candidate.tabId; row.frameId = candidate.frameId; }
+  row.tabId = candidate.tabId;
+  row.frameId = candidate.frameId;
   return row;
 }
 
@@ -1062,7 +1039,7 @@ const restoredMedia = new WeakSet();
 const mediaReady = (async () => {
   const stored = await mediaStorage?.get("mediaCandidates");
   for (const [key, candidate] of stored?.mediaCandidates || []) {
-    if (Date.now() - Math.max(candidate.at, candidate.playingAt || 0) <= MEDIA_TTL_MS) {
+    if (Date.now() - candidate.at <= MEDIA_TTL_MS) {
       const {tracks, supported, reason, ...metadata} = candidate;
       const restored = {...metadata, context: {}};
       restoredMedia.add(restored);
@@ -1077,7 +1054,7 @@ function saveMedia() {
   mediaWrite = mediaWrite.then(() => {
     const snapshot = [];
     for (const [key, candidate] of mediaCandidates) {
-      if (candidate.youtube || Date.now() - Math.max(candidate.at, candidate.playingAt || 0) > MEDIA_TTL_MS) continue;
+      if (candidate.youtube || Date.now() - candidate.at > MEDIA_TTL_MS) continue;
       const {context, pageUrl, tracks, supported, reason, thumbnailUrl, ...metadata} = candidate;
       snapshot.push([key, {...metadata, pageUrl: originFor(pageUrl) || ""}]);
     }
@@ -1112,7 +1089,7 @@ function endMediaRequest(details) {
   mediaRequests.delete(details.requestId);
 }
 
-async function captureMedia(details, playerKind = "") {
+async function captureMedia(details) {
   if (details.incognito || !Number.isInteger(details.tabId) || details.tabId < 0 ||
       details.method !== "GET" || ![200, 206].includes(details.statusCode) ||
       !originFor(details.url) || !safeValue(details.url, 2047)) return;
@@ -1121,14 +1098,12 @@ async function captureMedia(details, playerKind = "") {
     String(header.name || "").toLowerCase() === "content-type")?.value || "", 127);
   const filename = CdmMediaManifest.responseFilename(details.url, headers);
   const kind = CdmFilters.mediaKind(details.url, mime, filename,
-    playerKind || (details.type === "media" ? "video" : ""));
+    details.type === "media" ? "video" : "");
   if (!kind) return;
-  const height = kind === "video" && Number.isInteger(details.videoHeight) &&
-    details.videoHeight > 0 && details.videoHeight <= 16384 ? details.videoHeight : 0;
   const frameId = Number.isInteger(details.frameId) && details.frameId >= 0 ? details.frameId : 0;
-  const request = !playerKind && typeof details.requestId === "string"
+  const request = typeof details.requestId === "string"
     ? mediaRequests.get(details.requestId) : null;
-  if (!playerKind && typeof details.requestId === "string" &&
+  if (typeof details.requestId === "string" &&
       (!request || request.tabId !== details.tabId || request.frameId !== frameId)) return;
   const frame = request?.frame || mediaFrame(details.tabId, frameId);
   const current = () => currentMediaFrame(details.tabId, frameId, frame) &&
@@ -1143,7 +1118,7 @@ async function captureMedia(details, playerKind = "") {
   await Promise.all([policyReady, mediaReady]);
   if (!current() || !mediaAllowed(details.url, pageUrl)) return;
   pruneMedia();
-  const hasManifest = !playerKind && [...mediaCandidates.values()].some(value =>
+  const hasManifest = [...mediaCandidates.values()].some(value =>
     value.tabId === details.tabId && value.frameId === frameId &&
     ["hls", "dash"].includes(value.kind));
   if (CdmFilters.playbackFragment(details.url, kind, details.statusCode, headers,
@@ -1155,17 +1130,6 @@ async function captureMedia(details, playerKind = "") {
   if (redirect) dailymotionRedirects.delete(details.requestId);
   if (existing && masterRedirect) existing.masterRedirect = true;
   const totalBytes = CdmFilters.mediaSize(kind, details.statusCode, headers);
-  if (existing && playerKind) {
-    if (height) existing.quality = `${height}p`;
-    if (Number.isFinite(details.duration) && details.duration > 0) existing.duration = details.duration;
-    if (originFor(details.thumbnailUrl)) existing.thumbnailUrl = safeValue(details.thumbnailUrl, 2047);
-    if (existing.kind !== kind && !CdmFilters.mediaKind(existing.url, existing.mime, existing.filename)) {
-      existing.kind = kind;
-      existing.at = Date.now();
-      await saveMedia();
-    }
-    return;
-  }
   if (existing && existing.mime === mime && existing.kind === kind &&
       (!totalBytes || existing.totalBytes === totalBytes)) {
     existing.at = Date.now();
@@ -1175,7 +1139,7 @@ async function captureMedia(details, playerKind = "") {
   const capture = {tabId: details.tabId, frameId};
   mediaInflight.set(key, capture);
   try {
-    const context = playerKind ? {} : await offerContext(
+    const context = await offerContext(
       {referrer: details.documentUrl || "", mediaScoped: true, mediaRequest: request,
         requestId: details.requestId, cookieStoreId: details.cookieStoreId}, details.url);
     if (!current() || mediaInflight.get(key) !== capture || !mediaAllowed(details.url, pageUrl)) return;
@@ -1186,11 +1150,8 @@ async function captureMedia(details, playerKind = "") {
       mediaCandidates.delete(direct ? direct[0] : mediaCandidates.keys().next().value);
     }
     mediaCandidates.set(key, {id: existing?.id || requestId(), url: url.href, kind, mime,
-      totalBytes, quality: height ? `${height}p` : existing?.quality || "",
-      filename, title: existing?.title, tabId: details.tabId, frameId, context, pageUrl,
+      totalBytes, filename, tabId: details.tabId, frameId, context, pageUrl,
       cookieStoreId: details.cookieStoreId,
-      duration: Number.isFinite(details.duration) && details.duration > 0 ? details.duration : 0,
-      thumbnailUrl: originFor(details.thumbnailUrl) ? safeValue(details.thumbnailUrl, 2047) : "",
       publicPlayerOrigin, masterRedirect: masterRedirect || existing?.masterRedirect, at: Date.now()});
     await saveMedia();
   } finally {
@@ -1312,7 +1273,7 @@ function discoverYouTubeFormats(sender) {
   const previous = youtubeProbes.get(key);
   if (previous && Date.now() < previous.expiresAt) return previous.task;
 
-  // Share the player request between the toolbar and the in-page picker.
+  // Coalesce concurrent popup requests for the same player.
   // An empty result can be retried as soon as the player becomes ready.
   const entry = {tabId: sender.tab.id, frameId: sender.frameId, expiresAt: Infinity};
   entry.task = probeYouTube(sender).catch(() => null).then(found => {
@@ -1466,12 +1427,11 @@ async function activeTab() {
   return tabs[0] || null;
 }
 
-async function listMedia(tabId, frameId, inspect = false) {
+async function listMedia(tabId) {
   const candidates = [...mediaCandidates.values()].filter(value => !value.youtube &&
-    (tabId === undefined || value.tabId === tabId) &&
-    (frameId === undefined || value.frameId === frameId) &&
+    value.tabId === tabId &&
     mediaAllowed(value.url, value.pageUrl));
-  if (inspect) await Promise.all(candidates.map(inspectMedia));
+  await Promise.all(candidates.map(inspectMedia));
   pruneMedia();
   const visible = candidates.filter(value => mediaCandidates.get(
     JSON.stringify([value.tabId, value.frameId, value.url])) === value &&
@@ -1492,27 +1452,17 @@ async function listMedia(tabId, frameId, inspect = false) {
     if (rank > previousRank || (rank === previousRank && candidate.at >= previous.at))
       players.set(key, candidate);
   }
-  const rows = result.map(value => publicMedia(value, true));
+  const rows = result.map(publicMedia);
   for (const player of players.values()) {
-    const row = publicMedia(player, true);
+    const row = publicMedia(player);
     const asset = dailymotionTrack(player)?.[1];
     if (asset && !row.tracks.video.length) {
-      const formats = new Map();
-      let hasAudio = false;
-      for (const candidate of candidates) {
+      const hasAudio = candidates.some(candidate => {
         if (candidate.tabId !== player.tabId || candidate.frameId !== player.frameId ||
-            candidate.supported === false) continue;
+            candidate.supported === false) return false;
         const track = dailymotionTrack(candidate);
-        if (track?.[1] !== asset) continue;
-        if (track[2] === "aac") hasAudio = true;
-        else if (candidate.playingHeight) {
-          const previous = formats.get(candidate.playingHeight);
-          if (!previous || previous.at <= candidate.at) formats.set(candidate.playingHeight, candidate);
-        }
-      }
-      row.tracks = {...row.tracks, video: [...formats.values()]
-        .sort((a, b) => b.playingHeight - a.playingHeight)
-        .map(candidate => ({candidateId: candidate.id, quality: `${candidate.playingHeight}p`}))};
+        return track?.[1] === asset && track[2] === "aac";
+      });
       if (!hasAudio) {
         row.supported = false;
         row.reason = "Waiting for the player to load the audio stream.";
@@ -1529,7 +1479,7 @@ async function popupMedia(refresh = false) {
   const [youtube, otherMedia] = await Promise.all([
     CdmYouTubeProbe.isYouTubePage(tab.url)
       ? listYouTube({tab, frameId: 0, url: tab.url}, refresh) : [],
-    listMedia(tab.id, undefined, true)
+    listMedia(tab.id)
   ]);
   return [...youtube.map(row => ({...row, youtube: true, tabId: tab.id, frameId: 0})),
     ...otherMedia].slice(0, MEDIA_MAX);
@@ -1547,103 +1497,55 @@ function storageSet(value) {
 }
 
 cdmApi.runtime.onMessage.addListener((message, sender, reply) => {
-  const fromOptions = sender.url === cdmApi.runtime.getURL("options.html") &&
-    ["cdm_media_list", "cdm_media_offer"].includes(message?.type);
-  const fromPopup = sender.url === cdmApi.runtime.getURL("popup.html") &&
-    String(message?.type || "").startsWith("cdm_popup_");
-  const pageTypes = ["cdm_media_list_tab", "cdm_media_offer_tab", "cdm_youtube_formats_tab"];
-  const fromPage = Number.isInteger(sender.tab?.id) && !sender.tab.incognito &&
-    Number.isInteger(sender.frameId) && sender.frameId >= 0 && !!originFor(sender.url) &&
-    pageTypes.includes(message?.type);
-  if (!fromOptions && !fromPopup && !fromPage) return;
+  if (sender.url !== cdmApi.runtime.getURL("popup.html") ||
+      !String(message?.type || "").startsWith("cdm_popup_")) return;
   (async () => {
     await Promise.all([policyReady, mediaReady]);
     pruneMedia();
-    if (fromPopup) {
-      if (message.type === "cdm_popup_site") { reply(await popupSite()); return; }
-      if (message.type === "cdm_popup_media") { reply(await popupMedia(message.refresh === true)); return; }
-      if (message.type === "cdm_popup_set_site_mode") {
-        const tab = await activeTab(), origin = originFor(tab?.url || "");
-        if (!origin || !["ask", "always", "never"].includes(message.mode)) { reply({ok: false}); return; }
-        const modes = {...policy.modes, [origin]: message.mode};
-        await storageSet({siteModes: modes});
-        policy.modes = normalizeSiteModes(modes);
-        reply({ok: true});
-        return;
-      }
-      if (message.type === "cdm_popup_set_session") {
-        const tab = await activeTab(), origin = originFor(tab?.url || "");
-        reply({ok: await setSessionOrigin(origin, message.enabled === true)});
-        return;
-      }
-      if (message.type === "cdm_popup_set_authorization") {
-        const tab = await activeTab(), origin = originFor(tab?.url || "");
-        if (!origin) { reply({ok: false}); return; }
-        const origins = new Set(policy.authorizationOrigins);
-        if (message.enabled === true) {
-          const granted = await cdmApi.permissions.request({permissions: ["cookies"],
-            origins: [`${origin}/*`]}).catch(() => false);
-          if (!granted) { reply({ok: false}); return; }
-          origins.add(origin);
-        } else origins.delete(origin);
-        const values = [...origins];
-        await storageSet({authorizationOrigins: values});
-        policy.authorizationOrigins = new Set(values);
-        purgeRevokedAuthorization();
-        reply({ok: true});
-        return;
-      }
-      if (message.type === "cdm_popup_media_offer") {
-        const tab = await activeTab();
-        const candidate = [...mediaCandidates.values()].find(value => value.id === message.id &&
-          value.tabId === tab?.id && value.frameId === message.frameId);
-        if (!candidate || !tab || tab.incognito) { reply({ok: false}); return; }
-        reply(await offerCandidate(candidate, {tab, frameId: candidate.frameId, url: tab.url},
-          message.selection));
-        return;
-      }
-      reply({ok: false});
+    if (message.type === "cdm_popup_site") { reply(await popupSite()); return; }
+    if (message.type === "cdm_popup_media") { reply(await popupMedia(message.refresh === true)); return; }
+    if (message.type === "cdm_popup_set_site_mode") {
+      const tab = await activeTab(), origin = originFor(tab?.url || "");
+      if (!origin || !["ask", "always", "never"].includes(message.mode)) { reply({ok: false}); return; }
+      const modes = {...policy.modes, [origin]: message.mode};
+      await storageSet({siteModes: modes});
+      policy.modes = normalizeSiteModes(modes);
+      reply({ok: true});
       return;
     }
-    if (message.type === "cdm_youtube_formats_tab") {
-      // MessageSender.url can lag behind YouTube's same-document navigation.
-      const url = originFor(message.pageUrl) === originFor(sender.url) &&
-        youtubeVideoIdFromPage(message.pageUrl) ? message.pageUrl : sender.url;
-      reply(await listYouTube({...sender, url}, message.refresh === true));
+    if (message.type === "cdm_popup_set_session") {
+      const tab = await activeTab(), origin = originFor(tab?.url || "");
+      reply({ok: await setSessionOrigin(origin, message.enabled === true)});
       return;
     }
-    if (message.type === "cdm_media_list" || message.type === "cdm_media_list_tab") {
-      const frame = fromPage && mediaFrame(sender.tab.id, sender.frameId);
-      const reportedUrl = originFor(message.pageUrl) === originFor(sender.url)
-        ? message.pageUrl : sender.url;
-      if (frame && ((frame.documentId && sender.documentId && frame.documentId !== sender.documentId) ||
-          (frame.url && message.pageUrl && frame.url !== reportedUrl))) {
-        reply([]);
-        return;
-      }
-      if (fromPage && Array.isArray(message.sources)) {
-        await Promise.all(message.sources.slice(0, 8).map(source => {
-          if (typeof source?.url !== "string" || !["audio", "video"].includes(source.kind)) return;
-          return captureMedia({url: source.url, documentUrl: reportedUrl, tabId: sender.tab.id,
-            frameId: sender.frameId, documentId: sender.documentId, method: "GET", statusCode: 200,
-            videoHeight: source.height, duration: source.duration, thumbnailUrl: source.thumbnailUrl},
-            source.kind);
-        }));
-      }
-      if (fromPage) rememberPlayer(sender, message.title, message.height);
-      reply(await listMedia(fromOptions ? undefined : sender.tab.id,
-        fromOptions ? undefined : sender.frameId, message.inspect === true));
+    if (message.type === "cdm_popup_set_authorization") {
+      const tab = await activeTab(), origin = originFor(tab?.url || "");
+      if (!origin) { reply({ok: false}); return; }
+      const origins = new Set(policy.authorizationOrigins);
+      if (message.enabled === true) {
+        const granted = await cdmApi.permissions.request({permissions: ["cookies"],
+          origins: [`${origin}/*`]}).catch(() => false);
+        if (!granted) { reply({ok: false}); return; }
+        origins.add(origin);
+      } else origins.delete(origin);
+      const values = [...origins];
+      await storageSet({authorizationOrigins: values});
+      policy.authorizationOrigins = new Set(values);
+      purgeRevokedAuthorization();
+      reply({ok: true});
       return;
     }
-    const candidate = [...mediaCandidates.values()].find(value => value.id === message.id &&
-      (!value.youtube || !fromOptions) && (fromOptions ||
-        (value.tabId === sender.tab.id && value.frameId === sender.frameId)));
-    if (!candidate) { reply({ok: false}); return; }
-    reply(await offerCandidate(candidate, sender, message.selection));
-  })().catch(() => {
-    reply(["cdm_media_list", "cdm_media_list_tab", "cdm_youtube_formats_tab", "cdm_popup_media"]
-      .includes(message.type) ? [] : {ok: false});
-  });
+    if (message.type === "cdm_popup_media_offer") {
+      const tab = await activeTab();
+      const candidate = [...mediaCandidates.values()].find(value => value.id === message.id &&
+        value.tabId === tab?.id && value.frameId === message.frameId);
+      if (!candidate || !tab || tab.incognito) { reply({ok: false}); return; }
+      reply(await offerCandidate(candidate, {tab, frameId: candidate.frameId, url: tab.url},
+        message.selection));
+      return;
+    }
+    reply({ok: false});
+  })().catch(() => reply(message.type === "cdm_popup_media" ? [] : {ok: false}));
   return true;
 });
 

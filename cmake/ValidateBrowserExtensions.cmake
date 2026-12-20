@@ -1,5 +1,5 @@
 set(shared "${ROOT}/browser/shared")
-foreach(asset IN ITEMS background.js filters.js media_manifest.js media_overlay.js
+foreach(asset IN ITEMS background.js filters.js media_manifest.js
                        options.html options.js popup.css popup.html popup.js
                        youtube_probe.js youtube_sabr_capture.js)
     if(NOT EXISTS "${shared}/${asset}" OR IS_DIRECTORY "${shared}/${asset}")

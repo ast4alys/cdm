@@ -28,6 +28,7 @@ async function verify(directory, globalName, expectedBrowser) {
   let mediaSequence = 0;
   let youtubeProbes = 0;
   const manifests = new Map();
+  let activeTabId = 7;
   let activeTabUrl = "https://example.invalid/video";
   let youtubeAdaptive = false;
   let youtubeMediaUrl = "https://media.example.invalid/videoplayback?token=fixture";
@@ -98,7 +99,7 @@ async function verify(directory, globalName, expectedBrowser) {
     },
     webNavigation: {onHistoryStateUpdated: {addListener(listener) { historyListener = listener; }}},
     tabs: {onUpdated: {addListener(listener) { tabUpdatedListener = listener; }},
-      query() { return Promise.resolve([{id: 7, url: activeTabUrl}]); }},
+      query() { return Promise.resolve([{id: activeTabId, url: activeTabUrl, title: "Fixture page"}]); }},
     scripting: {
       unregisterContentScripts({ids}) {
         assert.deepEqual(Array.from(ids), ["cdm-media-overlay"]);
@@ -358,7 +359,7 @@ async function verify(directory, globalName, expectedBrowser) {
     method: "GET", statusCode: 200, responseHeaders: []};
   const beforeMedia = messages.length;
   const beforeMediaCancel = canceled.length;
-  function callRuntime(message, url = "extension://cdm/options.html") {
+  function callRuntime(message, url = "extension://cdm/popup.html") {
     return new Promise(resolve => {
       const keep = runtimeListener(message, {url}, resolve);
       if (keep !== true) resolve(undefined);
@@ -369,7 +370,7 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(typeof permissionRemovedListener, "function");
   await mediaListener(response);
   await mediaListener(response);
-  let candidates = await callRuntime({type: "cdm_media_list"});
+  let candidates = await callRuntime({type: "cdm_popup_media"});
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].kind, "hls");
   assert.equal(sessionMedia.mediaCandidates[0][1].id, candidates[0].id);
@@ -377,63 +378,51 @@ async function verify(directory, globalName, expectedBrowser) {
   assert(!Object.hasOwn(candidates[0], "url"));
   assert.equal(messages.length, beforeMedia, "detection must not open native offers");
   assert(!Object.hasOwn(candidates[0], "cookie"));
-  function callTabRuntime(message, tabId = 7, frameId = 0,
-                          url = "https://example.invalid/page") {
-    return new Promise(resolve => {
-      const payload = message.type?.startsWith("cdm_site_")
-        ? {page_id: "page-1", ...message} : message;
-      const keep = runtimeListener(payload,
-        {url, tab: {id: tabId}, frameId}, resolve);
-      if (keep !== true) resolve(undefined);
-    });
+  const listMedia = () => callRuntime({type: "cdm_popup_media"});
+  const offerMedia = (row, selection) => callRuntime({type: "cdm_popup_media_offer",
+    id: row.id, frameId: row.frameId, selection});
+  activeTabId = 8;
+  assert.deepEqual(Array.from(await listMedia()), []);
+  assert.equal((await offerMedia(candidates[0])).ok, false);
+  activeTabId = 7;
+  for (const sender of ["https://example.invalid/", "extension://cdm/options.html"]) {
+    assert.equal(await callRuntime({type: "cdm_popup_media"}, sender), undefined);
+    assert.equal(await callRuntime({type: "cdm_popup_media_offer", id: candidates[0].id,
+      frameId: 0}, sender), undefined);
   }
-  const inPage = await callTabRuntime({type: "cdm_media_list_tab"});
-  assert.equal(inPage.length, 1);
-  assert.equal(inPage[0].id, candidates[0].id);
-  assert(!Object.hasOwn(inPage[0], "url"), "page overlay must not receive signed URLs");
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"}, 8)).length, 0);
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"}, 7, 1)).length, 0);
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: candidates[0].id}, 8)).ok, false);
   // Existing site-specific consent is on; turning it off clears cached context.
   await actionListener({url: "https://example.invalid/page"});
-  assert.equal(await callRuntime({type: "cdm_media_list"}, "https://example.invalid/"), undefined);
-  const selected = await callRuntime({type: "cdm_media_offer", id: candidates[0].id});
+  const selected = await offerMedia(candidates[0]);
   assert.equal(selected.ok, true);
   assert.equal(messages.at(-1).type, "media_offer");
   assert.equal(messages.at(-1).kind, "hls");
   assert.equal(messages.at(-1).automatic, false);
   assert.equal(messages.at(-1).cookie, undefined);
   assert.equal(canceled.length, beforeMediaCancel, "media selection must not cancel downloads");
-  assert.equal((await callRuntime({type: "cdm_media_list"}))[0].id, candidates[0].id);
+  assert.equal((await listMedia())[0].id, candidates[0].id);
   tabUpdatedListener(7, {status: "loading"});
-  assert.equal(await callTabRuntime({type: "cdm_site_probe_tab", explicit: true}), undefined);
-  assert.equal(await callTabRuntime({type: "cdm_site_select_tab", id: "18"}), undefined);
+  assert.equal(await callRuntime({type: "cdm_site_probe_tab", explicit: true}, activeTabUrl), undefined);
+  assert.equal(await callRuntime({type: "cdm_site_select_tab", id: "18"}, activeTabUrl), undefined);
   assert.equal(wireMessages.some(message => message.type === "site_probe"), false);
   const youtubePage = "https://www.youtube.com/watch?v=fixture123";
   activeTabUrl = youtubePage;
-  const [ytRows, toolbarRows] = await Promise.all([
-    callTabRuntime({type: "cdm_youtube_formats_tab"}, 7, 0, youtubePage),
-    callRuntime({type: "cdm_popup_media"}, "extension://cdm/popup.html")
-  ]);
-  assert.equal(toolbarRows[0].id, ytRows[0].id);
-  assert.equal(youtubeProbes, 1, "toolbar and overlay share discovery");
+  const [ytRows, secondRead] = await Promise.all([listMedia(), listMedia()]);
+  assert.equal(secondRead[0].id, ytRows[0].id);
+  assert.equal(youtubeProbes, 1, "concurrent popup reads share discovery");
   assert.equal(ytRows.length, 1);
   assert.equal(ytRows[0].quality, "360p");
   assert.equal(ytRows[0].totalBytes, 2048);
   assert(!Object.hasOwn(ytRows[0], "url"));
-  assert.equal((await callTabRuntime({type: "cdm_youtube_formats_tab"}, 7, 0,
-    "https://example.invalid/watch?v=fixture123")).length, 0);
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: ytRows[0].id},
-    7, 0, youtubePage)).ok, true);
+  activeTabUrl = "https://example.invalid/watch?v=fixture123";
+  assert.equal((await listMedia()).length, 0);
+  activeTabUrl = youtubePage;
+  assert.equal((await offerMedia(ytRows[0])).ok, true);
   assert.equal(youtubeProbes, 2, "refresh the signed URL before offering it");
   assert.equal(messages.at(-1).kind, "video");
   assert.equal(messages.at(-1).url,
     "https://media.example.invalid/videoplayback?token=fixture2");
   assert.equal(messages.at(-1).filename, "Fixture video 360p.mp4");
   assert.equal(messages.at(-1).referrer, youtubePage);
-  assert.equal((await callTabRuntime({type: "cdm_youtube_formats_tab", pageUrl: youtubePage},
-    7, 0, "https://www.youtube.com/watch?v=previous123")).length, 1,
-    "use the current MAIN-world video after same-document navigation");
   assert.equal(messages.at(-1).cookie, undefined);
   clock += 5001;
   youtubeAdaptive = true;
@@ -446,17 +435,14 @@ async function verify(directory, globalName, expectedBrowser) {
     url: "https://rr1.googlevideo.com/videoplayback?sabr=1",
     requestBody: {raw: [{bytes: sabrBody.buffer}]}};
   youtubeRequestListener(playback);
-  const differentFrame = await callTabRuntime({type: "cdm_youtube_formats_tab"},
-    7, 0, youtubePage);
+  const differentFrame = await listMedia();
   assert.equal(differentFrame.at(-1).refreshRequired, true,
     "SABR authorization must stay in the frame that generated it");
   youtubeRequestListener({...playback, frameId: 0, documentUrl: undefined});
-  const adaptiveRows = await callTabRuntime({type: "cdm_youtube_formats_tab"},
-    7, 0, youtubePage);
+  const adaptiveRows = await listMedia();
   assert.equal(adaptiveRows.length, 2);
   assert.equal(adaptiveRows[1].quality, "2160p");
-  const adaptiveOffer = await callTabRuntime({type: "cdm_media_offer_tab",
-    id: adaptiveRows[1].id}, 7, 0, youtubePage);
+  const adaptiveOffer = await offerMedia(adaptiveRows[1]);
   assert.equal(adaptiveOffer.ok, true, JSON.stringify(adaptiveOffer));
   assert.equal(messages.at(-1).youtube_itag, 401);
   assert.equal(messages.at(-1).youtube_height, 2160);
@@ -468,8 +454,7 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(messages.at(-1).filename, "Fixture video 2160p.mp4");
   assert.equal(messages.at(-1).total_bytes, 4096);
   tabUpdatedListener(7, {url: "https://www.youtube.com/watch?v=another1234"});
-  const afterNavigation = await callTabRuntime({type: "cdm_youtube_formats_tab"},
-    7, 0, youtubePage);
+  const afterNavigation = await listMedia();
   assert.equal(afterNavigation.length, 2,
     "adaptive metadata stays visible after navigation without reusing authorization");
   assert.equal(afterNavigation.at(-1).refreshRequired, true,
@@ -477,11 +462,11 @@ async function verify(directory, globalName, expectedBrowser) {
   clock += 5001;
   youtubeAdaptive = false;
   youtubeMediaUrl = "https://127.0.0.1/private?token=fixture";
-  assert.equal((await callTabRuntime({type: "cdm_youtube_formats_tab"}, 7, 0,
-    youtubePage)).length, 0, "player data must not offer loopback URLs");
-  await mediaListener({...response, url: "https://example.invalid/overlay.mp4"});
-  const pageRows = await callTabRuntime({type: "cdm_media_list_tab"});
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: pageRows[0].id})).ok, true);
+  assert.equal((await listMedia()).length, 0, "player data must not offer loopback URLs");
+  activeTabUrl = "https://example.invalid/page";
+  await mediaListener({...response, url: "https://example.invalid/direct.mp4"});
+  const pageRows = await listMedia();
+  assert.equal((await offerMedia(pageRows[0])).ok, true);
   assert.equal(messages.at(-1).type, "media_offer");
   assert.equal(messages.at(-1).kind, "video");
   const descriptor = messages.at(-1).media_descriptor;
@@ -489,26 +474,24 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(descriptor.page_url, "https://example.invalid/page");
   assert.equal(descriptor.video_tracks[0].transport, "http");
   assert.equal(descriptor.video_tracks[0].url, messages.at(-1).url);
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"}))[0].id, pageRows[0].id);
+  assert.equal((await listMedia())[0].id, pageRows[0].id);
   tabUpdatedListener(7, {status: "loading"});
   await mediaListener({...response, frameId: 1,
     url: "https://example.invalid/embedded.m3u8"});
-  const embeddedRows = await callTabRuntime({type: "cdm_media_list_tab"}, 7, 1);
+  const embeddedRows = await listMedia();
   assert.equal(embeddedRows.length, 1);
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"})).length, 0);
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab",
-    id: embeddedRows[0].id})).ok, false);
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab",
-    id: embeddedRows[0].id}, 7, 1)).ok, true);
+  assert.equal(embeddedRows[0].frameId, 1);
+  assert.equal((await offerMedia({...embeddedRows[0], frameId: 0})).ok, false);
+  assert.equal((await offerMedia(embeddedRows[0])).ok, true);
   tabUpdatedListener(7, {status: "loading"});
   await mediaListener({...response, url: "https://example.invalid/manifest",
     responseHeaders: [{name: "Content-Type", value: "Application/Dash+XML; charset=utf-8"}]});
-  candidates = await callRuntime({type: "cdm_media_list"});
+  candidates = await listMedia();
   assert.equal(candidates[0].kind, "dash");
   await mediaListener({...response, url: "https://example.invalid/movie.mp4"});
   await mediaListener({...response, url: "https://example.invalid/stream",
     responseHeaders: [{name: "content-type", value: "video/webm"}]});
-  assert.equal((await callRuntime({type: "cdm_media_list"})).length, 3);
+  assert.equal((await listMedia()).length, 3);
   await mediaListener({...response, url: "https://example.invalid/ranged.mp4",
     statusCode: 206, responseHeaders: [{name: "Content-Range", value: "bytes 0-999/5000"}]});
   await mediaListener({...response, url: "https://example.invalid/chunk.m4s",
@@ -516,53 +499,51 @@ async function verify(directory, globalName, expectedBrowser) {
   await mediaListener({...response, url: "https://example.invalid/tiny.mp4",
     responseHeaders: [{name: "Content-Type", value: "video/mp4"},
       {name: "Content-Length", value: "8192"}]});
-  assert.equal((await callRuntime({type: "cdm_media_list"})).length, 3,
+  assert.equal((await listMedia()).length, 3,
     "playback fragments must not appear as complete videos");
   for (const item of [{...response, incognito: true}, {...response, statusCode: 404},
       {...response, method: "POST"}, {...response, tabId: -1},
       {...response, url: "blob:https://example.invalid/fixture"}])
     await mediaListener(item);
-  assert.equal((await callRuntime({type: "cdm_media_list"})).length, 3);
+  assert.equal((await listMedia()).length, 3);
   siteExclusions = ["*.example.invalid"];
   storageListener({siteExclusions: {newValue: siteExclusions}}, "sync");
   await mediaListener({...response, url: "https://example.invalid/excluded.mpd"});
-  assert.equal((await callRuntime({type: "cdm_media_list"})).length, 0);
+  assert.equal((await listMedia()).length, 0);
   siteExclusions = undefined;
   storageListener({siteExclusions: {newValue: siteExclusions}}, "sync");
   for (let i = 0; i < 80; i++)
     await mediaListener({...response, url: `https://example.invalid/segment-${i}.mp4`});
-  candidates = await callRuntime({type: "cdm_media_list"});
+  candidates = await listMedia();
   assert.equal(candidates.length, 3);
   assert(candidates.some(c => c.kind === "dash"), "segments must not crowd out manifests");
   clock += 600001;
-  assert.equal((await callRuntime({type: "cdm_media_list"})).length, 0);
+  assert.equal((await listMedia()).length, 0);
   await mediaListener({...response, type: "media", url: "https://cdn.example.invalid/listen",
     statusCode: 206, responseHeaders: [
       {name: "Content-Type", value: "audio/aac"},
       {name: "Content-Range", value: "bytes 0-999/5000"},
       {name: "Content-Disposition", value: 'inline; filename="episode.aac"'}
     ]});
-  const discovered = await callTabRuntime({type: "cdm_media_list_tab", sources: [
-    {url: "https://cdn.example.invalid/listen", kind: "audio"},
-    {url: "https://cdn.example.invalid/opaque-player", kind: "video"},
-    {url: "blob:https://example.invalid/fixture", kind: "video"}
-  ]});
+  await mediaListener({...response, type: "media", url: "https://cdn.example.invalid/opaque-player",
+    responseHeaders: [{name: "Content-Type", value: "video/mp4"}]});
+  const discovered = await listMedia();
   assert.equal(discovered.length, 2);
   const audio = discovered.find(row => row.kind === "audio");
   assert.equal(audio.filename, "episode.aac");
   assert.equal(audio.totalBytes, 5000);
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: audio.id})).ok, true);
+  assert.equal((await offerMedia(audio)).ok, true);
   assert.equal(messages.at(-1).kind, "video", "direct audio uses the existing direct media protocol");
   assert.equal(messages.at(-1).mime, "audio/aac");
   assert.equal(messages.at(-1).url, "https://cdn.example.invalid/listen");
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"})).length, 2);
+  assert.equal((await listMedia()).length, 2);
 
   // A signed query can identify an entirely different file on the same CDN path.
   for (const token of ["one", "two"])
     await mediaListener({...response, url: `https://example.invalid/master.m3u8?token=${token}`});
-  assert.equal((await callRuntime({type: "cdm_media_list"})).length, 4);
+  assert.equal((await listMedia()).length, 4);
   tabUpdatedListener(7, {status: "loading"});
-  assert.equal((await callRuntime({type: "cdm_media_list"})).length, 0);
+  assert.equal((await listMedia()).length, 0);
   const master = "https://example.invalid/catalog/master.m3u8";
   const child = "https://example.invalid/catalog/low.m3u8?token=signed";
   const dash = "https://example.invalid/catalog/dash.mpd";
@@ -585,21 +566,18 @@ high.m3u8
   await mediaListener({...response, url: child});
   await mediaListener({...response, url: master});
   await mediaListener({...response, url: dash});
-  const formats = await callTabRuntime({type: "cdm_media_list_tab", inspect: true, sources: [
-    {url: "https://example.invalid/direct.mp4", kind: "video", height: 720}
-  ]});
+  await mediaListener({...response, type: "media", url: "https://example.invalid/direct.mp4"});
+  const formats = await listMedia();
   assert.equal(formats.length, 3, "hide child renditions already represented by a master");
   for (const kind of ["hls", "dash"]) {
     const stream = formats.find(row => row.kind === kind);
     assert.deepEqual(Array.from(stream.tracks.video, track => [track.quality, track.id]),
       [["1080p", "v1.4200"], ["360p", "v0.1200"]]);
-    assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: stream.id,
-      selection: {video: "v0.1200"}})).ok, true);
+    assert.equal((await offerMedia(stream, {video: "v0.1200"})).ok, true);
     assert.equal(messages.at(-1).selection.video, kind === "hls" ? "" : "v0.1200");
     assert.equal(messages.at(-1).url, kind === "hls" ? child : dash);
     if (kind === "hls") assert.equal(messages.at(-1).hls_audio_url, new URL("sound.m3u8", master).href);
   }
-  assert.equal(formats.find(row => row.kind === "video").quality, "720p");
   assert.doesNotMatch(JSON.stringify(formats), /low\.m3u8|token=signed|chunk-|opaque/);
   assert.doesNotMatch(JSON.stringify(sessionMedia), /"references"/);
   tabUpdatedListener(7, {status: "loading"});
@@ -611,13 +589,10 @@ high.m3u8
   await mediaListener({...response, frameId: 2, url: rendition, documentUrl: player});
   await mediaListener({...response, frameId: 2, url: catalog + "?backup=1", documentUrl: player});
 
-  const playerList = await callTabRuntime({type: "cdm_media_list_tab",
-    title: "A video. Its title - Dailymotion", inspect: true}, 7, 2, player);
+  const playerList = await listMedia();
   assert.equal(playerList.length, 1, "CDN copies must appear as one embedded video");
-  assert.equal(playerList[0].title, "A video. Its title");
-  assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: playerList[0].id},
-    7, 2, player)).ok, true);
-  assert.equal(messages.at(-1).filename, "A video. Its title.m3u8");
+  assert.equal((await offerMedia(playerList[0])).ok, true);
+  assert.equal(messages.at(-1).filename, "Fixture page.m3u8");
   assert.equal(messages.at(-1).referrer, "https://geo.dailymotion.com/");
   assert.equal(messages.at(-1).url, catalog);
   assert.equal(messages.at(-1).selection.video, "");
@@ -625,7 +600,6 @@ high.m3u8
 
   tabUpdatedListener(7, {status: "loading"});
   // Reproduce an embed with opaque frame metadata and an unreadable redirect.
-  const opaqueFrame = "https://example.invalid/player";
   const redirected = "https://vod.cf.dmcdn.net/opaque/playlist.m3u8";
   const requestId = "master-redirect";
   mediaRequestListener?.({...response, frameId: 2, requestId, url: catalog});
@@ -634,17 +608,15 @@ high.m3u8
   for (const height of [480, 720, 1080])
     await mediaListener({...response, frameId: 2,
       url: `https://vod.cf.dmcdn.net/video/fmp4/fixture/${height}/manifest.m3u8`});
-  const opaque = await callTabRuntime({type: "cdm_media_list_tab", inspect: true,
-    title: "Local embed title"}, 7, 2, opaqueFrame);
+  const opaque = await listMedia();
   assert.equal(opaque.length, 1);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await callTabRuntime({type: "cdm_media_offer_tab", id: opaque[0].id},
-      7, 2, opaqueFrame);
+    const result = await offerMedia(opaque[0]);
     assert.equal(result.ok, true, "an offer can be reopened after a cancel or failed probe");
     assert.equal(messages.at(-1).url, redirected);
-    assert.equal(messages.at(-1).filename, "Local embed title.m3u8");
+    assert.equal(messages.at(-1).filename, "Fixture page.m3u8");
     assert.equal(messages.at(-1).referrer, "https://geo.dailymotion.com/");
-    const next = await callTabRuntime({type: "cdm_media_list_tab"}, 7, 2, opaqueFrame);
+    const next = await listMedia();
     assert.deepEqual(Array.from(next, row => row.id), [opaque[0].id]);
   }
 
@@ -653,31 +625,21 @@ high.m3u8
   const sound = asset + "aac_q2_0/ticket/manifest.m3u8";
   for (const url of [picture, sound])
     await mediaListener({...response, frameId: 2, url});
-  const paired = await callTabRuntime({type: "cdm_media_list_tab", inspect: true,
-    title: "Local embed title", height: 720}, 7, 2, opaqueFrame);
+  const paired = await listMedia();
   assert.equal(paired.length, 1);
-  assert.equal(paired[0].quality, "720p");
   for (let i = 0; i < 2; i++) {
-    assert.equal((await callTabRuntime({type: "cdm_media_offer_tab", id: paired[0].id},
-      7, 2, opaqueFrame)).ok, true);
+    assert.equal((await offerMedia(paired[0])).ok, true);
     assert.equal(messages.at(-1).url, picture);
     assert.equal(messages.at(-1).hls_audio_url, sound);
   }
 
   const low = asset + "h264_sd/ticket/manifest.m3u8";
   await mediaListener({...response, frameId: 2, url: low});
-  const changed = await callTabRuntime({type: "cdm_media_list_tab", inspect: true,
-    height: 480, title: "Local embed title"}, 7, 2, opaqueFrame);
+  const changed = await listMedia();
   assert.equal(changed.length, 1);
-  const observed = changed[0].tracks.video;
-  assert.deepEqual(Array.from(observed, track => track.quality), ["720p", "480p"]);
-  for (const track of observed) {
-    const result = await callTabRuntime({type: "cdm_media_offer_tab", id: track.candidateId},
-      7, 2, opaqueFrame);
-    assert(result.ok);
-    assert.equal(messages.at(-1).url, track.quality === "720p" ? picture : low);
-    assert.equal(messages.at(-1).hls_audio_url, sound);
-  }
+  assert.equal((await offerMedia(changed[0])).ok, true);
+  assert.equal(messages.at(-1).url, low);
+  assert.equal(messages.at(-1).hls_audio_url, sound);
 
   tabUpdatedListener(7, {status: "loading"});
   await mediaListener(response);
@@ -687,14 +649,14 @@ high.m3u8
   mediaRequestListener?.(oldFrameRequest);
   historyListener?.({tabId: 7, frameId: 3, url: "https://example.invalid/player#new"});
   await mediaListener(oldFrameRequest);
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"}, 7, 3)).length, 0,
+  assert.equal((await listMedia()).filter(row => row.frameId === 3).length, 0,
     "a response from the previous frame navigation must not create a media item");
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"})).length, 1,
+  assert.equal((await listMedia()).length, 1,
     "subframe navigation must preserve captures in the top frame");
   granted = false;
   permissionRemovedListener({origins: ["https://example.invalid/*"]});
-  assert.equal((await callTabRuntime({type: "cdm_media_list_tab"})).length, 0);
-  assert.equal((await callRuntime({type: "cdm_media_offer", id: candidates[0].id})).ok, false);
+  assert.equal((await listMedia()).length, 0);
+  assert.equal((await offerMedia(candidates[0])).ok, false);
 
 }
 
@@ -702,19 +664,9 @@ async function verifyOptions(directory, globalName) {
   const elements = {};
   for (const id of ["filters", "status", "save", "minSizeBytes", "extensionsAllow",
                     "extensionsDeny", "mimeAllow", "mimeDeny", "siteExclusions",
-                    "mediaCandidates", "mediaStatus", "mediaOffer", "mediaRefresh", "verboseLogs"])
+                    "verboseLogs"])
     elements[id] = {value: "", textContent: "", disabled: false, checked: false,
       children: [], listeners: {}, addEventListener(name, listener) {this.listeners[name] = listener;}};
-  elements.mediaCandidates.replaceChildren = () => {
-    elements.mediaCandidates.children = []; elements.mediaCandidates.value = "";
-  };
-  elements.mediaCandidates.appendChild = option => {
-    elements.mediaCandidates.children.push(option);
-    elements.mediaCandidates.value ||= option.value;
-  };
-  let mediaRows = [{id: "media-option-fixture", kind: "hls", tabId: 7,
-    filename: "video.m3u8"}];
-  let selectedMedia;
   let submit;
   let saved;
   let failSave = false;
@@ -722,12 +674,8 @@ async function verifyOptions(directory, globalName) {
     assert.equal(name, "submit"); submit = listener;
   };
   const context = vm.createContext({TextEncoder, URL,
-    document: {getElementById(id) { assert(elements[id], id); return elements[id]; },
-      createElement(tag) { assert.equal(tag, "option"); return {}; }},
-    [globalName]: {runtime: {sendMessage(message) {
-        if (message.type === "cdm_media_list") return Promise.resolve(mediaRows);
-        selectedMedia = message.id; mediaRows = []; return Promise.resolve({ok: true});
-      }}, storage: {sync: {
+    document: {getElementById(id) { assert(elements[id], id); return elements[id]; }},
+    [globalName]: {storage: {sync: {
       get() { return Promise.resolve({interceptionFilters: {minSizeBytes: 7,
           extensionsAllow: ["PDF"]}, siteExclusions: ["*.EXAMPLE.invalid"],
           verboseLogs: saved?.verboseLogs}); },
@@ -743,8 +691,6 @@ async function verifyOptions(directory, globalName) {
   assert.equal(elements.save.disabled, false);
   assert.equal(elements.siteExclusions.value, "*.example.invalid");
   assert.equal(elements.verboseLogs.checked, false);
-  await elements.mediaRefresh.listeners.click();
-  assert.equal(elements.mediaCandidates.children.length, 1);
   elements.minSizeBytes.value = "128";
   elements.extensionsAllow.value = ".ZIP, zip, tar.gz";
   elements.mimeDeny.value = "VIDEO/*";
@@ -776,14 +722,6 @@ async function verifyOptions(directory, globalName) {
   failSave = false;
   await submit({preventDefault() {}});
   assert(!Object.hasOwn(saved, "mediaDetection"));
-  assert.equal(elements.mediaCandidates.children.length, 1);
-  assert.match(elements.mediaCandidates.children[0].textContent, /Streaming video/);
-  await elements.mediaOffer.listeners.click();
-  assert.equal(selectedMedia, "media-option-fixture");
-  assert.equal(elements.mediaCandidates.children.length, 0);
-  assert.equal(elements.mediaOffer.disabled, true);
-  await elements.mediaRefresh.listeners.click();
-  assert.match(elements.mediaStatus.textContent, /play audio or video/i);
   const filters = context.CdmFilters;
   assert.equal(filters.mediaKind("https://example.invalid/part.m4s", "video/mp4"), "");
   assert.equal(filters.mediaKind("https://example.invalid/segment.ts", "video/mp2t"), "");
@@ -956,97 +894,6 @@ async function verifyWithUnavailableWebRequest(directory, globalName) {
   assert.equal(mediaRegistrations, 1);
 }
 
-async function verifyMediaOverlay(directory, globalName) {
-  class Element {
-    constructor(tag) {
-      this.tagName = tag; this.children = []; this.listeners = {}; this.style = {};
-      this.textContent = ""; this.hidden = false;
-    }
-    appendChild(child) { this.children.push(child); return child; }
-    append(...children) { children.forEach(child => this.appendChild(child)); }
-    replaceChildren(...children) { this.children = children; }
-    addEventListener(type, listener) { this.listeners[type] = listener; }
-    attachShadow() { this.shadow = new Element("shadow"); return this.shadow; }
-    click() { return this.listeners.click?.({stopPropagation() {}}); }
-  }
-  const root = new Element("html");
-  const video = {paused: false, ended: false, getBoundingClientRect() {
-    return {left: 20, top: 30, right: 820, bottom: 480, width: 800, height: 450};
-  }};
-  let rows = [{id: "media-overlay-fixture", kind: "hls", filename: "master.m3u8",
-    tracks: {video: [{id: "v1.4200", quality: "1080p"}, {id: "v0.1200", quality: "360p"}]}}];
-  const offers = [];
-  let tick;
-  const sandbox = vm.createContext({
-    [globalName]: {runtime: {sendMessage(message) {
-      if (message.type === "cdm_media_list_tab") return Promise.resolve(rows);
-      offers.push(message); return Promise.resolve({ok: true});
-    }}},
-    document: {documentElement: root, title: "Fixture video",
-      querySelectorAll() { return [video]; }, createElement(tag) { return new Element(tag); },
-      addEventListener() {}},
-    window: {addEventListener() {}},
-    location: {href: "https://example.invalid/video"}, URL,
-    crypto: {randomUUID() { return "overlay-page"; }},
-    setInterval(callback) { tick = callback; },
-    console
-  });
-  vm.runInContext(fs.readFileSync(path.join(directory, "media_overlay.js"), "utf8"),
-    sandbox);
-  assert.equal(root.children.length, 1,
-    "playing video should initialize its control");
-  assert.equal(root.children[0].style.display, "none");
-  await new Promise(setImmediate);
-  assert.equal(typeof tick, "function");
-  assert.equal(root.children.length, 1);
-  const host = root.children[0];
-  vm.runInContext(fs.readFileSync(path.join(directory, "media_overlay.js"), "utf8"),
-    sandbox);
-  await new Promise(setImmediate);
-  assert.equal(root.children.length, 1, "recovery injection must not duplicate the control");
-  assert.equal(host.style.position, "fixed");
-  assert.equal(host.style.display, "block");
-  assert.equal(host.style.top, "38px");
-  assert.equal(host.style.right, "8px");
-  const button = host.shadow.children[1];
-  const panel = host.shadow.children[2];
-  assert.equal(button.textContent, "Download this video");
-  await button.click();
-  assert.equal(panel.hidden, false);
-  assert.match(panel.children[0].textContent, /Fixture video/);
-  assert.equal(panel.children[1].textContent, "1080p");
-  assert.equal(panel.children[2].textContent, "360p");
-  assert.equal(panel.children.length, 3);
-  assert.doesNotMatch(panel.children[1].textContent, /HLS|m3u8/);
-  const firstChoice = panel.children[1];
-  await tick();
-  assert.equal(panel.children[1], firstChoice, "polling must not replace a choice under the pointer");
-  await panel.children[1].click();
-  assert.equal(offers[0].selection.video, "v1.4200");
-  assert.equal(offers[0].type, "cdm_media_offer_tab");
-  assert.equal(offers[0].id, "media-overlay-fixture");
-  assert.equal(button.textContent, "Offered to cdm");
-  rows = [];
-  await tick();
-  assert.equal(host.style.display, "none", "hide the control until a video is available");
-  rows = [{id: "audio", kind: "audio", filename: "audio.aac"},
-    {id: "protected", kind: "dash", filename: "protected.mpd", supported: false}];
-  await tick();
-  assert.equal(host.style.display, "none");
-  rows.push({id: "only-video", kind: "hls", filename: "master.m3u8",
-    tracks: {video: [{id: "v0", quality: "720p"}]}});
-  await tick();
-  assert.equal(host.style.display, "block");
-  await button.click();
-  assert.equal(panel.hidden, true);
-  assert.equal(offers.length, 2);
-  assert.equal(offers[1].id, "only-video");
-  assert.equal(offers[1].selection.video, "v0");
-  video.paused = true;
-  await tick();
-  assert.equal(host.style.display, "none");
-}
-
 async function verifyYouTubeProbe(directory) {
   const script = path.join(directory, "youtube_probe.js");
   const response = {videoDetails: {videoId: "fixture123", title: "Fixture / video",
@@ -1133,71 +980,6 @@ async function verifyYouTubeProbe(directory) {
   assert.equal(calls.length, 2, "page adaptive metadata must not wait for a network probe");
 }
 
-async function verifyYouTubeOverlay(directory, globalName) {
-  class Element {
-    constructor(tag) {
-      this.tagName = tag; this.children = []; this.listeners = {}; this.style = {};
-      this.textContent = ""; this.hidden = false;
-    }
-    appendChild(child) { this.children.push(child); return child; }
-    append(...children) { children.forEach(child => this.appendChild(child)); }
-    replaceChildren(...children) { this.children = children; }
-    addEventListener(type, listener) { this.listeners[type] = listener; }
-    attachShadow() { this.shadow = new Element("shadow"); return this.shadow; }
-    click() { return this.listeners.click?.(); }
-  }
-  const root = new Element("html");
-  const video = {paused: false, ended: false, getBoundingClientRect() {
-    return {left: 20, top: 30, right: 820, bottom: 480, width: 800, height: 450};
-  }};
-  const calls = [];
-  let tick, now = 0, ready = false;
-  const sandbox = vm.createContext({
-    [globalName]: {runtime: {sendMessage(message) {
-      calls.push(message);
-      if (message.type === "cdm_media_list_tab") return Promise.resolve([]);
-      if (message.type === "cdm_youtube_formats_tab") return Promise.resolve(!ready ? [] : [
-        {id: "yt-fixture", kind: "video", filename: "Fixture video 360p.mp4",
-          quality: "360p", totalBytes: 2048}]);
-      return Promise.resolve({ok: true});
-    }}},
-    location: {href: "https://www.youtube.com/watch?v=fixture123"}, URL,
-    document: {documentElement: root, title: "(7) Fixture video - YouTube",
-      querySelectorAll() { return [video]; }, createElement(tag) { return new Element(tag); },
-      addEventListener() {}},
-    window: {addEventListener() {}}, setInterval(callback) { tick = callback; },
-    Date: {now: () => now}, console
-  });
-  vm.runInContext(fs.readFileSync(path.join(directory, "media_overlay.js"), "utf8"),
-    sandbox);
-  await new Promise(setImmediate);
-  const host = root.children[0];
-  const button = host.shadow.children[1];
-  const panel = host.shadow.children[2];
-  assert(calls.some(call => call.type === "cdm_youtube_formats_tab"),
-    "discover qualities during playback before the picker is clicked");
-  await button.click();
-  assert.equal(panel.hidden, false);
-  assert.equal(panel.children[0].textContent, "Fixture video",
-    "YouTube notification counts and site suffix are not the video title");
-  assert(calls.some(call => call.type === "cdm_youtube_formats_tab"));
-  assert.match(panel.children[1].textContent, /Waiting for playback/);
-  ready = true;
-  now = 750;
-  await tick();
-  assert.equal(panel.hidden, false, "an open picker updates without a page reload");
-  assert.match(panel.children[1].textContent, /360p/);
-  assert.match(panel.children[1].textContent, /2\.0 KB/);
-  await button.click();
-  const beforeReopen = calls.length;
-  await button.click();
-  assert.equal(calls.length, beforeReopen, "opening a populated picker needs no new request");
-  await panel.children[1].click();
-  assert.equal(calls.at(-1).type, "cdm_media_offer_tab");
-  assert.equal(calls.at(-1).id, "yt-fixture");
-  assert.equal(button.textContent, "Offered to cdm");
-}
-
 const [chromiumDir, firefoxDir] = process.argv.slice(2);
 for (const directory of [chromiumDir, firefoxDir]) {
   const manifest = readManifest(directory);
@@ -1216,9 +998,10 @@ for (const directory of [chromiumDir, firefoxDir]) {
   assert(manifest.permissions.includes("webRequest"));
   assert.deepEqual(manifest.optional_permissions, ["cookies"]);
   assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
-  assert.deepEqual(manifest.content_scripts, [{
-    matches: manifest.host_permissions, js: ["media_overlay.js"], all_frames: true
-  }]);
+  assert.equal(manifest.content_scripts, undefined);
+  assert.equal(manifest.commands, undefined);
+  for (const name of ["media_overlay.js", "media_pill.js", "media_pill_policy.js"])
+    assert(!fs.existsSync(path.join(directory, name)), name);
 }
 Promise.all([
   verify(chromiumDir, "chrome", "chromium"),
@@ -1228,10 +1011,6 @@ Promise.all([
   verifyWithUnavailableWebRequest(firefoxDir, "browser"),
   verifyOptions(chromiumDir, "chrome"),
   verifyOptions(firefoxDir, "browser"),
-  verifyMediaOverlay(chromiumDir, "chrome"),
-  verifyMediaOverlay(firefoxDir, "browser"),
   verifyYouTubeProbe(chromiumDir),
-  verifyYouTubeProbe(firefoxDir),
-  verifyYouTubeOverlay(chromiumDir, "chrome"),
-  verifyYouTubeOverlay(firefoxDir, "browser")
+  verifyYouTubeProbe(firefoxDir)
 ]).catch(error => { console.error(error); process.exitCode = 1; });

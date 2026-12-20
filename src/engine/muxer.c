@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "muxer.h"
+#include "dash.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -37,6 +38,8 @@ typedef struct {
   const MuxerOptions *options;
   int64_t deadline;
   bool source_cover;
+  MediaSample *sample;
+  bool saw_video_packet, saw_audio_packet, saw_subtitle_packet;
 } MuxerControl;
 
 static int interrupted(void *opaque) {
@@ -280,9 +283,99 @@ static int write_pictures(AVFormatContext *output) {
   return 0;
 }
 
+static bool describe_sample_stream(MediaSample *sample, const AVStream *stream,
+                                   MediaSampleRole role) {
+  const AVCodecParameters *codec = stream->codecpar;
+  if (codec->codec_id == AV_CODEC_ID_NONE ||
+      codec->codec_tag == MKTAG('e', 'n', 'c', 'v') ||
+      codec->codec_tag == MKTAG('e', 'n', 'c', 'a') ||
+      (stream->disposition & AV_DISPOSITION_ATTACHED_PIC))
+    return false;
+#if LIBAVCODEC_VERSION_MAJOR >= 61
+  if (av_packet_side_data_get(codec->coded_side_data, codec->nb_coded_side_data,
+                              AV_PKT_DATA_ENCRYPTION_INIT_INFO) ||
+      av_packet_side_data_get(codec->coded_side_data, codec->nb_coded_side_data,
+                              AV_PKT_DATA_ENCRYPTION_INFO))
+    return false;
+#endif
+  const char *name = avcodec_get_name(codec->codec_id);
+  HlsSampleStream *out;
+  switch (codec->codec_type) {
+  case AVMEDIA_TYPE_VIDEO:
+    out = &sample->av.video;
+    if ((role != SAMPLE_VIDEO && role != SAMPLE_AV) || codec->width <= 0 || codec->height <= 0)
+      return false;
+    out->width = (uint32_t)codec->width;
+    out->height = (uint32_t)codec->height;
+    break;
+  case AVMEDIA_TYPE_AUDIO:
+    out = &sample->av.audio;
+#if LIBAVCODEC_VERSION_MAJOR >= 59
+    int channels = codec->ch_layout.nb_channels;
+#else
+    int channels = codec->channels;
+#endif
+    if ((role != SAMPLE_AUDIO && role != SAMPLE_AV) || codec->sample_rate <= 0 || channels <= 0)
+      return false;
+    out->sample_rate = (uint32_t)codec->sample_rate;
+    out->channels = (uint32_t)channels;
+    break;
+  case AVMEDIA_TYPE_SUBTITLE:
+    if (role != SAMPLE_SUBTITLE ||
+        (codec->codec_id != AV_CODEC_ID_WEBVTT && codec->codec_id != AV_CODEC_ID_SUBRIP))
+      return false;
+    out = &sample->subtitle;
+    break;
+  default:
+    return false;
+  }
+  if (out->codec[0] || strlen(name) >= sizeof(out->codec))
+    return false;
+  strcpy(out->codec, name);
+  out->profile = codec->profile;
+  return true;
+}
+
+static bool record_sample_packet(MuxerControl *control, const AVPacket *packet,
+                                 const AVStream *stream) {
+  if ((packet->flags & AV_PKT_FLAG_CORRUPT) || !packet->size ||
+      av_packet_get_side_data(packet, AV_PKT_DATA_ENCRYPTION_INFO, NULL) ||
+      av_packet_get_side_data(packet, AV_PKT_DATA_ENCRYPTION_INIT_INFO, NULL))
+    return false;
+  int64_t dts = packet->dts == AV_NOPTS_VALUE ? packet->pts : packet->dts;
+  if (dts == AV_NOPTS_VALUE || stream->time_base.num <= 0 || stream->time_base.den <= 0)
+    return false;
+  dts = av_rescale_q(dts, stream->time_base, AV_TIME_BASE_Q);
+  if (dts == INT64_MIN || dts == INT64_MAX)
+    return false;
+  HlsSampleStream *sample = &control->sample->av.audio;
+  bool *seen = &control->saw_audio_packet;
+  if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+    sample = &control->sample->av.video;
+    seen = &control->saw_video_packet;
+  } else if (stream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+    sample = &control->sample->subtitle;
+    seen = &control->saw_subtitle_packet;
+    int64_t duration = av_rescale_q(packet->duration, stream->time_base, AV_TIME_BASE_Q);
+    int64_t end = dts;
+    if (duration <= 0 || !shift_time(&end, duration))
+      return false;
+    if (!*seen || end > control->sample->subtitle_end_us)
+      control->sample->subtitle_end_us = end;
+  }
+  if (*seen && dts < sample->last_dts_us)
+    return false;
+  if (!*seen) {
+    sample->first_dts_us = dts;
+    *seen = true;
+  }
+  sample->last_dts_us = dts;
+  return true;
+}
+
 static MuxerResult open_source(Source *source, const MuxerInput *input,
                                AVFormatContext *output,
-                               MuxerControl *control) {
+                               MuxerControl *control, MediaSampleRole role) {
   source->media = avformat_alloc_context();
   source->io = file_io(input->file, false);
   source->packet = av_packet_alloc();
@@ -303,10 +396,14 @@ static MuxerResult open_source(Source *source, const MuxerInput *input,
   if (!source->media->nb_streams ||
       source->media->nb_streams > MAX_STREAMS - output->nb_streams)
     return MUXER_INVALID_INPUT;
+  if (control->sample && source->media->nb_streams > (role == SAMPLE_AV ? 2u : 1u))
+    return MUXER_INVALID_INPUT;
   source->offset_us = input->offset_us;
   for (unsigned i = 0; i < source->media->nb_streams; ++i) {
     const AVStream *from = source->media->streams[i];
     source->stream_map[i] = -1;
+    if (control->sample && !describe_sample_stream(control->sample, from, role))
+      return MUXER_INVALID_INPUT;
     if (from->disposition & AV_DISPOSITION_ATTACHED_PIC) {
       if (from->attached_pic.size > 0) {
         int rc = add_picture(output, control->options->format, from->attached_pic.data,
@@ -356,6 +453,8 @@ static MuxerResult open_source(Source *source, const MuxerInput *input,
         to->disposition |= AV_DISPOSITION_FORCED;
     }
   }
+  if (control->sample && role == SAMPLE_AV && !control->sample->av.video.codec[0])
+    return MUXER_INVALID_INPUT;
   if (av_dict_copy(&output->metadata, source->media->metadata, AV_DICT_DONT_OVERWRITE) < 0 ||
       copy_chapters(output, source) < 0)
     return MUXER_IO_ERROR;
@@ -410,7 +509,10 @@ static MuxerResult copy_packets(AVFormatContext *output, Source *sources,
       return MUXER_OK;
     Source *source = &sources[next];
     AVPacket *packet = source->packet;
-    AVRational input_base = source->media->streams[packet->stream_index]->time_base;
+    const AVStream *stream = source->media->streams[packet->stream_index];
+    if (control->sample && !record_sample_packet(control, packet, stream))
+      return MUXER_INVALID_INPUT;
+    AVRational input_base = stream->time_base;
     packet->stream_index = source->stream_map[packet->stream_index];
     av_packet_rescale_ts(packet, input_base, output->streams[packet->stream_index]->time_base);
     packet->pos = -1;
@@ -424,8 +526,10 @@ static MuxerResult copy_packets(AVFormatContext *output, Source *sources,
   return MUXER_INTERRUPTED;
 }
 
-MuxerResult muxer_copy(const MuxerInput *inputs, size_t count, FILE *output_file,
-                      const MuxerOptions *options) {
+static MuxerResult copy_media(const MuxerInput *inputs, size_t count,
+                              FILE *output_file, const MuxerOptions *options,
+                              int64_t timeout_us, MediaSample *sample,
+                              const MediaSampleRole *roles) {
   static const char *const formats[] = {"mp4", "matroska", "webm", "ipod"};
   if (!inputs || !count || count > MAX_INPUTS || !output_file || !options ||
       (unsigned)options->format >= sizeof(formats) / sizeof(*formats))
@@ -433,9 +537,9 @@ MuxerResult muxer_copy(const MuxerInput *inputs, size_t count, FILE *output_file
   for (size_t i = 0; i < count; ++i)
     if (!inputs[i].file || inputs[i].file == output_file)
       return MUXER_INVALID_INPUT;
-  MuxerControl control = {.options = options};
-  if (options->timeout_sec > 0)
-    control.deadline = av_gettime_relative() + (int64_t)options->timeout_sec * AV_TIME_BASE;
+  MuxerControl control = {.options = options, .sample = sample};
+  if (timeout_us > 0)
+    control.deadline = av_gettime_relative() + timeout_us;
   if (interrupted(&control))
     return MUXER_INTERRUPTED;
   AVFormatContext *output = NULL;
@@ -449,7 +553,8 @@ MuxerResult muxer_copy(const MuxerInput *inputs, size_t count, FILE *output_file
   output->io_open = deny_open;
   output->interrupt_callback = (AVIOInterruptCB){interrupted, &control};
   for (size_t i = 0; i < count; ++i) {
-    result = open_source(&sources[i], &inputs[i], output, &control);
+    result = open_source(&sources[i], &inputs[i], output, &control,
+                         roles ? roles[i] : SAMPLE_AV);
     if (result != MUXER_OK)
       goto cleanup;
   }
@@ -470,6 +575,11 @@ MuxerResult muxer_copy(const MuxerInput *inputs, size_t count, FILE *output_file
   if (write_pictures(output) < 0)
     goto cleanup;
   result = copy_packets(output, sources, count, &control);
+  if (result == MUXER_OK && sample &&
+      (control.saw_audio_packet != !!sample->av.audio.codec[0] ||
+       control.saw_video_packet != !!sample->av.video.codec[0] ||
+       control.saw_subtitle_packet != !!sample->subtitle.codec[0]))
+    result = MUXER_INVALID_INPUT;
   if (result == MUXER_OK) {
     rc = av_write_trailer(output);
     avio_flush(io);
@@ -487,4 +597,58 @@ cleanup:
   avformat_free_context(output);
   free_io(&io);
   return result;
+}
+
+MuxerResult muxer_copy(const MuxerInput *inputs, size_t count, FILE *output_file,
+                      const MuxerOptions *options) {
+  int64_t timeout = options ? (int64_t)options->timeout_sec * AV_TIME_BASE : 0;
+  return copy_media(inputs, count, output_file, options, timeout, NULL, NULL);
+}
+
+MuxerResult media_mux_verified(const MuxerInput *inputs, const MediaSampleRole *roles,
+                               size_t count, FILE *output, const MuxerOptions *options,
+                               bool audio_expected) {
+  if (!roles || count > 3 || !options)
+    return MUXER_INVALID_INPUT;
+  MediaSample actual = {0};
+  int64_t timeout = (int64_t)options->timeout_sec * AV_TIME_BASE;
+  MuxerResult result = copy_media(inputs, count, output, options, timeout, &actual, roles);
+  if (result == MUXER_OK && (actual.av.audio.codec[0] != '\0') != audio_expected)
+    return MUXER_INVALID_INPUT;
+  return result;
+}
+
+bool media_mux_sample(const MuxerInput *inputs, const MediaSampleRole *roles,
+                      size_t count, FILE *output, MuxerFormat format,
+                      const _Atomic bool *cancel, int timeout_ms, MediaSample *sample) {
+  if (!sample)
+    return false;
+  *sample = (MediaSample){0};
+  if (!roles || count > 3 || timeout_ms <= 0)
+    return false;
+  MediaSample verified = {0};
+  MuxerOptions options = {.format = format, .cancel = cancel};
+  if (copy_media(inputs, count, output, &options, (int64_t)timeout_ms * 1000,
+                 &verified, roles) != MUXER_OK)
+    return false;
+  *sample = verified;
+  return true;
+}
+
+bool hls_mux_sample(FILE *primary, FILE *audio, FILE *output, bool audio_only,
+                    const _Atomic bool *cancel, int timeout_ms, HlsSample *sample) {
+  if (!sample)
+    return false;
+  *sample = (HlsSample){0};
+  if (timeout_ms <= 0 || (audio_only && audio))
+    return false;
+  MediaSample verified;
+  MuxerInput inputs[] = {{.file = primary}, {.file = audio}};
+  MediaSampleRole roles[] = {audio_only ? SAMPLE_AUDIO : audio ? SAMPLE_VIDEO : SAMPLE_AV,
+                             SAMPLE_AUDIO};
+  if (!media_mux_sample(inputs, roles, audio ? 2 : 1, output, MUXER_MP4, cancel,
+                        timeout_ms, &verified))
+    return false;
+  *sample = verified.av;
+  return true;
 }

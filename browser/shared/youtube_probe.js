@@ -181,7 +181,7 @@ globalThis.CdmYouTubeProbe = {
       timer = setTimeout(() => finish(false), 3000);
       try {
         if (video.paused) {
-          // Do not start playback merely to obtain authorization. The overlay
+          // Do not start playback merely to obtain authorization. The popup
           // asks the user to keep the video playing and retry.
           finish(false);
         } else if (Number.isFinite(video.currentTime)) {

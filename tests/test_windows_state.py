@@ -60,11 +60,14 @@ def running_daemon(executable, env, transcript, *, cwd=None, expected_exit=0):
 def check_db(path, expected_rows, *, legacy_checkpoint=False):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
-        assert db.execute("PRAGMA user_version").fetchone() == (18,)
+        assert db.execute("PRAGMA user_version").fetchone() == (19,)
         rows = db.execute("SELECT id, url, status FROM downloads ORDER BY id").fetchall()
         assert rows == expected_rows, rows
         if legacy_checkpoint:
             assert db.execute("SELECT bytes_done FROM chunks WHERE download_id = 77").fetchone() == (40,)
+            assert db.execute(
+                "SELECT strict_stream, stream_layout FROM downloads WHERE id = 77"
+            ).fetchone() == (0, "")
 
 
 def startup_failure(executable, env, path, expected_error):

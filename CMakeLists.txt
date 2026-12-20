@@ -189,6 +189,7 @@ target_link_libraries(cdm_sqlite INTERFACE ${SQLite3_LIBRARIES})
 set(PLATFORM_SOURCES
     src/platform/bandwidth.c
     src/platform/curl_client.c
+    src/platform/curl_stream.c
     src/platform/daemon_autostart.c
     src/platform/diskspace.c
     src/platform/file_io.c
@@ -381,6 +382,16 @@ if(BUILD_TESTING)
     add_test(NAME test_hls COMMAND test_hls)
     find_package(Python3 COMPONENTS Interpreter)
     if(UNIX AND NOT WIN32 AND Python3_Interpreter_FOUND)
+        add_executable(stream_fetch_driver tests/stream_fetch_driver.c
+                       src/platform/curl_stream.c)
+        target_compile_definitions(stream_fetch_driver PRIVATE CDM_STREAM_FETCH_FIXTURE=1)
+        downloadmgr_enable_warnings(stream_fetch_driver)
+        downloadmgr_enable_sanitizer(stream_fetch_driver)
+        target_link_libraries(stream_fetch_driver PRIVATE downloadmgr_core)
+        add_test(NAME test_stream_fetch COMMAND ${Python3_EXECUTABLE} -B
+                 ${CMAKE_SOURCE_DIR}/tests/test_stream_fetch.py
+                 $<TARGET_FILE:stream_fetch_driver>)
+        set_tests_properties(test_stream_fetch PROPERTIES SKIP_RETURN_CODE 77)
         add_executable(hls_download_driver tests/hls_download_driver.c)
         downloadmgr_enable_warnings(hls_download_driver)
         downloadmgr_enable_sanitizer(hls_download_driver)

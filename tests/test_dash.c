@@ -1,7 +1,190 @@
 // SPDX-License-Identifier: MIT
 #include "../src/engine/dash.h"
+#include "../src/platform/curl_stream.h"
 #include <criterion/criterion.h>
 #include <string.h>
+
+#define TEST_MPD "https://example.invalid/main.mpd"
+
+typedef struct {
+  const char *url;
+  const void *data;
+  size_t size;
+} DashResource;
+
+typedef struct {
+  DashResource files[8];
+  unsigned requests;
+  size_t bytes;
+} DashOrigin;
+
+static size_t fixture(const char *name, unsigned char *data, size_t capacity) {
+  const char *slash = strrchr(__FILE__, '/');
+  if (!slash)
+    slash = strrchr(__FILE__, '\\');
+  cr_assert_not_null(slash);
+  char path[4096];
+  int n = snprintf(path, sizeof(path), "%.*sfixtures/%s",
+                   (int)(slash - __FILE__ + 1), __FILE__, name);
+  cr_assert(n > 0 && (size_t)n < sizeof(path));
+  FILE *file = fopen(path, "rb");
+  cr_assert_not_null(file, "%s", path);
+  size_t size = fread(data, 1, capacity, file);
+  cr_assert(feof(file) && !ferror(file) && size);
+  fclose(file);
+  return size;
+}
+
+static bool read_dash(void *context, CurlStreamBudget *budget, const char *url,
+                      uint64_t start, uint64_t count, unsigned char *data,
+                      size_t capacity, size_t *bytes) {
+  DashOrigin *origin = context;
+  cr_assert(budget->requests_left && budget->bytes_left);
+  budget->requests_left--;
+  origin->requests++;
+  *bytes = 0;
+  const char *base = "https://example.invalid/";
+  cr_assert(strncmp(base, url, strlen(base)) == 0);
+  for (size_t i = 0; i < sizeof(origin->files) / sizeof(origin->files[0]); i++) {
+    const DashResource *file = &origin->files[i];
+    if (!file->url || strcmp(file->url, url + strlen(base)) != 0)
+      continue;
+    if (start > file->size || count > file->size - start)
+      return false;
+    size_t size = count ? (size_t)count : file->size;
+    if (size > capacity || size > budget->bytes_left)
+      return false;
+    memcpy(data, (const char *)file->data + start, size);
+    *bytes = size;
+    origin->bytes += size;
+    budget->bytes_left -= size;
+    return true;
+  }
+  return false;
+}
+
+static bool verify_dash(DashOrigin *origin, const char *manifest, const char *id,
+                        DashVerifiedChoice *choice) {
+  origin->files[0] = (DashResource){"main.mpd", manifest, strlen(manifest)};
+  origin->requests = 0;
+  origin->bytes = 0;
+  CurlStreamBudget budget = curl_stream_budget(TEST_MPD, NULL);
+  return dash_preflight_read(&budget, id, choice, read_dash, origin);
+}
+
+Test(dash_preflight, verifies_template_list_and_self_contained_base) {
+  const char *const layouts[] = {
+      "<SegmentTemplate media='v$Number$.mp4' duration='1'/>",
+      "<SegmentList><Initialization sourceURL='v1.mp4' range='0-844'/>"
+      "<SegmentURL media='v1.mp4' mediaRange='845-1022'/></SegmentList>",
+      "<BaseURL>v1.mp4</BaseURL><SegmentBase indexRange='1023-1089'>"
+      "<Initialization range='0-844'/></SegmentBase>",
+  };
+  unsigned char video[4096];
+  size_t size = fixture("sabr/video.mp4", video, sizeof(video));
+  DashOrigin origin = {.files = {{0}, {"v1.mp4", video, size}}};
+  for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); i++) {
+    char manifest[1024];
+    snprintf(manifest, sizeof(manifest), "<MPD type='static' mediaPresentationDuration='PT1S'>"
+        "<Period><AdaptationSet contentType='video'><Representation bandwidth='100'>"
+        "%s</Representation></AdaptationSet></Period></MPD>", layouts[i]);
+    DashVerifiedChoice proof = {0};
+    cr_assert(verify_dash(&origin, manifest, NULL, &proof), "layout %zu", i);
+    cr_assert_str_eq(proof.media.selection, "v0.100");
+    cr_assert_str_eq(proof.media.extension, ".mp4");
+    cr_assert_str_eq(proof.media.sample.video.codec, "mpeg4");
+    cr_assert_eq(proof.media.sample.video.width, 16);
+    cr_assert_eq(proof.media.sample.audio.codec[0], 0);
+    cr_assert_eq(origin.requests, i == 1 ? 3 : 2);
+    cr_assert_eq(origin.bytes, strlen(manifest) + (i == 1 ? 1023 : size));
+  }
+}
+
+Test(dash_preflight, ranks_main_audio_and_proves_exact_container_and_subtitle) {
+  const char manifest[] = "<MPD><Period><AdaptationSet mimeType='video/webm'>"
+      "<Representation bandwidth='100'><BaseURL>video.webm</BaseURL><SegmentBase/>"
+      "</Representation></AdaptationSet><AdaptationSet mimeType='audio/webm' lang='deu'>"
+      "<Role schemeIdUri='urn:mpeg:dash:role:2011' value='alternate'/>"
+      "<Representation bandwidth='300'><BaseURL>audio.webm</BaseURL><SegmentBase/>"
+      "</Representation></AdaptationSet><AdaptationSet mimeType='audio/mp4' lang='eng'>"
+      "<Role schemeIdUri='urn:mpeg:dash:role:2011' value='main'/>"
+      "<Representation bandwidth='200'><BaseURL>audio.m4a</BaseURL><SegmentBase/>"
+      "</Representation></AdaptationSet><AdaptationSet mimeType='text/vtt' lang='fra'>"
+      "<Representation bandwidth='1'><BaseURL>captions.vtt</BaseURL><SegmentBase/>"
+      "</Representation></AdaptationSet><AdaptationSet mimeType='application/x-srt' lang='eng'>"
+      "<Representation bandwidth='1'><BaseURL>captions.srt</BaseURL><SegmentBase/>"
+      "</Representation></AdaptationSet><AdaptationSet mimeType='text/vtt'>"
+      "<Representation bandwidth='1'><SegmentList><SegmentURL media='captions.vtt'/>"
+      "<SegmentURL media='second.vtt'/></SegmentList></Representation></AdaptationSet></Period></MPD>";
+  unsigned char video[4096], opus[4096], aac[4096];
+  static const char vtt[] = "WEBVTT\n\n00:00.000 --> 00:00.100\nSalut\n";
+  static const char srt[] = "1\n00:00:00,000 --> 00:00:00,100\nHello\n";
+  DashOrigin origin = {.files = {{0},
+      {"video.webm", video, fixture("remux/video.webm", video, sizeof(video))},
+      {"audio.webm", opus, fixture("sabr/audio.webm", opus, sizeof(opus))},
+      {"audio.m4a", aac, fixture("sabr/audio.m4a", aac, sizeof(aac))},
+      {"captions.vtt", vtt, sizeof(vtt) - 1}, {"captions.srt", srt, sizeof(srt) - 1}}};
+  DashVerifiedChoice proof = {0};
+  cr_assert(verify_dash(&origin, manifest, NULL, &proof));
+  cr_assert_str_eq(proof.media.selection, "v0.100|a1");
+  cr_assert_str_eq(proof.media.extension, ".mkv");
+  cr_assert_str_eq(proof.media.sample.video.codec, "vp9");
+  cr_assert_str_eq(proof.media.sample.audio.codec, "aac");
+  cr_assert_str_eq(proof.media.audio_language, "eng");
+  cr_assert_eq(proof.subtitle_codec[0], 0);
+  cr_assert(verify_dash(&origin, manifest, "v0.100|a0", &proof));
+  cr_assert_str_eq(proof.media.extension, ".webm");
+  cr_assert_str_eq(proof.media.sample.audio.codec, "opus");
+  cr_assert(verify_dash(&origin, manifest, "v0.100|a0|s0", &proof));
+  cr_assert_eq(origin.requests, 4);
+  cr_assert_eq(origin.bytes, strlen(manifest) + origin.files[1].size +
+               origin.files[2].size + sizeof(vtt) - 1);
+  cr_assert_str_eq(proof.media.extension, ".mkv");
+  cr_assert_str_eq(proof.subtitle_codec, "webvtt");
+  cr_assert_str_eq(proof.subtitle_language, "fra");
+  cr_assert(verify_dash(&origin, manifest, "v0.100|a1|s1", &proof));
+  cr_assert_str_eq(proof.subtitle_codec, "subrip");
+  cr_assert_not(verify_dash(&origin, manifest, "v0.100|a1|s2", &proof));
+  cr_assert_eq(origin.requests, 1);
+  origin.files[3].url = "missing.m4a";
+  cr_assert(verify_dash(&origin, manifest, NULL, &proof));
+  cr_assert_str_eq(proof.media.selection, "v0.100|a0");
+}
+
+Test(dash_preflight, rejects_protection_dynamic_periods_and_external_indexes) {
+  const char *const roots[] = {"<MPD><ContentProtection/><Period>",
+      "<MPD><Period><ContentProtection/>", "<MPD type='dynamic'><Period>",
+      "<MPD><Period/><Period>", "<MPD><Period>", "<MPD><Period>"};
+  const char *const tracks[] = {"", "", "", "", "<ContentProtection/>",
+      "<SegmentBase><RepresentationIndex sourceURL='external.sidx'/></SegmentBase>"};
+  unsigned char video[4096];
+  size_t size = fixture("sabr/video.mp4", video, sizeof(video));
+  DashOrigin origin = {.files = {{0}, {"v.mp4", video, size}}};
+  DashVerifiedChoice proof = {0};
+  for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+    char manifest[1024];
+    snprintf(manifest, sizeof(manifest), "%s<AdaptationSet contentType='video'>"
+        "<Representation bandwidth='100'><BaseURL>v.mp4</BaseURL>%s%s"
+        "</Representation></AdaptationSet></Period></MPD>", roots[i], tracks[i],
+        i == 5 ? "" : "<SegmentBase/>");
+    cr_assert_not(verify_dash(&origin, manifest, "v0.100", &proof));
+    cr_assert_eq(origin.requests, 1, "manifest %zu", i);
+  }
+  /* A protected sample entry in an otherwise clear-looking MPD. */
+  size_t tag = 0;
+  for (size_t i = 0; i + 4 < size; i++)
+    if (memcmp(video + i, "mp4v", 4) == 0) {
+      tag = i;
+      break;
+    }
+  cr_assert(tag);
+  memcpy(video + tag, "encv", 4);
+  cr_assert_not(verify_dash(&origin, "<MPD><Period><AdaptationSet contentType='video'>"
+      "<Representation bandwidth='100'><BaseURL>v.mp4</BaseURL><SegmentBase/>"
+      "</Representation></AdaptationSet></Period></MPD>", "v0.100", &proof));
+  cr_assert_eq(origin.requests, 2);
+  cr_assert_eq(proof.media.extension[0], 0);
+}
 static DashManifest parse_ok(const char *xml) {
   DashManifest out = {0};
   char error[128];
@@ -38,6 +221,22 @@ Test(dash, number_inheritance_and_selection) {
   cr_assert_eq(m.video.segments[2].time, 40);
   cr_assert_eq(m.audio.segment_count, 2);
   cr_assert_eq(m.audio.timescale, 2);
+  dash_manifest_free(&m);
+}
+Test(dash, stream_policy_checks_resolved_initialization_and_media) {
+  const char *manifest = "https://example.invalid/dir/main.mpd";
+  DashManifest m = parse_ok(
+      "<MPD mediaPresentationDuration='PT2S'><Period>"
+      "<AdaptationSet mimeType='video/mp4'><Representation id='video' "
+      "bandwidth='10'><BaseURL>https://EXAMPLE.invalid:443/media/</BaseURL>"
+      "<SegmentList timescale='1' duration='1'>"
+      "<Initialization sourceURL='video.mp4' range='0-9'/>"
+      "<SegmentURL media='video.mp4' mediaRange='10-19'/>"
+      "<SegmentURL media='https://cdn.example.invalid/video.mp4' mediaRange='20-29'/>"
+      "</SegmentList></Representation></AdaptationSet></Period></MPD>");
+  cr_assert(curl_stream_url_allowed(manifest, m.video.initialization_url));
+  cr_assert(curl_stream_url_allowed(manifest, m.video.segments[0].url));
+  cr_assert_not(curl_stream_url_allowed(manifest, m.video.segments[1].url));
   dash_manifest_free(&m);
 }
 Test(dash, timeline_time_and_negative_repeat) {

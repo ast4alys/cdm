@@ -48,7 +48,7 @@ function renderMedia() {
       const download = button(label, async () => {
         download.disabled = true;
         try {
-          const result = await send({type: "cdm_popup_media_offer", id: track.candidateId || row.id,
+          const result = await send({type: "cdm_popup_media_offer", id: row.id,
             frameId: row.frameId || 0, ...(track.id ? {selection: {video: track.id}} : {})});
           if (!result?.ok) {
             status(result?.refreshRequired ? "Keep the video playing and try again." : "This media could not be offered.", true);

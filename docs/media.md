@@ -2,9 +2,8 @@
 
 The Chromium and Firefox extensions detect direct audio and video files and
 supported HLS and DASH manifests by default on permitted HTTP(S) pages. During
-playback, open the toolbar popup or use **Download with cdm** on the video
-player. Choose a file or stream, then confirm in the native popup. Extension
-Options also lists recent candidates.
+playback, open the extension toolbar popup. Choose a file, stream, or supported
+quality, then confirm the destination in cdm.
 
 On public YouTube watch pages, cdm discovers available MP4 qualities during
 playback. It uses player metadata immediately when available; the fallback
@@ -29,12 +28,15 @@ a fresh offer supplies it. The daemon starts the tracks over and scans the
 published output, including any separate audio file, before reporting completion.
 Live browser handoff on Windows is a Phase 6 verification item.
 
-Other supported sites use the same in-player control. Direct files show
-**Original quality** (including ordinary MP4/WebM byte-range playback). HLS/DASH
-keep **Automatic quality** as the default and, when a bounded manifest probe
-succeeds, offer video resolution/bitrate choices with codec metadata. DASH also
+### Direct files and segmented streams
+
+Direct audio and video are offered as observed files, including MP4 or WebM
+delivered in byte ranges. HLS and DASH keep **Automatic quality** as the
+default. When the bounded manifest probe succeeds, the popup offers video
+resolution and bitrate choices with codec metadata. The confirmation window
 supports selecting one audio representation. Selection IDs contain only an
-ordinal and bandwidth; signed manifest/variant URLs stay in daemon memory.
+ordinal and, for video, bandwidth. Catalog choices that have yet to start
+are held in memory.
 Stale or reordered selections fail with a refreshable error instead of silently
 choosing another track. The native remuxer exposes matching HLS alternate audio
 and standalone HLS/DASH subtitle renditions for selection. HLS with external
@@ -69,10 +71,12 @@ a private NTFS stage tied to the job and reservation. DASH shares the HLS asset
 downloader across platforms and keeps separate resume state for each track.
 The resume journal tracks manifest layout, validators and SHA-256 digests.
 Missing or changed validators and damaged assets trigger another download.
-Browser context lives in memory and is lost on daemon restart.
+Browser context lives in memory and is lost on daemon restart. Existing
+schema v19 rows with a verified stream layout still use their saved manifest
+checks and require a successful remux.
 
-After a complete HLS transfer, CDM tries to remux the staged output in
-process. Plain HLS downloads can retain their original container if remuxing
+After a complete HLS transfer, CDM tries to remux the staged output
+in process. Plain HLS downloads can retain their original container if remuxing
 fails. Explicit MP4 or alternate rendition output requires a successful
 remux. DASH can retain both downloaded tracks and persist the companion
 audio path in `downloads.companion_path`. On Windows, publication records the
@@ -84,8 +88,8 @@ Run `cmake --build build -j` and
 `test_hls`, `test_hls_download`, `test_dash`, `test_dash_download`,
 `test_spawn`, `test_db`, `test_ipc_socket`, `test_browser_extensions`, and
 `test_browser_media_selection`.
-HTTP fixtures bind to `127.0.0.1`. Installed-browser and real-stream behavior
-remain manual release checks; see `docs/RELEASE_CHECKLIST.md`.
+HTTP fixtures bind to `127.0.0.1`. Installed-browser checks with real HLS and
+DASH streams remain part of [release qualification](RELEASE_CHECKLIST.md).
 
 ### Capture and acquisition
 

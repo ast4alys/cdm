@@ -3,8 +3,11 @@
 #define ENGINE_HLS_H
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include "../core/download_record.h"
 
 #define HLS_URL_MAX 2048
 #define HLS_MAX_SEGMENTS 4096
@@ -70,6 +73,7 @@ typedef struct {
 
 typedef struct {
   bool is_master, end_list;
+  bool has_key_declaration, has_discontinuity_sequence;
   uint64_t version, target_duration,
       media_sequence; // target duration in seconds
   uint64_t
@@ -87,6 +91,7 @@ typedef struct {
   size_t segment_count;
   HlsMap *maps;
   size_t map_count;
+  char stream_digest[65]; // populated only by the strict manifest reader
 } HlsPlaylist;
 
 /* Pure, bounded parser: no I/O, no global mutable state. HTTP(S) URIs only.
@@ -132,6 +137,54 @@ HlsResult hls_catalog_json(const HlsPlaylist *playlist, char *output,
  * subtitle renditions with a common timestamp translation. Empty selects the automatic highest-bandwidth variant.
  */
 struct Download;
+struct CurlStreamBudget;
+typedef struct {
+  char codec[32];
+  uint32_t width, height;
+  uint32_t sample_rate, channels;
+  int profile;
+  int64_t first_dts_us, last_dts_us;
+} HlsSampleStream;
+
+typedef struct {
+  HlsSampleStream video, audio;
+} HlsSample;
+
+typedef struct {
+  char selection[HLS_SELECTION_MAX];
+  char extension[8];
+  char audio_language[64], audio_name[128];
+  uint64_t bandwidth;
+  double duration;
+  HlsSample sample;
+  char stream_layout[STREAM_LAYOUT_SIZE];
+} HlsVerifiedChoice;
+
+typedef bool (*HlsPreflightGet)(void *context, struct CurlStreamBudget *budget,
+                                const char *url, uint64_t start, uint64_t count,
+                                unsigned char *buffer, size_t capacity,
+                                size_t *length);
+
+/* NULL/empty selection chooses the highest verified video and default audio.
+ * A nonempty selection must name one exact catalog tuple. */
+void stream_layout_init(char layout[STREAM_LAYOUT_SIZE]);
+bool stream_layout_matches(const char *layout, unsigned part, const void *data, size_t bytes);
+bool stream_layout_set(char layout[STREAM_LAYOUT_SIZE], unsigned part, const void *data, size_t bytes);
+bool hls_stream_layout_matches(struct CurlStreamBudget *budget, const char *selection,
+                               const char *layout);
+/* Engine-level read seam. The reader consumes the supplied shared budget. */
+bool hls_preflight_read(struct CurlStreamBudget *budget, const char *selection,
+                        HlsVerifiedChoice *choice, HlsPreflightGet get,
+                        void *context);
+
+/* Packet-copy sample verification. Files are private seekable scratch inputs. */
+bool hls_mux_sample(FILE *primary, FILE *audio, FILE *output, bool audio_only,
+                    const _Atomic bool *cancel, int timeout_ms,
+                    HlsSample *sample);
+/* Bounded anonymous manifest GET shared by HLS and DASH preflight. */
+bool hls_fetch_stream_manifest(struct CurlStreamBudget *budget, const char *url,
+                               unsigned char *buffer, size_t capacity,
+                               size_t *length);
 /* VOD engine; same return convention as engine_run_download. */
 int hls_run_download(struct Download *download);
 /* Shared manifest/asset transfer for DASH: no queue/DB completion or remux.

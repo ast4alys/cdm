@@ -9,6 +9,12 @@ list the commits between release tags.
 
 ## [Unreleased]
 
+### Removed
+
+- Chromium and Firefox offer detected media exclusively through the extension
+  toolbar popup. The in-page video pill, legacy player button, and media
+  picker in Options have been removed.
+
 ## [0.5.1-rc2] - 2026-12-15
 
 _No changes recorded._

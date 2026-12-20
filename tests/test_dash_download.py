@@ -1,5 +1,6 @@
 """Loopback-only DASH dispatch, retained-track persistence and merge smoke."""
 import http.server
+import json
 from contextlib import closing
 import os
 from pathlib import Path
@@ -191,6 +192,28 @@ def main(driver):
                     "-show_entries", "stream=codec_name:stream_tags=language",
                     "-of", "csv=p=0", published], text=True, timeout=10)
                 assert streams.strip() == "subrip,eng"
+
+            bodies["/alternate.m4a"] = a.read_bytes()
+            bodies["/main.mpd"] = bodies["/main.mpd"].replace(b"</Period>", b"""
+                <AdaptationSet mimeType="audio/mp4" lang="jpn">
+                  <Representation bandwidth="1"><SegmentList>
+                    <SegmentURL media="alternate.m4a"/>
+                  </SegmentList></Representation>
+                </AdaptationSet></Period>""")
+            folder = root / "mixed-exact-renditions"
+            rc, error = attempt(folder, "/definitely/missing", "dash:v0.100|a1|s0")
+            assert rc == 0, error
+            with closing(sqlite3.connect(folder / "db.sqlite")) as db:
+                published = Path(db.execute("SELECT dest_path FROM downloads").fetchone()[0])
+            assert published.suffix == ".mkv" and published.read_bytes().startswith(b"\x1a\x45\xdf\xa3")
+            if ffprobe:
+                probe = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-show_streams",
+                    "-of", "json", str(published)], text=True, timeout=10))
+                streams = probe["streams"]
+                assert [(s["codec_type"], s["codec_name"]) for s in streams] == [
+                    ("video", "vp9"), ("audio", "aac"), ("subtitle", "subrip")], streams
+                assert streams[1].get("tags", {}).get("language") == "jpn", streams[1]
+                assert streams[2].get("tags", {}).get("language") == "eng", streams[2]
 
     finally:
         server.shutdown()

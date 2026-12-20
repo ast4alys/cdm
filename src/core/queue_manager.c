@@ -216,6 +216,10 @@ static uint32_t add_download(const char *url, const char *dest_path,
   d->dest_path[sizeof(d->dest_path) - 1] = '\0';
   atomic_store(&d->auto_filename, auto_filename);
   d->media_kind = opts ? opts->media_kind : DOWNLOAD_MEDIA_NONE;
+  if (opts && opts->strict_stream) {
+    d->strict_stream = true;
+    memcpy(d->stream_layout, opts->stream_layout, sizeof(d->stream_layout));
+  }
   d->site_grab = opts && opts->site_grab;
   d->site_grab_public = opts && opts->site_grab_public;
   if (opts) {
@@ -941,7 +945,7 @@ int queue_manager_refresh_url(uint32_t id) {
   Download *d = g_head;
   while (d && d->id != id) d = d->next;
   if (!d) { dm_mutex_unlock(&g_mutex); return IPC_RESULT_NOT_FOUND; }
-  if (d->status == DOWNLOAD_ACTIVE ||
+  if (d->strict_stream || d->status == DOWNLOAD_ACTIVE ||
       (d->requires_browser_context && !d->request)) {
     dm_mutex_unlock(&g_mutex);
     return IPC_RESULT_REJECTED;

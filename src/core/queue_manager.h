@@ -36,6 +36,8 @@ typedef struct RequestOptions {
   bool site_grab; // legacy persisted external-site flag; execution is disabled
   bool site_grab_public; // legacy persisted consent flag
   char site_format_id[64]; // legacy persisted format ID
+  bool strict_stream;
+  char stream_layout[STREAM_LAYOUT_SIZE];
   bool site_format_has_audio;
   bool public_audio_context; // only a companion URL and optional public player origin
   char media_cover_base64[IPC_MEDIA_COVER_BASE64_MAX + 1];
@@ -81,6 +83,8 @@ typedef struct Download {
   bool site_grab; // immutable after queue publication; persisted
   bool site_grab_public; // immutable after queue publication; persisted
   char site_format_id[64]; // immutable after queue publication; persisted
+  bool strict_stream;
+  char stream_layout[STREAM_LAYOUT_SIZE];
   bool site_format_has_audio;
   char last_error[256]; // queue mutex; redacted diagnostic
   uint32_t queue_id; // 1 = default queue; 0 maps to default for old rows

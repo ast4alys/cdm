@@ -1,13 +1,16 @@
 # Browser integration
 
-cdm offers HTTP(S) browser downloads to a native host and the Rust GPUI
-confirmation window. Chromium uses `downloads.onDeterminingFilename` for early
+cdm hands HTTP(S) browser downloads to its daemon through a native messaging
+host. Detected media is listed in the extension toolbar popup. Selecting a
+file or stream opens the Rust GPUI confirmation window.
+Chromium uses `downloads.onDeterminingFilename` for early
 interception, with `onCreated` as fallback; Firefox uses `onCreated`. Filters and
 per-site Ask/Always/Never policy are evaluated before cancellation. Cancellation
 starts before cookie/header lookup; an accepted offer is erased from browser
 history, while a rejected/failed offer is restored exactly once. Partial files
-created before cancellation are not guaranteed to be deleted. Link/page
-**Download with cdm** menu choices never cancel browser downloads.
+created before cancellation are not guaranteed to be deleted.
+**Download link with cdm** and **Download page with cdm** menu choices never
+cancel browser downloads.
 
 URL-only offers are the default. In the toolbar popup, enable browser-session
 capture per origin to grant optional cookie permission. Cookie, User-Agent, Referer, Origin, and Accept capture is bounded
@@ -118,7 +121,7 @@ are available on Linux.
    2 MiB. Click **Dismiss test** and dismiss the offer. Check that the browser
    downloads that file and CDM adds no second job. To check native messaging
    independently of automatic capture, right-click either link and choose
-   **Download with cdm**.
+   **Download link with cdm**.
 4. If the offer never opens, check the extension's background or service-worker
    console. Use the registry table above with `org.cdm.browser.windows` as the
    final key name. Its default value should point to the native messaging
@@ -227,45 +230,35 @@ unverified for the four added flags in this environment.
 
 ## Toolbar, handshake, and progress
 
-The action opens a toolbar popup with current-tab media and supported track
-choices, and per-site automation/session/Authorization controls. Downloads
-themselves are managed in cdm; the popup does not list the daemon queue or DB
-history. Badge count and single-download percentage update from daemon events.
-Options remains available for global filters and a list of recently detected media.
+The action opens a toolbar popup with current-tab media, supported track
+choices, and per-site automation, session, and Authorization controls. Use
+Options for global interception filters. Manage the queue and download
+history in cdm. The toolbar badge updates from daemon events.
 
-On connection the extension sends native `{type:"hello",protocol:1,...}`. The
-host responds with host/daemon versions and capability names. Hello-capable
-clients use one persistent v2 progress socket and a v20 offer-event
-subscription, with reconnect reconciliation; legacy clients retain the old
-polling behavior. Offer state and progress arrive as events, so no queue is
-duplicated in browser storage.
+On connection the extension sends native `{type:"hello",protocol:1,...}`.
+The host responds with host and daemon versions and capability names.
+Hello-capable clients use one persistent v2 progress socket and a v20
+offer-event subscription with reconnect reconciliation. Legacy clients retain
+their polling behavior.
 
 ## Detect and download media
 
-Media detection is active by default on HTTP(S) pages that the browser lets
-the extension access, including embedded HTTP(S) players. Start playback and
-open the toolbar popup or use **Download this video** when it appears on the
-player. A single choice opens CDM directly. When several choices are available,
-select one from the player menu. On YouTube, use **Download with cdm** and
-choose a quality. Confirm the
-filename and folder in CDM. The choices stay available if you cancel the offer.
-CDM uses the player title when available. For embedded Dailymotion videos
-whose catalog cannot be read, the menu can offer resolutions observed during
-playback. CDM remuxes compatible separate video and audio streams into the suggested MP4 in process.
+Media detection is active by default on permitted HTTP(S) pages, including
+embedded HTTP(S) players. Start playback and open the extension toolbar
+popup. Its media list is the only place the extension offers detected media.
+Select a direct file, stream, or available quality to review its filename and
+folder in cdm. The choices remain available after you cancel a confirmation.
 
-CDM detects direct audio and video using response types, filenames, and the
-source the player loaded. It also detects HLS and DASH manifests requested by
-web players, including players whose video element uses a Blob URL. Playable
-HLS and DASH variants depend on the native engines. See [media.md](media.md)
-for supported stream formats and native remuxing. DRM-protected
-playback, unsupported live streams, and browser-only Blob/data media with no
-transferable HTTP(S) source are outside this workflow.
+CDM observes response metadata for direct audio and video and detects HLS and
+DASH manifests, including those used by players with a Blob URL. Play a public
+YouTube video to see available qualities. If a quality needs fresh playback
+authorization, keep the video playing and refresh the media list. Supported
+layouts and remuxing are described in [Media downloads](media.md).
 
 Chromium and Firefox require HTTP(S) host access to observe playback requests,
-including requests to a separate CDN. The browser can prompt for this access
-on installation or upgrade. Cookie and Authorization sharing continue to
-require their existing opt-ins. Recent candidate URLs and metadata may be held
-in extension-only browser session memory so they survive background suspension.
+including requests to a separate CDN. Cookie and Authorization sharing
+require their existing opt-ins. Recent candidate URLs and metadata can be held
+in extension-only session memory across background suspension.
 
 ## Automatic interception settings
 
@@ -349,7 +342,8 @@ installation never edits a browser profile automatically.
   restarts. Reload it through `about:debugging` or install a signed package.
 
 Required permissions are `downloads`, `nativeMessaging`, `activeTab`,
-`contextMenus`, `storage`, `scripting`, `webRequest`, and HTTP(S) host access.
+`contextMenus`, `storage`, `scripting`, `webRequest`, `webNavigation`, and
+HTTP(S) host access.
 Optional `cookies` is requested by the site-specific user gesture. Extension
 context enablement and correlated headers are held in memory.
 
