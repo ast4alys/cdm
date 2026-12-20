@@ -57,6 +57,10 @@ class MediaOrigin(BaseHTTPRequestHandler):
                 if not self.server.release.wait(15):
                     return
         try:
+            if not head and self.headers.get("If-None-Match") == '"fixture-v1"':
+                self.send_response(304)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("ETag", '"fixture-v1"')
@@ -169,7 +173,7 @@ def check_pause_restart(case):
         path = case.output / "resume.m3u8"
         assert case.state(job) == ("DONE", str(path), "", ""), case.state(job)
         assert path.read_bytes() == TRACKS["first.ts"] + TRACKS["last.ts"]
-        assert case.requests() == {"resume.m3u8": 1, "last.ts": 1}
+        assert case.requests() == {"resume.m3u8": 1, "first.ts": 1, "last.ts": 1}
         assert case.scanned_path() == str(path)
     case.assert_history(job)
 

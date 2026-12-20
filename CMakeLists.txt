@@ -392,7 +392,7 @@ if(BUILD_TESTING)
                  ${CMAKE_SOURCE_DIR}/tests/test_stream_fetch.py
                  $<TARGET_FILE:stream_fetch_driver>)
         set_tests_properties(test_stream_fetch PROPERTIES SKIP_RETURN_CODE 77)
-        add_executable(hls_download_driver tests/hls_download_driver.c)
+        add_executable(hls_download_driver tests/hls_download_driver.c tests/worker_pool_fixture.c)
         downloadmgr_enable_warnings(hls_download_driver)
         downloadmgr_enable_sanitizer(hls_download_driver)
         target_link_libraries(hls_download_driver PRIVATE downloadmgr_core)
@@ -402,6 +402,9 @@ if(BUILD_TESTING)
         add_test(NAME test_hls_download COMMAND ${Python3_EXECUTABLE} -B
                  ${CMAKE_SOURCE_DIR}/tests/test_hls_download.py
                  $<TARGET_FILE:hls_download_driver>)
+        add_test(NAME test_hls_transport_retry COMMAND ${Python3_EXECUTABLE} -B
+                 ${CMAKE_SOURCE_DIR}/tests/test_hls_download.py
+                 $<TARGET_FILE:hls_download_driver> retry)
     endif()
 endif()
 

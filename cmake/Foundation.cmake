@@ -239,8 +239,8 @@ if(BUILD_TESTING)
                 "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")
             set_tests_properties(test_windows_youtube_context PROPERTIES TIMEOUT 60
                 RESOURCE_LOCK cdm_windows_daemon)
-            add_executable(hls_download_driver tests/hls_download_driver.c)
-            target_link_libraries(hls_download_driver PRIVATE cdm_windows_runtime)
+            add_executable(hls_download_driver tests/hls_download_driver.c tests/worker_pool_fixture.c)
+            target_link_libraries(hls_download_driver PRIVATE cdm_windows_runtime CURL::libcurl)
             target_compile_definitions(hls_download_driver PRIVATE _CRT_SECURE_NO_WARNINGS)
             downloadmgr_enable_warnings(hls_download_driver)
             foreach(media IN ITEMS hls dash)
@@ -249,6 +249,9 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE:hls_download_driver>")
                 set_tests_properties(test_${media}_download PROPERTIES TIMEOUT 120)
             endforeach()
+            add_test(NAME test_hls_transport_retry COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_hls_download.py"
+                "$<TARGET_FILE:hls_download_driver>" retry)
             add_test(NAME test_windows_scanner COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_scanner.py"
                 "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")

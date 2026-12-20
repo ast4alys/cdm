@@ -1098,7 +1098,7 @@ typedef struct {
   uint64_t worker_speed_limit;
 
   dm_mutex_t mutex;
-  size_t next, pending, active, borrowed;
+  size_t next, pending;
   bool failed;
 } HlsSegmentQueue;
 
@@ -1119,7 +1119,6 @@ typedef struct {
   HlsEstimate *estimate;
   double duration;
   uint64_t observed_bytes;
-  bool try_ranges;
 } HlsJob;
 
 static bool stopped(const Download *d) {
@@ -1568,7 +1567,7 @@ static bool retry_delay(HlsJob *job, uint64_t attempt) {
   return !stopped(job->download);
 }
 
-// Publish length probes and completed segments while other transfers run.
+// Update the estimate as each asset completes.
 static void observe_segment_size(HlsJob *job, uint64_t size) {
   HlsEstimate *estimate = job->estimate;
   if (!estimate || !size || size == job->observed_bytes)
@@ -1594,30 +1593,6 @@ static void observe_segment_size(HlsJob *job, uint64_t size) {
   dm_mutex_unlock(mutex);
 }
 
-static int borrow_range_slots(HlsJob *job, const FileInfo *info) {
-  // Keep at least 1 MiB per range and require a strong, single ETag.
-  uint64_t size_slots = info->total_size / (1024 * 1024);
-  size_t etag_length = strlen(info->etag);
-  if (!job->try_ranges || !info->supports_ranges || size_slots < 2 ||
-      etag_length < 2 || info->etag[0] != '"' ||
-      strchr(info->etag + 1, '"') != info->etag + etag_length - 1)
-    return 0;
-
-  HlsSegmentQueue *queue = job->queue;
-  dm_mutex_lock(&queue->mutex);
-  int slots = 0;
-  if (!queue->failed && queue->next == queue->count && !stopped(job->download)) {
-    size_t available = queue->parallel - queue->active - queue->borrowed + 1;
-    if (available > size_slots)
-      available = (size_t)size_slots;
-    slots = choose_worker_count(info->total_size, (int)available);
-    if (slots > 1)
-      queue->borrowed += (size_t)slots - 1;
-  }
-  dm_mutex_unlock(&queue->mutex);
-  return slots;
-}
-
 static bool reset_segment(HlsJob *job, uint64_t size) {
 #ifdef _WIN32
   return media_asset_reset(job->queue->stage, job->path, size, &job->identity);
@@ -1639,11 +1614,16 @@ static bool digest_segment(HlsJob *job, char *hash, uint64_t *size) {
 #endif
 }
 
-static bool transfer_segment(HlsJob *job, const FileInfo *info,
-                             const RequestContext *transfer,
+static bool transfer_segment(HlsJob *job, WorkerAsset *asset,
                              _Atomic uint64_t *progress) {
-  Range ranges[MAX_WORKERS];
-  _Atomic uint64_t *slots[MAX_WORKERS];
+  Range range = {.whole_file = true, .unknown_size = true};
+  if (job->range.length) {
+    if (job->range.length - 1 > UINT64_MAX - job->range.start)
+      return false;
+    range = (Range){.start = job->range.start,
+                    .end = job->range.start + (job->range.length - 1)};
+  }
+
   const char *path = job->path;
 #ifdef _WIN32
   char resolved[IPC_MAX_PATH_LEN];
@@ -1652,75 +1632,23 @@ static bool transfer_segment(HlsJob *job, const FileInfo *info,
                              resolved, sizeof(resolved)))
     return false;
 #endif
-  if (job->range.length) {
-    uint64_t end = job->range.start + job->range.length;
-    if (end > info->total_size)
-      return false;
-    ranges[0] = (Range){.start = job->range.start, .end = end - 1};
-    slots[0] = progress;
-    RequestContext ranged = *transfer;
-    ranged.required_range_total = info->total_size;
-    ranged.compact_range = true;
-    WorkerPoolResult result = worker_pool_run(
-        job->url, ranges, 1, path,
-#ifdef _WIN32
-        &job->identity,
-#endif
-        &job->download->bytes_downloaded, &job->download->cancel_requested,
-        &job->download->pause_requested, slots, job->speed_limit, &ranged, NULL,
-        job->download->id);
-    return result.all_succeeded && atomic_load(progress) == job->range.length;
-  }
-  int count = borrow_range_slots(job, info);
-  if (count > 1) {
-    segmenter_plan(info->total_size, count, ranges);
-    for (int i = 0; i < count; i++)
-      slots[i] = progress;
-    RequestContext ranged = *transfer;
-    ranged.if_range = info->etag;
-    ranged.required_range_total = info->total_size;
-#ifdef _WIN32
-    WorkerPoolResult result = {0};
-    if (reset_segment(job, info->total_size))
-      result = worker_pool_run(
-#else
-    WorkerPoolResult result = worker_pool_run(
-#endif
-        job->url, ranges, count, path,
-#ifdef _WIN32
-        &job->identity,
-#endif
-        &job->download->bytes_downloaded,
-        &job->download->cancel_requested, &job->download->pause_requested, slots,
-        job->speed_limit * (uint64_t)count, &ranged, NULL, job->download->id);
-
-    dm_mutex_lock(&job->queue->mutex);
-    job->queue->borrowed -= (size_t)count - 1;
-    dm_mutex_unlock(&job->queue->mutex);
-    if (result.all_succeeded)
-      return atomic_load(progress) == info->total_size;
-
-    job->try_ranges = false;
-    uint64_t received = atomic_exchange(progress, 0);
-    atomic_fetch_sub(&job->download->bytes_downloaded, received);
-    if (stopped(job->download))
-      return false;
-    if (!reset_segment(job, 0))
-      return false;
-  }
-
-  ranges[0] = (Range){.whole_file = true, .unknown_size = true};
-  slots[0] = progress;
-  WorkerPoolResult result = worker_pool_run(
-      job->url, ranges, 1, path,
+  return worker_pool_fetch_asset(
+      job->url, range, path,
 #ifdef _WIN32
       &job->identity,
 #endif
-      &job->download->bytes_downloaded,
-      &job->download->cancel_requested, &job->download->pause_requested, slots,
-      job->speed_limit, transfer, NULL, job->download->id);
-  return result.all_succeeded &&
-         (!info->total_size || atomic_load(progress) == info->total_size);
+      &job->download->bytes_downloaded, &job->download->cancel_requested,
+      &job->download->pause_requested, progress, job->speed_limit, job->context,
+      asset, job->download->id);
+}
+
+static bool valid_saved_validator(const char *value) {
+  if (!*value)
+    return false;
+  for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+    if (*p < 32 || *p == 127)
+      return false;
+  return true;
 }
 
 static int download_segment(HlsJob *job) {
@@ -1730,6 +1658,8 @@ static int download_segment(HlsJob *job) {
       (job->key->encrypted &&
        !context_allows(job->download, job->context, job->key->url)))
     return -1;
+  bool http1 = false;
+  unsigned timeouts = 0;
   for (uint64_t attempt = 0;
        attempt <= (uint64_t)job->config.retry_max_attempts; attempt++) {
     if (stopped(job->download) || (attempt && !retry_delay(job, attempt - 1)))
@@ -1744,54 +1674,46 @@ static int download_segment(HlsJob *job) {
                      NULL) &&
           body.size == 16 && digest_bytes(key, sizeof(key), key_digest);
     }
-    FileInfo info = {0};
-    ready = ready && curl_client_head_interruptible(
-                         job->url, job->context, &info,
-                         &job->download->cancel_requested,
-                         &job->download->pause_requested) == 0;
-    if (ready)
-      observe_segment_size(job, job->range.length ? job->range.length : info.total_size);
-    const char *validator = info.etag[0] && strncmp(info.etag, "W/", 2) != 0
-                                ? info.etag
-                                : info.last_modified;
-    bool validator_matches =
-        info.etag[0] && strncmp(info.etag, "W/", 2) != 0
-            ? strcmp(old.etag, info.etag) == 0
-            : strcmp(old.modified, info.last_modified) == 0;
+    WorkerAsset asset = {.http1 = http1};
+    size_t tag_length = strlen(old.etag);
+    bool strong_tag = tag_length >= 2 && old.etag[0] == '"' &&
+                      strchr(old.etag + 1, '"') == old.etag + tag_length - 1;
+    const char *etag = strong_tag && valid_saved_validator(old.etag) ? old.etag : NULL;
+    const char *modified = !etag && valid_saved_validator(old.modified)
+                               ? old.modified : NULL;
     char hash[65];
     uint64_t size = 0;
-    if (ready && old.valid && *validator && validator_matches &&
-        strcmp(old.key_sha256, key_digest) == 0 &&
-        digest_segment(job, hash, &size) && strcmp(hash, old.sha256) == 0) {
+    bool revalidate = ready && old.valid && (etag || modified) &&
+                      strcmp(old.key_sha256, key_digest) == 0 &&
+                      digest_segment(job, hash, &size) && strcmp(hash, old.sha256) == 0;
+#ifdef _WIN32
+    if (revalidate)
+      revalidate = media_asset_identity(job->queue->stage, job->path, &job->identity);
+#endif
+    if (revalidate) {
+      asset.if_none_match = etag;
+      asset.if_modified_since = modified;
+    } else if (ready) {
+      ready = reset_segment(job, job->range.length);
+      old.valid = false;
+    }
+
+    _Atomic uint64_t progress = 0;
+    ready = ready && transfer_segment(job, &asset, &progress);
+    if (ready && asset.not_modified) {
       job->saved = old;
       observe_segment_size(job, size);
       atomic_fetch_add(&job->download->bytes_downloaded, size);
       OPENSSL_cleanse(key, sizeof(key));
       return 0;
     }
-    _Atomic uint64_t progress = 0;
-    ready = ready && reset_segment(job, job->range.length);
-    if (ready) {
-      RequestContext transfer = *job->context;
-      char headers[4608];
-      if (*validator) {
-        int n = snprintf(
-            headers, sizeof(headers), "%s%s%s: %s",
-            transfer.extra_headers ? transfer.extra_headers : "",
-            transfer.extra_headers && *transfer.extra_headers ? "\n" : "",
-            info.etag[0] && strncmp(info.etag, "W/", 2) != 0
-                ? "If-Match"
-                : "If-Unmodified-Since",
-            validator);
-        if (n < 0 || (size_t)n >= sizeof(headers)) {
-          OPENSSL_cleanse(key, sizeof(key));
-          return -1;
-        }
-        transfer.extra_headers = headers;
-      }
-      ready = transfer_segment(job, &info, &transfer, &progress);
-    }
+
     uint64_t received = atomic_load(&progress);
+    if (received || ready)
+      old.valid = false;
+    timeouts = asset.error == CURLE_OPERATION_TIMEDOUT ? timeouts + 1 : 0;
+    if (asset.error == CURLE_HTTP2 || asset.error == CURLE_HTTP2_STREAM || timeouts >= 2)
+      http1 = true;
     if (ready && job->key->encrypted)
       ready = decrypt_file(job, key);
     OPENSSL_cleanse(key, sizeof(key));
@@ -1799,8 +1721,8 @@ static int download_segment(HlsJob *job) {
     if (ready) {
       strcpy(job->saved.sha256, hash);
       strcpy(job->saved.key_sha256, key_digest);
-      strcpy(job->saved.etag, info.etag);
-      strcpy(job->saved.modified, info.last_modified);
+      strcpy(job->saved.etag, asset.response.etag);
+      strcpy(job->saved.modified, asset.response.last_modified);
       job->saved.valid = true;
       observe_segment_size(job, size);
       if (size < received)
@@ -1950,15 +1872,13 @@ static int segment_queue_worker(void *arg) {
       break;
     }
     size_t index = queue->next++;
-    queue->active++;
     HlsJob job = {.download = queue->download,
                   .queue = queue,
                   .context = queue->context,
                   .config = *queue->config,
                   .saved = queue->saved[index],
                   .estimate = queue->estimate,
-                  .speed_limit = queue->worker_speed_limit,
-                  .try_ranges = true};
+                  .speed_limit = queue->worker_speed_limit};
     dm_mutex_unlock(&queue->mutex);
 
     const HlsPlaylist *playlist = queue->playlist;
@@ -1977,7 +1897,6 @@ static int segment_queue_worker(void *arg) {
               download_segment(&job) == 0;
 
     dm_mutex_lock(&queue->mutex);
-    queue->active--;
     queue->saved[index] = job.saved;
     if (!ok)
       queue->failed = true;

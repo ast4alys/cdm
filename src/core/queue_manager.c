@@ -85,6 +85,7 @@ static void free_download(Download *download) {
   if (download->media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(download->dest_path);
 #endif
   clear_browser_request(download);
+  curl_head_cache_release(download->head_cache);
   free(download->request);
   free(download);
 }
@@ -958,6 +959,10 @@ int queue_manager_refresh_url(uint32_t id) {
   size = d->total_size;
   bytes = atomic_load(&d->bytes_downloaded);
   chunks = d->chunk_count;
+  if (!d->head_cache)
+    d->head_cache = curl_head_cache_create();
+  CurlHeadCache *cache = d->head_cache;
+  curl_head_cache_retain(cache);
   dm_mutex_unlock(&g_mutex);
 
   RequestContext context = {
@@ -965,7 +970,7 @@ int queue_manager_refresh_url(uint32_t id) {
       .extra_headers = options.extra_headers, .auth_user = options.auth_user,
       .auth_password = options.auth_password,
       .user_agent = options.user_agent[0] ? options.user_agent : NULL,
-      .sensitive = options.browser_context};
+      .sensitive = options.browser_context, .head_cache = cache};
   FileInfo info = {0};
   int result = IPC_RESULT_ERROR;
   if (curl_client_head(url, &context, &info) != 0 ||
@@ -1000,6 +1005,7 @@ int queue_manager_refresh_url(uint32_t id) {
   }
   dm_mutex_unlock(&g_mutex);
 clear:
+  curl_head_cache_release(cache);
   /* The snapshot may contain browser cookies or authentication credentials. */
   for (size_t i = 0; i < sizeof(options); i++) secret[i] = 0;
   return result;

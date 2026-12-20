@@ -220,6 +220,7 @@ typedef struct {
   int total_workers;
   uint64_t speed_limit_bps;
   const RequestContext *request_ctx;
+  WorkerAsset *asset;
   RebalancePool *pool;
   int slot_index;
   uint32_t download_id;
@@ -231,8 +232,8 @@ typedef struct {
 } WorkerContext;
 
 static bool strict_range(const WorkerContext *ctx) {
-  return !ctx->range.whole_file && ctx->request_ctx &&
-         ctx->request_ctx->required_range_total;
+  return !ctx->range.whole_file &&
+         (ctx->asset || (ctx->request_ctx && ctx->request_ctx->required_range_total));
 }
 
 static bool worker_stop_requested(const WorkerContext *ctx) {
@@ -257,12 +258,34 @@ static bool header_value_matches(const char *value, size_t length,
 static bool range_header_matches(const WorkerContext *ctx, const char *value,
                                  size_t length) {
   char expected[96];
-  int n = snprintf(expected, sizeof(expected), "bytes %llu-%llu/%llu",
+  uint64_t required = ctx->request_ctx ? ctx->request_ctx->required_range_total : 0;
+  int n = snprintf(expected, sizeof(expected), "bytes %llu-%llu/",
                    (unsigned long long)(ctx->range.start + ctx->range.resume_offset),
-                   (unsigned long long)ctx->range.end,
-                   (unsigned long long)ctx->request_ctx->required_range_total);
-  return n > 0 && (size_t)n < sizeof(expected) &&
-         header_value_matches(value, length, expected, (size_t)n, true);
+                   (unsigned long long)ctx->range.end);
+  if (n <= 0 || (size_t)n >= sizeof(expected))
+    return false;
+  if (required) {
+    int suffix = snprintf(expected + n, sizeof(expected) - (size_t)n, "%llu",
+                          (unsigned long long)required);
+    return suffix > 0 && (size_t)suffix < sizeof(expected) - (size_t)n &&
+           header_value_matches(value, length, expected, (size_t)n + (size_t)suffix, true);
+  }
+  while (length && (*value == ' ' || *value == '\t')) {
+    value++;
+    length--;
+  }
+  while (length && memchr(" \t\r\n", value[length - 1], 4))
+    length--;
+  if (length <= (size_t)n || strncasecmp(value, expected, (size_t)n) != 0)
+    return false;
+  uint64_t total = 0;
+  for (size_t i = (size_t)n; i < length; i++) {
+    unsigned char digit = (unsigned char)value[i];
+    if (digit < '0' || digit > '9' || total > (UINT64_MAX - (digit - '0')) / 10)
+      return false;
+    total = total * 10 + (digit - '0');
+  }
+  return total > ctx->range.end;
 }
 
 static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
@@ -277,6 +300,8 @@ static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
     long status = 0;
     (void)sscanf(line, "HTTP/%*s %ld", &status);
     ctx->response_status = status;
+    if (ctx->asset)
+      memset(&ctx->asset->response, 0, sizeof(ctx->asset->response));
     ctx->range_header_seen = false;
     ctx->range_header_valid = false;
     if (status == 200 &&
@@ -286,6 +311,8 @@ static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
       return 0; // Stop before the full response can overwrite partial data.
     }
   }
+  if (ctx->asset)
+    curl_client_read_validators(&ctx->asset->response, data, total);
   if (strict_range(ctx) &&
       ctx->response_status == 206 && total >= 14 &&
       strncasecmp(data, "Content-Range:", 14) == 0) {
@@ -293,7 +320,7 @@ static size_t worker_header_callback(char *data, size_t size, size_t nmemb,
         !ctx->range_header_seen && range_header_matches(ctx, data + 14, total - 14);
     ctx->range_header_seen = true;
   }
-  if (strict_range(ctx) && ctx->response_status == 206 &&
+  if (strict_range(ctx) && ctx->response_status == 206 && ctx->request_ctx &&
       ctx->request_ctx->if_range && ctx->request_ctx->if_range[0]) {
     const char *validator = ctx->request_ctx->if_range;
     const char *header = validator[0] == '"' ? "ETag:" : "Last-Modified:";
@@ -332,8 +359,9 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
     if (done > length || total > length - done)
       return 0;
   }
-  if (strict_range(ctx) &&
-      (ctx->response_status != 206 || !ctx->range_header_valid))
+  if ((strict_range(ctx) &&
+       (ctx->response_status != 206 || !ctx->range_header_valid)) ||
+      (ctx->asset && ctx->range.whole_file && ctx->response_status != 200))
     return 0;
 
   if (!bandwidth_acquire((uint64_t)total, ctx->cancel_flag, ctx->pause_flag))
@@ -359,8 +387,8 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
     }
   }
 
-  uint64_t output_offset = ctx->request_ctx && ctx->request_ctx->compact_range
-                               ? current_offset - ctx->range.start : current_offset;
+  bool compact = ctx->asset || (ctx->request_ctx && ctx->request_ctx->compact_range);
+  uint64_t output_offset = compact ? current_offset - ctx->range.start : current_offset;
   if (file_pwrite(ctx->fd, data, writable, output_offset) != 0) {
     ctx->output_error = true;
 #ifdef _WIN32
@@ -459,6 +487,20 @@ static void run_one_segment(WorkerContext *ctx) {
       headers = next;
     }
   }
+  if (ctx->asset && (ctx->asset->if_none_match || ctx->asset->if_modified_since)) {
+    char header[sizeof(((FileInfo *)0)->etag) + sizeof("If-Modified-Since: ")];
+    if (ctx->asset->if_none_match)
+      snprintf(header, sizeof(header), "If-None-Match: %s", ctx->asset->if_none_match);
+    else
+      snprintf(header, sizeof(header), "If-Modified-Since: %s", ctx->asset->if_modified_since);
+    struct curl_slist *next = curl_slist_append(headers, header);
+    if (!next) {
+      curl_slist_free_all(headers);
+      curl_easy_cleanup(curl);
+      return;
+    }
+    headers = next;
+  }
   if (headers)
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
   if (stream_origin && !curl_stream_configure(curl, stream_origin, ctx->url)) {
@@ -486,6 +528,14 @@ static void run_one_segment(WorkerContext *ctx) {
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, low_speed_limit);
   } else {
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  }
+
+  if (ctx->asset && ctx->asset->http1 &&
+      (curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1) != CURLE_OK ||
+       curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L) != CURLE_OK)) {
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return;
   }
 
   CURLcode res = curl_perform_interruptible(curl, ctx->cancel_flag,
@@ -520,6 +570,22 @@ static void run_one_segment(WorkerContext *ctx) {
 
   ctx->succeeded = http_ok && exact_bytes &&
                    (res == CURLE_OK || ctx->truncated);
+
+  if (ctx->asset) {
+    ctx->asset->error = res;
+    ctx->asset->not_modified =
+        res == CURLE_OK && http_status == 304 &&
+        (ctx->asset->if_none_match || ctx->asset->if_modified_since);
+    ctx->succeeded = ctx->asset->not_modified ||
+                     (ctx->succeeded && (http_status == 200 || http_status == 206));
+    /* A changed conditional response may be shorter than the cached file. */
+    if (ctx->succeeded && !ctx->asset->not_modified &&
+        (ctx->asset->if_none_match || ctx->asset->if_modified_since) &&
+        !file_handle_resize(ctx->fd, atomic_load(&ctx->bytes_done))) {
+      ctx->output_error = true;
+      ctx->succeeded = false;
+    }
+  }
 
   if (!ctx->succeeded && !worker_stop_requested(ctx)) {
     LOG_WARN("segment request failed url='%s' http=%ld curl=%s",
@@ -575,17 +641,15 @@ static int worker_thread_function(void *arg) {
 
 /* Public API */
 
-WorkerPoolResult
-worker_pool_run(const char *url, const Range *ranges, int n_workers,
-                const char *dest_path,
+static WorkerPoolResult run_pool(
+    const char *url, const Range *ranges, int n_workers, const char *dest_path,
 #ifdef _WIN32
-                const FileIdentity *identity,
+    const FileIdentity *identity,
 #endif
-                _Atomic uint64_t *total_bytes_downloaded,
-                _Atomic bool *cancel_flag, _Atomic bool *pause_flag,
-                _Atomic uint64_t **chunk_progress_slots,
-                uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
-                RebalancePool *rebalance, uint32_t download_id) {
+    _Atomic uint64_t *total_bytes_downloaded, _Atomic bool *cancel_flag,
+    _Atomic bool *pause_flag, _Atomic uint64_t **chunk_progress_slots,
+    uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
+    RebalancePool *rebalance, uint32_t download_id, WorkerAsset *asset) {
 
   WorkerPoolResult result = {.all_succeeded = true,
                              .total_bytes_downloaded = 0};
@@ -663,6 +727,7 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
     contexts[i].total_workers = n_workers;
     contexts[i].speed_limit_bps = per_worker_limit;
     contexts[i].request_ctx = ctx_in;
+    contexts[i].asset = asset;
     contexts[i].pool = rebalance;
     contexts[i].slot_index = i;
     contexts[i].download_id = download_id;
@@ -713,4 +778,37 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
   free(threads);
   free(thread_started);
   return result;
+}
+
+WorkerPoolResult worker_pool_run(
+    const char *url, const Range *ranges, int n_workers, const char *dest_path,
+#ifdef _WIN32
+    const FileIdentity *identity,
+#endif
+    _Atomic uint64_t *total_bytes_downloaded, _Atomic bool *cancel_flag,
+    _Atomic bool *pause_flag, _Atomic uint64_t **chunk_progress_slots,
+    uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
+    RebalancePool *rebalance, uint32_t download_id) {
+  return run_pool(url, ranges, n_workers, dest_path,
+#ifdef _WIN32
+                  identity,
+#endif
+                  total_bytes_downloaded, cancel_flag, pause_flag, chunk_progress_slots,
+                  total_speed_limit_bps, ctx_in, rebalance, download_id, NULL);
+}
+
+bool worker_pool_fetch_asset(const char *url, Range range, const char *dest_path,
+#ifdef _WIN32
+                             const FileIdentity *identity,
+#endif
+                             _Atomic uint64_t *downloaded, _Atomic bool *cancel,
+                             _Atomic bool *pause, _Atomic uint64_t *progress,
+                             uint64_t speed_limit, const RequestContext *request,
+                             WorkerAsset *asset, uint32_t download_id) {
+  return run_pool(url, &range, 1, dest_path,
+#ifdef _WIN32
+                  identity,
+#endif
+                  downloaded, cancel, pause, &progress, speed_limit, request,
+                  NULL, download_id, asset).all_succeeded;
 }

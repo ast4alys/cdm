@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 
 
 def stage_file(dest, posix_suffix, windows_name):
@@ -29,7 +30,7 @@ def packets(ffprobe, path):
          "-of", "json", str(path)], text=True, timeout=10))["packets"]
 
 
-def main(driver):
+def main(driver, retry_only=False):
     bodies = {
         "/simple.m3u8": b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n",
         "/master.m3u8": b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=50\nsimple.m3u8\n",
@@ -60,17 +61,19 @@ def main(driver):
         b"#EXTINF:1,\nrelease.ts\n#EXT-X-ENDLIST\n")
     bodies.update({"/slow.ts": b"slow", "/fast.ts": b"fast", "/release.ts": b"release"})
     release_slow = threading.Event()
-    range_assets = ("/ranged.ts", "/wrong-range.ts", "/ignores-range.ts")
     large_body = b"A" * (1024 * 1024) + b"B" * (1024 * 1024)
-    for asset in range_assets:
-        bodies[asset] = large_body
-        bodies[asset + ".m3u8"] = (
-            f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n"
-            f"#EXTINF:1,\n{asset}\n#EXT-X-ENDLIST\n"
-        ).encode()
-    ranges_seen = {}
+    bodies["/large.m4s"] = large_body
+    bodies["/large.m3u8"] = (
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n"
+        b"#EXTINF:1,\nlarge.m4s\n#EXT-X-ENDLIST\n")
+    bodies["/retry-transport.m3u8"] = (
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n"
+        b"retry-transport.m4s\n#EXT-X-ENDLIST\n")
+    bodies["/retry-transport.m4s"] = b"transport retry payload"
+    transport_times = []
+    requests = []
+    not_modified = []
     bad_packed_range = False
-    both_ranges_started = threading.Event()
     counts = {}
     fail = set()
     truncate = set()
@@ -84,6 +87,9 @@ def main(driver):
 
         def respond(self, head):
             with lock:
+                if not head and self.path == "/retry-transport.m4s":
+                    transport_times.append(time.monotonic())
+                requests.append((self.command, self.path, self.headers.get("Range")))
                 if not head:
                     counts[self.path] = counts.get(self.path, 0) + 1
                 cookies.append((self.path, self.headers.get("Cookie")))
@@ -104,7 +110,6 @@ def main(driver):
             validator = '"' + hashlib.sha256(body).hexdigest() + '"'
             range_request = self.headers.get("Range")
             if not head and range_request and self.path == "/packed.mp4":
-                assert self.headers.get("If-Match") == validator
                 start, end = map(int, range_request.removeprefix("bytes=").split("-"))
                 self.send_response(206)
                 self.send_header("Content-Range",
@@ -113,43 +118,15 @@ def main(driver):
                 self.end_headers()
                 self.wfile.write(body[start:end + 1])
                 return
-            if not head and range_request and self.path in range_assets:
-                assert self.headers.get("If-Match") == validator
-                assert self.headers.get("If-Range") == validator
-                start, end = map(int, range_request.removeprefix("bytes=").split("-"))
-                with lock:
-                    requested = ranges_seen.setdefault(self.path, set())
-                    requested.add((start, end))
-                    if self.path == "/ranged.ts" and len(requested) == 2:
-                        both_ranges_started.set()
-                if self.path == "/ranged.ts" and not both_ranges_started.wait(5):
-                    self.send_error(503)
-                    return
-                if self.path == "/ignores-range.ts":
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    return
-                self.send_response(206)
-                self.send_header("Content-Length", str(end - start + 1))
-                returned_start = start + (self.path == "/wrong-range.ts" and start == 0)
-                self.send_header("Content-Range", f"bytes {returned_start}-{end}/{len(body)}")
+            if (not head and self.headers.get("If-None-Match") == validator):
+                not_modified.append(self.path)
+                self.send_response(304)
                 self.end_headers()
-                payload = (body[start:end + 1] if returned_start == start
-                           else b"Z" * (end - start + 1))
-                try:
-                    self.wfile.write(payload)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
                 return
-            if not head and self.path in {"/a.ts", "/b.ts", "/init.mp4", "/encrypted.ts", "/encrypted-init.mp4"}:
-                if self.headers.get("If-Match") != validator:
-                    self.send_error(412)
-                    return
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("ETag", '"' + hashlib.sha256(body).hexdigest() + '"')
-            if self.path in range_assets:
+            if self.path == "/large.m4s":
                 self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             if not head:
@@ -177,29 +154,54 @@ def main(driver):
             config = root / "config.toml"
             config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 1\n")
 
-            def run(manifest, folder, control=None, filename="output.ts", cover=""):
+            def run(manifest, folder, control=None, filename="output.ts", cover="", failure=""):
                 folder.mkdir(exist_ok=True)
                 dest = folder / filename
                 result = subprocess.run([driver, url + manifest, str(dest),
                                          str(folder / "db.sqlite"), str(config)] + ([control] if control else []),
                                         env={**os.environ, "DOWNLOADMGR_ROOT": str(root),
                                              "PATH": str(root / "missing"),
-                                             "CDM_TEST_MEDIA_COVER_BASE64": cover},
+                                             "CDM_TEST_MEDIA_COVER_BASE64": cover,
+                                             "CDM_TEST_SEGMENT_FAILURE": failure},
                                         cwd=folder,
                                         capture_output=True, timeout=20)
                 assert result.returncode == 0, result.stderr.decode()
+                if failure:
+                    expected = ["fixture attempt 0 version 0 fresh 0"]
+                    if failure == "timeout":
+                        expected.append("fixture attempt 1 version 0 fresh 0")
+                    expected.append(f"fixture attempt {len(expected)} version 1 fresh 1")
+                    assert [line for line in result.stderr.decode().splitlines()
+                            if line.startswith("fixture attempt")] == expected, result.stderr.decode()
                 return int(result.stdout.decode().splitlines()[-1].split()[0]), dest
+
+            # Run independently so the direct-GET assertions also execute in RED.
+            if retry_only:
+                config.write_text("[retry]\nmax_attempts = 2\nbase_delay_sec = 1\nmax_delay_sec = 1\n")
+                for failure in ("http2", "timeout"):
+                    transport_times.clear()
+                    rc, dest = run("/retry-transport.m3u8", root / failure, failure=failure)
+                    assert rc == 0 and dest.read_bytes() == bodies["/retry-transport.m4s"]
+                    assert len(transport_times) == (2 if failure == "http2" else 3)
+                    assert all(later - earlier >= 0.95
+                               for earlier, later in zip(transport_times, transport_times[1:]))
+                return
 
             rc, dest = run("/master.m3u8", root / "simple")
             assert rc == 0
             assert dest.read_bytes() == bodies["/a.ts"] + bodies["/b.ts"]
+            assert [request for request in requests if request[1].endswith(".ts")] == [
+                ("GET", "/a.ts", None), ("GET", "/b.ts", None)]
             assert not stage_file(dest, ".hlsstate", "hls.hlsstate").exists()
             rc, dest = run("/map.m3u8", root / "map")
             assert rc == 0
             assert dest.read_bytes() == bodies["/init.mp4"] + bodies["/a.ts"] + bodies["/b.ts"]
 
+            requests.clear()
             rc, dest = run("/packed.m3u8", root / "packed")
             assert rc == 0 and dest.read_bytes() == b"INITabcdefgh"
+            assert [request for request in requests if request[1] == "/packed.mp4"] == [
+                ("GET", "/packed.mp4", r) for r in ("bytes=2-5", "bytes=6-9", "bytes=10-13")]
             bad_packed_range = True
             rc, dest = run("/packed.m3u8", root / "bad-packed")
             assert rc != 0 and dest.read_bytes() == b""
@@ -225,13 +227,13 @@ def main(driver):
             truncate.clear()
             rc, dest = run("/simple.m3u8", root / "resume")
             assert rc == 0
-            assert counts["/a.ts"] == completed_a, "completed segment fetched again"
+            assert counts["/a.ts"] == completed_a + 1 and not_modified == ["/a.ts"]
             assert dest.read_bytes() == bodies["/a.ts"] + bodies["/b.ts"]
 
             fail.add("/b.ts")
             rc, dest = run("/simple.m3u8", root / "stale")
             assert rc != 0
-            bodies["/a.ts"] = b"changed first segment"
+            bodies["/a.ts"] = b"new"
             fail.clear()
             rc, dest = run("/simple.m3u8", root / "stale")
             assert rc == 0
@@ -285,13 +287,11 @@ def main(driver):
             assert rc == 0, "a free connection did not start the next segment"
             assert dest.read_bytes() == b"slowfastrelease"
             config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 3\n")
-            for asset in range_assets:
-                rc, dest = run(asset + ".m3u8", root / asset[1:])
-                assert rc == 0 and dest.read_bytes() == bodies["/a.ts"] + large_body, asset
-                halfway = len(large_body) // 2
-                assert ranges_seen.get(asset) == {(0, halfway - 1),
-                                                   (halfway, len(large_body) - 1)}, asset
-                assert counts[asset] == (2 if asset == "/ranged.ts" else 3), counts
+            requests.clear()
+            rc, dest = run("/large.m3u8", root / "large")
+            assert rc == 0 and dest.read_bytes() == bodies["/a.ts"] + large_body
+            assert [request for request in requests if request[1] == "/large.m4s"] == [
+                ("GET", "/large.m4s", None)]
 
             config.write_text("[retry]\nmax_attempts = 0\n[downloads]\nmax_connections_per_download = 4\n")
             rc, dest = run("/map.m3u8", root / "parallel")

@@ -123,6 +123,7 @@ typedef struct Download {
   int retry_count;
   time_t next_retry_at;
 
+  struct CurlHeadCache *head_cache; // queue mutex; download-owned, never persisted
   RequestOptions *request;
   bool requires_browser_context; // immutable except on restore; persisted marker
   /* request is installed before publication or under the queue mutex. The engine

@@ -21,9 +21,12 @@ def main(driver):
     bodies["/packed.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><BaseURL>packed.mp4</BaseURL><SegmentList><Initialization range="2-5"/><SegmentURL mediaRange="6-9"/><SegmentURL mediaRange="10-13"/></SegmentList></Representation></AdaptationSet></Period></MPD>"""
     bodies["/single-file.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><BaseURL>packed.mp4</BaseURL><SegmentBase indexRange="6-9"><Initialization range="0-5"/></SegmentBase></Representation></AdaptationSet></Period></MPD>"""
     counts = {}
+    requests = []
+    not_modified = []
     fail_audio = False
     class Handler(http.server.BaseHTTPRequestHandler):
         def serve(self, head):
+            requests.append((self.command, self.path, self.headers.get("Range")))
             if self.path not in bodies:
                 self.send_error(404)
                 return
@@ -37,6 +40,11 @@ def main(driver):
                 counts[self.path] = counts.get(self.path, 0) + 1
             data = bodies[self.path]
             byte_range = self.headers.get("Range")
+            if not head and self.headers.get("If-None-Match") == '"fixture-v1"':
+                not_modified.append(self.path)
+                self.send_response(304)
+                self.end_headers()
+                return
             if not head and self.path == "/packed.mp4" and byte_range:
                 start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
                 self.send_response(206)
@@ -82,12 +90,18 @@ def main(driver):
                 published = db.execute("SELECT dest_path FROM downloads").fetchone()[0]
             assert Path(published).read_bytes() == b"INITabcdefgh"
 
+            assert sorted(request for request in requests if request[1] == "/packed.mp4") == [
+                ("GET", "/packed.mp4", r) for r in ("bytes=10-13", "bytes=2-5", "bytes=6-9")]
+            requests.clear()
+
             single = root / "single"
             rc, error = attempt(single, "/definitely/missing", manifest="/single-file.mpd")
             assert rc == 0, error
             with closing(sqlite3.connect(single / "db.sqlite")) as db:
                 published = db.execute("SELECT dest_path FROM downloads").fetchone()[0]
             assert Path(published).read_bytes() == bodies["/packed.mp4"]
+            assert [request for request in requests if request[1] == "/packed.mp4"] == [
+                ("GET", "/packed.mp4", None)]
 
             missing = root / "missing"
             rc, _ = attempt(root / "live", "/definitely/missing", manifest="/live.mpd")
@@ -126,7 +140,7 @@ def main(driver):
             assert counts["/video.mp4"] == before + 1
             fail_audio = False
             row = run(partial, "/definitely/missing")
-            assert counts["/video.mp4"] == before + 1, "resumed video redownloaded"
+            assert counts["/video.mp4"] == before + 2 and not_modified == ["/video.mp4"]
             assert Path(row[1]).read_bytes() == bodies["/audio.m4a"]
             for control in ("dash-pause", "dash-cancel"):
                 folder = root / control
