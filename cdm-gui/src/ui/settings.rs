@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 
 use super::RootView;
+use super::bandwidth::{BandwidthControl, Scope};
 use super::forms::{input_widget, new_input, normalize, sync_input};
 
 /// Dialog width in rem so the dense settings form scales with the theme base
@@ -43,7 +44,6 @@ enum SettingsField {
     RetryAttempts,
     RetryBase,
     RetryMax,
-    MaxSpeed,
     MaxConnections,
     ConnectTimeout,
     TransferTimeout,
@@ -64,7 +64,6 @@ impl SettingsField {
             | Self::RetryAttempts
             | Self::RetryBase
             | Self::RetryMax
-            | Self::MaxSpeed
             | Self::MaxConnections
             | Self::ConnectTimeout
             | Self::TransferTimeout => 16,
@@ -81,7 +80,6 @@ impl SettingsField {
                 | Self::RetryAttempts
                 | Self::RetryBase
                 | Self::RetryMax
-                | Self::MaxSpeed
                 | Self::MaxConnections
                 | Self::ConnectTimeout
                 | Self::TransferTimeout
@@ -100,7 +98,6 @@ impl SettingsField {
             Self::RetryAttempts => settings.retry_attempts = value,
             Self::RetryBase => settings.retry_base_delay = value,
             Self::RetryMax => settings.retry_max_delay = value,
-            Self::MaxSpeed => settings.max_speed = value,
             Self::MaxConnections => settings.max_connections = value,
             Self::ConnectTimeout => settings.connect_timeout = value,
             Self::TransferTimeout => settings.transfer_timeout = value,
@@ -260,7 +257,7 @@ struct SettingsDialog {
     retry_attempts: Entity<InputState>,
     retry_base: Entity<InputState>,
     retry_max: Entity<InputState>,
-    max_speed: Entity<InputState>,
+    max_speed: Entity<BandwidthControl>,
     max_connections: Entity<InputState>,
     connect_timeout: Entity<InputState>,
     transfer_timeout: Entity<InputState>,
@@ -302,7 +299,8 @@ impl SettingsDialog {
         let retry_attempts = new_input(window, cx, &settings.retry_attempts, "5");
         let retry_base = new_input(window, cx, &settings.retry_base_delay, "2");
         let retry_max = new_input(window, cx, &settings.retry_max_delay, "60");
-        let max_speed = new_input(window, cx, &settings.max_speed, "0");
+        let max_speed = cx
+            .new(|cx| BandwidthControl::new(&root, Scope::Global, &settings.max_speed, window, cx));
         let max_connections = new_input(window, cx, &settings.max_connections, "8");
         let connect_timeout = new_input(window, cx, &settings.connect_timeout, "10");
         let transfer_timeout = new_input(window, cx, &settings.transfer_timeout, "30");
@@ -376,13 +374,6 @@ impl SettingsDialog {
             window,
             &retry_max,
             SettingsField::RetryMax,
-            &mut subscriptions,
-        );
-        bind_input(
-            cx,
-            window,
-            &max_speed,
-            SettingsField::MaxSpeed,
             &mut subscriptions,
         );
         bind_input(
@@ -723,7 +714,6 @@ impl Render for SettingsDialog {
         sync_input(&self.retry_attempts, &settings.retry_attempts, window, cx);
         sync_input(&self.retry_base, &settings.retry_base_delay, window, cx);
         sync_input(&self.retry_max, &settings.retry_max_delay, window, cx);
-        sync_input(&self.max_speed, &settings.max_speed, window, cx);
         sync_input(&self.max_connections, &settings.max_connections, window, cx);
         sync_input(&self.connect_timeout, &settings.connect_timeout, window, cx);
         sync_input(
@@ -755,7 +745,6 @@ impl Render for SettingsDialog {
         let retry_attempts_label = crate::config::field_label("retry.max_attempts");
         let retry_base_label = crate::config::field_label("retry.base_delay_sec");
         let retry_max_label = crate::config::field_label("retry.max_delay_sec");
-        let max_speed_label = crate::config::field_label("throttle.max_speed_bytes_per_sec");
         let new_download_hint = crate::config::apply_hint("downloads.max_connections_per_download");
         let directory_hint = crate::config::apply_hint("downloads.default_directory");
 
@@ -931,14 +920,7 @@ impl Render for SettingsDialog {
             .id("settings-bandwidth")
             .title("Bandwidth")
             .outline()
-            .child(
-                Form::vertical().child(
-                    Field::new()
-                        .label(max_speed_label)
-                        .description("0 disables the limit entirely.")
-                        .child(input_widget("settings-max-speed", &self.max_speed)),
-                ),
-            );
+            .child(self.max_speed.clone());
 
         let proxy = GroupBox::new()
             .id("settings-proxy")
@@ -1091,6 +1073,42 @@ mod tests {
         }
         cx.update(|window, cx| window.press("enter", cx));
         draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn settings_bandwidth_control_sends_integer_byte_rates(cx: &mut TestAppContext) {
+        use gpui_kit::{ScrollDelta, px};
+
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            window.scroll(
+                "settings-max-concurrent",
+                ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1100.))),
+                cx,
+            );
+        });
+        draw(cx);
+        cx.update(|window, cx| window.click("bandwidth-toggle", cx));
+        draw(cx);
+        let request = |view: &super::RootView, _: &gpui_kit::App| {
+            view.settings.to_request_config().unwrap()["throttle"]["max_speed_bytes_per_sec"]
+                .as_u64()
+        };
+        assert_eq!(view.read_with(cx, request), Some(5 * 1024 * 1024));
+
+        let amount = cx.debug_bounds("bandwidth-amount").unwrap().center();
+        cx.simulate_click(amount, Modifiers::none());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("512");
+        draw(cx);
+        cx.update(|window, cx| window.click("bandwidth-unit", cx));
+        draw(cx);
+        cx.update(|window, cx| {
+            window.press("up", cx);
+            window.press("enter", cx);
+        });
+        draw(cx);
+        assert_eq!(view.read_with(cx, request), Some(512 * 1024));
     }
 
     #[gpui_kit::test]

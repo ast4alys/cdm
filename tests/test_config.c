@@ -505,6 +505,86 @@ Test(config, config_version_is_written_and_current) {
   remove_home(home);
 }
 
+Test(config, bandwidth_strings_validate_and_round_trip) {
+  char home[64], path[256];
+  isolated_home(home);
+  ensure_config_dir(home);
+  config_get_file_path(path, sizeof(path));
+
+  FILE *cases = fopen(CDM_TEST_SOURCE_DIR "/fixtures/speed_limits.txt", "r");
+  cr_assert_not_null(cases);
+  char line[256];
+  while (fgets(line, sizeof(line), cases)) {
+    char *expected = strchr(line, '|');
+    cr_assert_not_null(expected);
+    *expected++ = '\0';
+    char *canonical = strchr(expected, '|');
+    cr_assert_not_null(canonical);
+    *canonical++ = '\0';
+    canonical[strcspn(canonical, "\r\n")] = '\0';
+
+    FILE *file = fopen(path, "w");
+    cr_assert_not_null(file);
+    cr_assert_gt(fprintf(file, "config_version = 3\n[throttle]\n"
+                               "max_speed = \"%s\"\n"
+                               "max_speed_bytes_per_sec = 42\n",
+                        line), 0);
+    cr_assert_eq(fclose(file), 0);
+
+    char error[256];
+    if (strcmp(expected, "-") == 0) {
+      cr_assert_not(config_check_file(path, error, sizeof(error)), "%s", line);
+      cr_assert_not_null(strstr(error, "throttle.max_speed"), "%s", error);
+      continue;
+    }
+
+    cr_assert(config_check_file(path, error, sizeof(error)), "%s: %s", line, error);
+    config_init(NULL);
+    DownloadManagerConfig config;
+    config_get(&config);
+    cr_assert_eq(config.max_speed_bytes_per_sec, strtoull(expected, NULL, 10),
+                 "%s", line);
+    cr_assert(config_save(&config));
+    cr_assert_eq(config_get_max_speed_bytes_per_sec(), config.max_speed_bytes_per_sec);
+    char setting[128];
+    snprintf(setting, sizeof(setting), "max_speed = \"%s\"", canonical);
+    char *saved = read_text_file(path);
+    cr_assert_not_null(saved);
+    cr_assert_not_null(strstr(saved, setting), "%s", saved);
+    cr_assert_null(strstr(saved, "max_speed_bytes_per_sec"));
+    free(saved);
+  }
+  fclose(cases);
+  remove_home(home);
+}
+
+Test(config, legacy_bandwidth_limit_migrates_on_save) {
+  char home[64], path[256];
+  isolated_home(home);
+  ensure_config_dir(home);
+  config_get_file_path(path, sizeof(path));
+  FILE *file = fopen(path, "w");
+  cr_assert_not_null(file);
+  cr_assert_gt(fputs("config_version = 3\n[throttle]\n"
+                     "max_speed_bytes_per_sec = 5242880\n"
+                     "[extension]\nkeep = true\n", file), 0);
+  cr_assert_eq(fclose(file), 0);
+
+  config_init(NULL);
+  DownloadManagerConfig config;
+  config_get(&config);
+  cr_assert_eq(config.max_speed_bytes_per_sec, 5242880);
+  cr_assert(config_save(&config));
+  cr_assert_eq(config_get_max_speed_bytes_per_sec(), 5242880);
+  char *saved = read_text_file(path);
+  cr_assert_not_null(saved);
+  cr_assert_not_null(strstr(saved, "max_speed = \"5 MB/s\""), "%s", saved);
+  cr_assert_null(strstr(saved, "max_speed_bytes_per_sec"));
+  cr_assert_not_null(strstr(saved, "keep = true"));
+  free(saved);
+  remove_home(home);
+}
+
 Test(config, legacy_file_without_version_is_migrated) {
   char home[64];
   isolated_home(home);

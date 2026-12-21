@@ -20,6 +20,9 @@
 // desktop client currently exposes only the Add download flow.
 #![allow(dead_code)]
 
+pub(crate) mod bandwidth;
+use bandwidth::{BandwidthLimit, SpeedLimitError};
+
 use std::fmt;
 
 /// Maximum downloads retained by the model.
@@ -32,8 +35,6 @@ pub const MAX_CATEGORIES: usize = 256;
 pub const MAX_SEARCH_CHARS: usize = 255;
 /// `UINT64_MAX` in `IpcProgressV2` means "no estimate".
 pub const UNKNOWN_ETA: u64 = u64::MAX;
-/// Upper bound accepted by the add-download speed-limit field.
-pub const MAX_SPEED_LIMIT: u64 = 1_000_000_000;
 
 // ---------------------------------------------------------------------------
 // Status
@@ -880,7 +881,7 @@ pub enum DraftError {
     MissingUrl,
     MissingFolder,
     InvalidUrl,
-    InvalidSpeedLimit,
+    InvalidSpeedLimit(SpeedLimitError),
     MissingName,
     InvalidPriority,
     InvalidMaxConcurrent,
@@ -895,9 +896,7 @@ impl DraftError {
             DraftError::MissingUrl => "Enter a URL.",
             DraftError::MissingFolder => "Enter a destination folder.",
             DraftError::InvalidUrl => "Enter a valid http:// or https:// URL.",
-            DraftError::InvalidSpeedLimit => {
-                "Speed limit must be between 0 and 1000000000 bytes/sec."
-            }
+            DraftError::InvalidSpeedLimit(error) => error.message(),
             DraftError::MissingName => "A name is required.",
             DraftError::InvalidPriority => "Priority must be between 0 and 1000.",
             DraftError::InvalidMaxConcurrent => {
@@ -929,7 +928,7 @@ pub struct AddDownloadDraft {
     pub referrer: String,
     pub headers: String,
     pub sha256: String,
-    pub speed_limit_text: String,
+    pub speed_limit: BandwidthLimit,
     /// `0` selects the default queue.
     pub queue_id: u32,
     pub advanced: bool,
@@ -946,7 +945,7 @@ impl AddDownloadDraft {
             referrer: String::new(),
             headers: String::new(),
             sha256: String::new(),
-            speed_limit_text: "0".to_string(),
+            speed_limit: BandwidthLimit::default(),
             queue_id: 0,
             advanced: false,
             folder_explicit: false,
@@ -964,9 +963,9 @@ impl AddDownloadDraft {
         if self.folder.is_empty() {
             return Err(DraftError::MissingFolder);
         }
-        parse_number(&self.speed_limit_text, 0, MAX_SPEED_LIMIT as i64)
-            .map(|value| value as u64)
-            .ok_or(DraftError::InvalidSpeedLimit)
+        self.speed_limit
+            .bytes_per_sec()
+            .map_err(DraftError::InvalidSpeedLimit)
     }
 
     /// Resets the form after a successful enqueue, matching `draw_add()`.
@@ -978,7 +977,7 @@ impl AddDownloadDraft {
         self.sha256.clear();
         self.folder = default_folder.into();
         self.folder_explicit = false;
-        self.speed_limit_text = "0".to_string();
+        self.speed_limit = BandwidthLimit::default();
         self.queue_id = 0;
         self.advanced = false;
     }
@@ -2591,16 +2590,24 @@ mod tests {
         assert_eq!(draft.validate(), Err(DraftError::InvalidUrl));
         draft.url = "https://example.com/file".to_string();
 
-        draft.speed_limit_text = "5000000".to_string();
+        draft.speed_limit = BandwidthLimit::from_bytes(5_000_000);
         assert_eq!(draft.validate(), Ok(5_000_000));
 
-        draft.speed_limit_text = "1000000001".to_string();
-        assert_eq!(draft.validate(), Err(DraftError::InvalidSpeedLimit));
+        draft.speed_limit.amount = "1000000001".to_string();
+        assert_eq!(
+            draft.validate(),
+            Err(DraftError::InvalidSpeedLimit(SpeedLimitError::TooHigh))
+        );
 
-        draft.speed_limit_text = "fast".to_string();
-        assert_eq!(draft.validate(), Err(DraftError::InvalidSpeedLimit));
+        draft.speed_limit.amount = "fast".to_string();
+        assert_eq!(
+            draft.validate(),
+            Err(DraftError::InvalidSpeedLimit(
+                SpeedLimitError::InvalidAmount
+            ))
+        );
 
-        draft.speed_limit_text = "0".to_string();
+        draft.speed_limit.enabled = false;
         draft.folder.clear();
         assert_eq!(draft.validate(), Err(DraftError::MissingFolder));
     }
@@ -2613,7 +2620,7 @@ mod tests {
         draft.referrer = "r".to_string();
         draft.headers = "h".to_string();
         draft.sha256 = "s".to_string();
-        draft.speed_limit_text = "42".to_string();
+        draft.speed_limit = BandwidthLimit::from_bytes(42);
         draft.queue_id = 3;
         draft.advanced = true;
         draft.folder_explicit = true;
@@ -2776,10 +2783,9 @@ mod tests {
     #[test]
     fn draft_error_messages_are_human_readable() {
         assert_eq!(DraftError::MissingUrl.to_string(), "Enter a URL.");
-        assert!(
-            DraftError::InvalidSpeedLimit
-                .to_string()
-                .contains("1000000000")
+        assert_eq!(
+            DraftError::InvalidSpeedLimit(SpeedLimitError::TooHigh).to_string(),
+            "Enter a speed of at most 1,000,000,000 B/s."
         );
     }
 
