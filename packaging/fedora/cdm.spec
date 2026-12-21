@@ -5,6 +5,8 @@ Summary:        Core Download Manager with optional browser integration
 
 License:        MIT
 URL:            https://github.com/ast4alys/cdm
+# COPR's rpkg preprocessor creates Source0 from the checked-out commit.
+# {{{ git_repo_archive dir_name=cdm-0.6.1-rc1 source_name=cdm-0.6.1-rc1.tar.gz }}}
 Source0:        %{url}/archive/refs/tags/v0.6.1-rc1.tar.gz#/cdm-0.6.1-rc1.tar.gz
 
 BuildRequires:  cmake
