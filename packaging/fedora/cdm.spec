@@ -1,11 +1,11 @@
 Name:           cdm
-Version:        0.6.0
+Version:        0.6.1
 Release:        0.1.rc1%{?dist}
 Summary:        Core Download Manager with optional browser integration
 
 License:        MIT
 URL:            https://github.com/ast4alys/cdm
-Source0:        %{url}/archive/refs/tags/v0.6.0-rc1.tar.gz#/cdm-0.6.0-rc1.tar.gz
+Source0:        %{url}/archive/refs/tags/v0.6.1-rc1.tar.gz#/cdm-0.6.1-rc1.tar.gz
 
 BuildRequires:  cmake
 BuildRequires:  gcc
@@ -54,7 +54,7 @@ desktop client, a CLI, a resident daemon, and optional Chromium/Firefox browser
 integration.
 
 %prep
-%autosetup -n cdm-0.6.0-rc1
+%autosetup -n cdm-0.6.1-rc1
 
 %build
 %cmake \
