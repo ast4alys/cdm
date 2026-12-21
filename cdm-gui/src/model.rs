@@ -206,6 +206,23 @@ impl DownloadRow {
         )
     }
 
+    /// Uses the daemon estimate when available, falling back to live byte metrics.
+    pub(crate) fn active_eta_seconds(&self) -> Option<u64> {
+        if self.status != Status::Active
+            || self.speed_bps == 0
+            || self.bytes_received >= self.total_bytes
+        {
+            return None;
+        }
+
+        if (1..UNKNOWN_ETA).contains(&self.eta_seconds) {
+            return Some(self.eta_seconds);
+        }
+
+        let seconds = (self.total_bytes - self.bytes_received).div_ceil(self.speed_bps);
+        (seconds != UNKNOWN_ETA).then_some(seconds)
+    }
+
     /// `filename_for_row()`: the last path component, falling back to the URL
     /// when the destination is empty.
     pub fn filename(&self) -> &str {
