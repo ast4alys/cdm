@@ -1189,9 +1189,11 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
     }
 
-    #[cfg(windows)]
     #[gpui_kit::test]
     fn offer_height_follows_state_and_wrapped_text(cx: &mut TestAppContext) {
+        if !FIT_BROWSER_OFFER_WINDOW {
+            return;
+        }
         let (view, cx) = add_window(cx);
         cx.update(|_, cx| {
             super::super::theme_bridge::apply(crate::theme::ThemeId::Light, false, cx);
