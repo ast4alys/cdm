@@ -57,6 +57,11 @@ class MediaOrigin(BaseHTTPRequestHandler):
                 if not self.server.release.wait(15):
                     return
         try:
+            if not head and self.headers.get("If-None-Match") == '"fixture-v1"':
+                self.server.not_modified.append(leaf)
+                self.send_response(304)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("ETag", '"fixture-v1"')
@@ -77,8 +82,8 @@ class MediaOrigin(BaseHTTPRequestHandler):
 
 
 class MediaCase:
-    def __init__(self, executable, scanner, tool, root, server, origin):
-        self.executable, self.scanner, self.tool = executable, scanner, tool
+    def __init__(self, executable, scanner, root, server, origin):
+        self.executable, self.scanner = executable, scanner
         self.root, self.server, self.origin = root, server, origin
         self.env = isolated_environment(root)
         self.env.update(CDM_FOREGROUND="1", NO_PROXY="127.0.0.1",
@@ -91,11 +96,10 @@ class MediaCase:
         self.marker = root / "scanner argv.txt"
         self.gate = root / "release scanner"
         self.server.requests.clear()
+        self.server.not_modified.clear()
 
-    def configure(self, ffmpeg=None):
-        path = ffmpeg if ffmpeg is not None else self.root / "missing ffmpeg.exe"
+    def configure(self):
         self.config.write_text(
-            f"[tools]\nffmpeg_path = '{path}'\n"
             "[downloads]\nmax_connections_per_download = 1\n"
             "[retry]\nmax_attempts = 0\n",
             encoding="utf-8",
@@ -171,7 +175,8 @@ def check_pause_restart(case):
         path = case.output / "resume.m3u8"
         assert case.state(job) == ("DONE", str(path), "", ""), case.state(job)
         assert path.read_bytes() == TRACKS["first.ts"] + TRACKS["last.ts"]
-        assert case.requests() == {"resume.m3u8": 1, "last.ts": 1}
+        assert case.requests() == {"resume.m3u8": 1, "first.ts": 1, "last.ts": 1}
+        assert case.server.not_modified == ["first.ts"], case.server.not_modified
         assert case.scanned_path() == str(path)
     case.assert_history(job)
 
@@ -201,7 +206,10 @@ def check_sql_rollback(case):
         primary = case.output / "sql.mp4"
         audio = case.output / "sql.mp4.audio.m4a"
         case.assert_tracks(job, "DONE", primary, audio)
-        assert case.requests() - before == {"sql.mpd": 1}
+        requests = case.requests() - before
+        assert requests == {"sql.mpd": 1, "video.mp4": 1, "audio.m4a": 1}, requests
+        revalidated = Counter(case.server.not_modified)
+        assert revalidated == {"video.mp4": 1, "audio.m4a": 1}, revalidated
         assert case.scanned_path() == str(audio)
     case.assert_history(job)
 
@@ -302,37 +310,18 @@ def check_scanner_failures(case):
         assert neighbor.read_bytes() == b"neighbor's video"
 
 
-def check_cancel_ffmpeg(case):
-    case.configure(case.tool)
-    neighbor = case.output / "cancel.mp4"
-    neighbor.write_bytes(b"neighbor's video")
-    with case.daemon("cancel-ffmpeg", CDM_FIXTURE_MODE="hold"), case.subscribe() as pipe:
-        case.scan("clean")
-        job = case.add("cancel.mpd")
-        parent, child = case.root / "parent.pid", case.root / "child.pid"
-        until(lambda: child.exists() and child.stat().st_size, "FFmpeg child never held the output")
-        staged_output = Path((case.root / "argv.txt").read_text(encoding="utf-8").splitlines()[-1])
-        assert staged_output.is_file() and staged_output.parent.parent == case.output
-        case.cli("cancel", job)
-        case.terminal(pipe, job, "CANCELED", "Canceled")
-        assert_exited(parent)
-        assert_exited(child)
-        assert case.state(job)[0] == "CANCELED"
-        assert not case.marker.exists()
-        assert list(case.output.iterdir()) == [neighbor]
-        assert neighbor.read_bytes() == b"neighbor's video"
-
-
 def main():
-    executable, scanner, tool = (Path(arg).resolve() for arg in sys.argv[1:])
+    executable, scanner = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="cdm media \u6d4b ", dir=executable.parent) as tmp:
         with http_origin(MediaOrigin) as (server, origin):
             server.requests = []
+            server.not_modified = []
             server.release.set()
-            for check in (check_pause_restart, check_sql_rollback, check_committed_recovery,
-                          check_missing_companion, check_scanner_failures, check_cancel_ffmpeg):
+            checks = [check_pause_restart, check_sql_rollback, check_committed_recovery,
+                      check_missing_companion, check_scanner_failures]
+            for check in checks:
                 print(check.__name__, flush=True)
-                case = MediaCase(executable, scanner, tool, Path(tmp) / check.__name__,
+                case = MediaCase(executable, scanner, Path(tmp) / check.__name__,
                                  server, origin)
                 check(case)
 

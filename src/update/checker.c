@@ -119,7 +119,7 @@ static bool feed_redirect_allowed(const char *origin, const ParsedUrl *base,
   if (strcmp(base->host, target->host) == 0)
     return true;
 #ifdef _WIN32
-  static const char release_prefix[] = "https://github.com/opu-hossain/cdm/releases/";
+  static const char release_prefix[] = "https://github.com/ast4alys/cdm/releases/";
   return strncmp(origin, release_prefix, sizeof(release_prefix) - 1) == 0 &&
          strcmp(base->authority, "github.com") == 0 &&
          strcmp(base->scheme, "https") == 0 &&
@@ -149,7 +149,7 @@ void cdm_update_default_url(const char *channel, char *out, size_t out_size) {
   if (channel && (strcmp(channel, "stable") == 0 || strcmp(channel, "rc") == 0))
     selected = channel;
   snprintf(out, out_size,
-           "https://github.com/opu-hossain/cdm/releases/latest/download/"
+           "https://github.com/ast4alys/cdm/releases/latest/download/"
            "update-%s.json",
            selected);
 }

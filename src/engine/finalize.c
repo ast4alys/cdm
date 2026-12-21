@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <string.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -113,6 +114,42 @@ int engine_finalize(const char *dest_path, uint64_t expected_size,
   if (file)
     fclose(file);
   return result;
+}
+
+int engine_verify_http(const char *partial, const FileIdentity *identity,
+                       uint64_t size, const char *sha256) {
+  uint64_t actual_size;
+#ifdef _WIN32
+  FILE *file = file_download_read_owned(partial, identity, &actual_size);
+#else
+  int fd = open(partial, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0)
+    return -1;
+  FileIdentity actual;
+  FILE *file = file_handle_identity(fd, &actual) &&
+               actual.device == identity->device && actual.inode == identity->inode &&
+               file_handle_size(fd, &actual_size) ? fdopen(fd, "rb") : NULL;
+  if (!file)
+    close(fd);
+#endif
+  if (!file)
+    return -1;
+  int result = actual_size == size
+                   ? verify_output(partial, actual_size, size, sha256, file) : -1;
+  fclose(file);
+  return result;
+}
+
+int engine_publish_http(const char *partial, const char *destination,
+                        const FileIdentity *identity, uint64_t size) {
+  uint64_t actual;
+  int status = file_download_owned_status(partial, identity, &actual);
+  if (status == 1 && actual == size)
+    return file_download_move_owned(partial, destination, identity);
+  /* Recovery after the atomic rename, before the scheduler commits DONE. */
+  return status == 0 &&
+         file_download_owned_status(destination, identity, &actual) == 1 &&
+         actual == size ? 0 : -1;
 }
 
 #ifdef _WIN32

@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static char ffmpeg_executable[4096];
 
 static bool process_interrupted(const _Atomic bool *cancel,
                                 const _Atomic bool *pause) {
@@ -74,6 +73,7 @@ static int split_scanner_args(char *text, char *argv[32]) {
 #include <windows.h>
 #include <powrprof.h>
 #include <shellapi.h>
+
 
 void get_self_exe_path(char *buf, size_t buf_size) {
   if (!buf || !buf_size)
@@ -145,29 +145,6 @@ bool spawn_find_in_path(const char *name, char *buf, size_t buf_size) {
   }
   free(wide);
   return found;
-}
-
-static BOOL CALLBACK locate_ffmpeg(PINIT_ONCE once, PVOID parameter, PVOID *context) {
-  (void)once;
-  (void)context;
-  bool found = false;
-  if (parameter) {
-    wchar_t *path = file_wide_path(parameter);
-    if (path && path[0] && path[1] == L':' &&
-        (path[2] == L'\\' || path[2] == L'/'))
-      found = executable_path(path, ffmpeg_executable, sizeof(ffmpeg_executable));
-    free(path);
-  } else {
-    found = spawn_find_in_path("ffmpeg", ffmpeg_executable, sizeof(ffmpeg_executable));
-  }
-  if (!found)
-    ffmpeg_executable[0] = '\0';
-  return TRUE;
-}
-
-void spawn_media_tools_init_with_path(const char *configured_path) {
-  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-  InitOnceExecuteOnce(&once, locate_ffmpeg, (void *)configured_path, NULL);
 }
 
 static wchar_t *quote_windows_arg(wchar_t *out, const wchar_t *arg) {
@@ -511,8 +488,8 @@ static int wait_for_process(HANDLE process, const _Atomic bool *cancel,
   }
 }
 
-static int run_process(const char *const argv[], const _Atomic bool *cancel,
-                       const _Atomic bool *pause, int timeout_sec) {
+static int spawn_windows_process(const char *const argv[], const _Atomic bool *cancel,
+                          const _Atomic bool *pause, int timeout_sec) {
   if (process_interrupted(cancel, pause))
     return -2;
   wchar_t *exe = file_wide_path(argv[0]);
@@ -534,7 +511,7 @@ static int run_process(const char *const argv[], const _Atomic bool *cancel,
         result = wait_for_process(process.hProcess, cancel, pause, timeout_sec);
       if (!stop_process_job(job)) {
         LOG_WARN("Could not confirm external tool process tree exited");
-        result = SPAWN_FFMPEG_CLEANUP_FAILED;
+        result = -1;
       }
     } else {
       /* The unassigned process has never executed user code. */
@@ -571,8 +548,7 @@ int spawn_scanner(const char *command, const char *scanner_args,
   const char *argv[32] = {0};
   for (int i = 0; i <= count; ++i) argv[i] = parts[i];
   argv[count + 1] = file_path;
-  int result = run_process(argv, cancel, pause, timeout_sec);
-  return result == SPAWN_FFMPEG_CLEANUP_FAILED ? -1 : result;
+  return spawn_windows_process(argv, cancel, pause, timeout_sec);
 }
 
 static DWORD start_queue_command(const char *argument) {
@@ -985,45 +961,6 @@ int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
 #include "thread.h"
 extern char **environ;
 
-static void locate_ffmpeg(const char *configured_path) {
-  if (configured_path) {
-    char resolved[PATH_MAX];
-    if (configured_path[0] == '/' && realpath(configured_path, resolved) &&
-        executable_file(resolved) && strlen(resolved) < sizeof(ffmpeg_executable))
-      strcpy(ffmpeg_executable, resolved);
-    return;
-  }
-  const char *path = getenv("PATH");
-  if (!path) return;
-  for (const char *start = path;;) {
-    const char *end = strchr(start, ':');
-    size_t length = end ? (size_t)(end - start) : strlen(start);
-    char candidate[1024], resolved[PATH_MAX];
-    int n = -1;
-    if (length < sizeof(candidate))
-      n = length ? snprintf(candidate, sizeof(candidate), "%.*s/ffmpeg", (int)length, start)
-                 : snprintf(candidate, sizeof(candidate), "./ffmpeg");
-    if (length < sizeof(candidate) && n >= 0 && (size_t)n < sizeof(candidate) &&
-        realpath(candidate, resolved) && executable_file(resolved) &&
-        strlen(resolved) < sizeof(candidate)) {
-      strcpy(ffmpeg_executable, resolved); return;
-    }
-    if (!end) break;
-    start = end + 1;
-  }
-}
-
-void spawn_media_tools_init_with_path(const char *configured_path) {
-  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-  static bool initialized;
-  pthread_mutex_lock(&mutex);
-  if (!initialized) {
-    locate_ffmpeg(configured_path);
-    initialized = true;
-  }
-  pthread_mutex_unlock(&mutex);
-}
-
 static uint64_t monotonic_ms(void) {
   struct timespec time;
   if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return 0;
@@ -1093,97 +1030,4 @@ int spawn_scanner(const char *command, const char *scanner_args,
   }
 }
 
-static int run_process(char *const argv[], const _Atomic bool *cancel,
-                       const _Atomic bool *pause, int timeout_sec) {
-  posix_spawn_file_actions_t actions;
-  if (posix_spawn_file_actions_init(&actions) != 0) return -1;
-  int error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-  if (!error) error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-  if (!error) error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-  pid_t pid = -1;
-  if (!error) error = posix_spawn(&pid, argv[0], &actions, NULL, argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
-  if (error) return -1;
-  uint64_t start = monotonic_ms();
-  int status = 0, result = 0;
-  for (;;) {
-    pid_t got = waitpid(pid, &status, WNOHANG);
-    if (got == pid) break;
-    if (got < 0 && errno == EINTR) continue;
-    if (got < 0) { result = -1; break; }
-    bool interrupted = process_interrupted(cancel, pause);
-    if (interrupted || !start || monotonic_ms() - start >= (uint64_t)timeout_sec * 1000) {
-      result = interrupted ? -2 : 124;
-      kill(pid, SIGTERM);
-      for (int i = 0; i < 5; i++) {
-        dm_thread_sleep_ms(100);
-        got = waitpid(pid, &status, WNOHANG);
-        if (got == pid) return result;
-      }
-      kill(pid, SIGKILL);
-      do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
-      return result;
-    }
-    dm_thread_sleep_ms(100);
-  }
-  if (result) return result;
-  return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
-}
-
 #endif
-
-void spawn_media_tools_init(void) {
-  spawn_media_tools_init_with_path(NULL);
-}
-
-bool spawn_ffmpeg_available(void) {
-  spawn_media_tools_init();
-  return ffmpeg_executable[0] != '\0';
-}
-
-static int run_ffmpeg(const char *input, const char *audio, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause,
-                       int timeout_sec, bool transcode_audio) {
-  if (!input || !*input || !output || !*output || timeout_sec < 1 ||
-      !spawn_ffmpeg_available())
-    return -1;
-  if (process_interrupted(cancel, pause))
-    return -2;
-  char *argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
-      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
-      "-i", (char *)input, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-f", "mp4",
-      (char *)output, NULL};
-  char *merge_argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
-      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
-      "-i", (char *)input, "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3,matroska,webm,opus",
-      "-i", (char *)audio, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-f", "mp4", (char *)output, NULL};
-  char *opus_argv[] = {ffmpeg_executable, "-nostdin", "-hide_banner", "-v", "error", "-y",
-      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mpegts,mov,aac,mp3",
-      "-i", (char *)input, "-protocol_whitelist", "file,pipe", "-format_whitelist", "matroska,webm,opus",
-      "-i", (char *)audio, "-map", "0:v:0", "-map", "1:a:0",
-      "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-f", "mp4",
-      (char *)output, NULL};
-  char **chosen_argv = audio ? (transcode_audio ? opus_argv : merge_argv) : argv;
-#ifdef _WIN32
-  const char *arguments[_countof(opus_argv)] = {0};
-  for (size_t i = 0; chosen_argv[i]; ++i) arguments[i] = chosen_argv[i];
-  return run_process(arguments, cancel, pause, timeout_sec);
-#else
-  return run_process(chosen_argv, cancel, pause, timeout_sec);
-#endif
-}
-
-int spawn_ffmpeg_remux(const char *input, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause, int timeout_sec) {
-  return run_ffmpeg(input, NULL, output, cancel, pause, timeout_sec, false);
-}
-int spawn_ffmpeg_merge(const char *video, const char *audio, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause, int timeout_sec) {
-  if (!audio || !*audio) return -1;
-  return run_ffmpeg(video, audio, output, cancel, pause, timeout_sec, false);
-}
-int spawn_ffmpeg_merge_opus(const char *video, const char *audio, const char *output,
-                            const _Atomic bool *cancel, const _Atomic bool *pause, int timeout_sec) {
-  if (!audio || !*audio) return -1;
-  return run_ffmpeg(video, audio, output, cancel, pause, timeout_sec, true);
-}

@@ -2,11 +2,22 @@
 
 `cdm` is a C11 download manager released for Linux, with a Windows 11 x64 port under qualification. macOS remains on the roadmap. One `cdm` binary dispatches `daemon`, `cli`, `gui`/`ui`, and `browser install` from `src/main.c`. The separate Rust/GPUI client `cdm-gui` provides the desktop and browser offer windows. `cdm_native_host` handles browser messaging and launches `cdm-gui --offer <id>`.
 
+## Agent working files
+
+- `AGENTS.md` is the only tracked file dedicated to agent instructions or agent work.
+- Keep agent-only prompts, task briefs, implementation plans, draft designs,
+  architecture sketches, and review notes outside the tracked tree. Use the
+  ignored `/.local-docs/` directory when local files are useful. Keep these
+  artifacts out of commits and pull requests, including under `docs/`.
+- Preserve maintained project documentation, including contributor guides,
+  architecture references, and release and verification records. Review staged
+  files for agent-only artifacts before committing.
+
 ## Build and verify
 
 Use the build commands below on Linux. On Windows, follow the
 [Windows contributor guide](packaging/windows/README.md) for native toolchain
-setup, clean builds and packaging. Use the [Windows VM test guide](docs/windows-testing.md)
+setup, clean builds and packaging. Use the [Windows VM test guide](packaging/windows/README.md#vm-smoke-tests)
 for installer and browser qualification.
 
 ```sh
@@ -16,7 +27,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 - `BUILD_TESTING=ON` requires Criterion. A fresh configure builds tests by default; an existing `build/` may have it cached `OFF`, so reconfigure or use a new directory.
-- Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. ffmpeg and yt-dlp are optional runtime tools, never bundled.
+- Python 3 is required for **every** build (browser-extension bundling), even with `BUILD_TESTING=OFF`. Node is optional and only gates the two JS tests. Media builds link libavformat, libavcodec, and libavutil. The portable foundation-only build on Linux omits the media runtime.
 - `scripts/version.py` is the only reader of `.release.toml`; it generates `cdm_version.h` and emits the C/Rust/JSON/package encodings. Use `python3 scripts/version.py check` to verify checked-in version references.
 - The Rust client is built only with `-DDOWNLOADMGR_BUILD_RUST_GUI=ON`, which requires cargo (Rust 1.85+). The DEB, RPM, and Arch packages enable it and install `cdm-gui`. Both `cdm gui` and browser offers require a matching `cdm-gui` at runtime. `cmake --preset dev` enables the GUI, tests, and debug symbols; `cmake --preset core` builds without Rust.
 - Single test: `ctest --test-dir build -R test_db --output-on-failure`. For Criterion filtering, run the binary directly: `build/tests/test_db --filter 'pattern'` (note `test_dash`/`test_hls` are built at `build/`, not `build/tests/`).
@@ -39,7 +50,7 @@ ctest --test-dir build --output-on-failure
 - OS-specific code belongs behind `src/platform/*`. Linux assumptions (`fork`, `flock`, Unix sockets, XDG paths, libnotify) are pervasive; don't claim portability without an adapter.
 - IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. `docs/ipc.md` can lag; check `IPC_PROTOCOL_VERSION` in the header. Never append fields to an existing wire struct—add a new message type or versioned payload.
 - Schema changes live in `src/persistence/db.c` migrations; bump `PRAGMA user_version` and handle existing installs.
-- `browser/chromium` and `browser/firefox` are parallel implementations. Keep shared behavior in sync; CMake validates both MV3 manifests and required scripts on every build.
+- Shared extension code lives in `browser/shared/`. CMake validates the browser overlays and assembles loadable directories and ZIPs under the build tree's `browser/` directory via `browser_extension_bundle`.
 - Vendored libraries are in `src/vendor/` (cJSON and tomlc17). Avoid adding new third-party dependencies.
 
 ## Runtime state
@@ -50,7 +61,7 @@ ctest --test-dir build --output-on-failure
 
 ## Release and CI
 
-- Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora/Flatpak packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
+- Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
 - CPack derives package versions from `.release.toml`. Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before building DEB/RPM, and build on the target distro for correct library deps.
 - Release workflow only publishes tags matching the resolved `.release.toml` version from a commit on `main`. It generates GitHub release notes from the commit range between release tags. Version bumps continue to maintain the curated `CHANGELOG.md`.
 - The default **Release** workflow publishes Linux packages plus an unsigned Windows setup in one tag run; Linux packages carry detached GPG `.sig` files. The signed Windows candidate/qualification flow is retained in `.github/workflows/release-signed.yml` for when an Authenticode certificate is available. See [Windows packaging](packaging/windows/README.md).
@@ -93,8 +104,8 @@ and Claude Code.
 
 ## Docs
 
-- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `docs/security-response.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
-- Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec), `packaging/flatpak/`.
+- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform guides: [documentation index](docs/README.md#packaging--platform-guides); release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `SECURITY.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
+- Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec).
 - `.release.toml` is parsed only by `scripts/version.py`; update manifests come from `scripts/gen-update-manifest.py` and `packaging/update-manifest.schema.json`.
 - `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.
 
@@ -114,5 +125,5 @@ and Claude Code.
 - Always load and follow the `gpui-kit` and `gpui-kit-design-guides` skills before modifying `cdm-gui/src/`.
 - Import GPUI primitives from `gpui_kit::*` and styled controls from `gpui_kit::component::*` (`Button`, `Progress`, `Input`, `Table`, `Dialog`, `Label`, `IconName`).
 - Initialize windows exclusively via `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets)`, `gpui_kit::init(cx)`, and `gpui_kit::open_window(...)`. Use `AllAssets` because the row/category icons come from the full Lucide catalog, not the default component subset.
-- Keep platform branches out of `src/ui/` and `src/model.rs`: desktop opening belongs in `src/platform.rs`, and socket/transport details belong in `src/ipc/transport.rs` (see `docs/ui/cross-platform.md`).
+- Keep platform branches out of `src/ui/` and `src/model.rs`: desktop opening belongs in `src/platform.rs`, and socket/transport details belong in `src/ipc/transport.rs` (see [desktop platform boundaries](CONTRIBUTING.md#desktop-platform-boundaries)).
 - For UI tests, use `gpui-kit` headless UI integration testing (`#[gpui_kit::test]` / `TestAppContext`) and keep `cargo test -p cdm-gui` passing offline.

@@ -6,12 +6,11 @@
 #
 #   dists/<suite>/main/binary-<arch>/Packages{,.gz}
 #   dists/<suite>/Release, Release.gpg, InRelease
-#   pool/main/c/cdm/cdm-<version>-linux-<arch>.deb
+#   pool/main/c/cdm/cdm-<version>-linux-<arch>.deb and its release .sig, if present
 #
 # Usage:
 #   APT_GPG_KEY=... packaging/apt/publish-apt-repo.sh \
-#       --deb dist/cdm-0.3.1-rc1-linux-amd64.deb \
-#       --repo-dir public/apt --suite stable
+#       --repo-dir public/apt --suite rc dist/cdm-0.3.1-rc1-linux-amd64.deb
 set -euo pipefail
 
 SUITE="${APT_SUITE:-stable}"
@@ -72,7 +71,8 @@ if [[ -z "$KEY" ]]; then
     exit 1
 fi
 
-mkdir -p "$REPO_DIR/pool/$COMPONENT/c/cdm"
+pool_dir="$REPO_DIR/pool/$COMPONENT/c/cdm"
+mkdir -p "$pool_dir"
 architectures=()
 
 for deb in "${DEBS[@]}"; do
@@ -86,7 +86,12 @@ for deb in "${DEBS[@]}"; do
         echo "publish-apt-repo.sh: unexpected package: $package" >&2
         exit 1
     fi
-    cp -f "$deb" "$REPO_DIR/pool/$COMPONENT/c/cdm/"
+    cp -f "$deb" "$pool_dir/"
+    if [[ -f "$deb.sig" ]]; then
+        cp -f "$deb.sig" "$pool_dir/"
+    else
+        rm -f "$pool_dir/${deb##*/}.sig"
+    fi
     architectures+=("$arch")
 done
 
@@ -102,16 +107,19 @@ for arch in "${architectures[@]}"; do
     binary_dir="$REPO_DIR/dists/$SUITE/$COMPONENT/binary-$arch"
     mkdir -p "$binary_dir"
     (cd "$REPO_DIR" && apt-ftparchive packages "pool/$COMPONENT") \
-        | awk -v want="$arch" '
+        | awk -v want="$arch" -v suite="$SUITE" '
             BEGIN { RS = ""; ORS = "\n\n" }
             {
+                architecture = version = ""
                 count = split($0, lines, "\n")
                 for (i = 1; i <= count; i++) {
-                    if (lines[i] == "Architecture: " want) {
-                        print
-                        break
-                    }
+                    if (lines[i] ~ /^Architecture: /) architecture = substr(lines[i], 15)
+                    if (lines[i] ~ /^Version: /) version = substr(lines[i], 10)
                 }
+                if (architecture != want) next
+                rc = version ~ /~rc[0-9]+$/
+                if ((suite == "stable" && rc) || (suite == "rc" && !rc)) next
+                print
             }
         ' > "$binary_dir/Packages"
     gzip -9c "$binary_dir/Packages" > "$binary_dir/Packages.gz"
@@ -141,6 +149,7 @@ gpg "${gpg_args[@]}" --armor --detach-sign \
 gpg "${gpg_args[@]}" --clearsign \
     -o "$release_dir/InRelease" "$release_dir/Release"
 gpg --verify "$release_dir/InRelease" >/dev/null
+gpg --verify "$release_dir/Release.gpg" "$release_dir/Release" >/dev/null
 
 echo "APT repository updated: $release_dir"
 printf 'Add this line to /etc/apt/sources.list.d/cdm.list:\n'

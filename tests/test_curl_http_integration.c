@@ -61,12 +61,21 @@ static void setup_server(void) {
     }
     static const char script[] =
         "import http.server,sys\n"
+        "heads={}\n"
         "class H(http.server.BaseHTTPRequestHandler):\n"
         " def log_message(self,*args): pass\n"
+        " def redirect_to_counted(self):\n"
+        "  self.send_response(302)\n"
+        "  self.send_header('Location',f'http://127.0.0.1:{self.server.server_port}/counted-head')\n"
+        "  self.end_headers()\n"
         " def do_HEAD(self):\n"
+        "  if self.path=='/redirect-counted': self.redirect_to_counted(); return\n"
         "  if self.path=='/redirect':\n"
         "   if self.headers.get('X-CDM-Refresh')!='fixture': self.send_error(403); return\n"
         "   self.send_response(302); self.send_header('Location','/file.bin'); self.end_headers(); return\n"
+        "  if self.path=='/counted-head':\n"
+        "   host=self.headers['Host']; heads[host]=heads.get(host,0)+1\n"
+        "   self.send_error(405); return\n"
         "  if self.path in ('/head-405','/range-ignored'):\n"
         "   self.send_error(405); return\n"
         "  if self.path!='/file.bin': self.send_error(404); return\n"
@@ -77,6 +86,13 @@ static void setup_server(void) {
         "  self.send_header('Last-Modified','Wed, 21 Oct 2015 07:28:00 GMT')\n"
         "  self.end_headers()\n"
         " def do_GET(self):\n"
+        "  if self.path=='/redirect-counted': self.redirect_to_counted(); return\n"
+        "  if self.path=='/counted-head':\n"
+        "   if self.headers.get('Range')!='bytes=0-0': self.send_error(400); return\n"
+        "   self.send_response(206)\n"
+        "   self.send_header('Content-Range',f'bytes 0-0/{heads[self.headers[\"Host\"]]}')\n"
+        "   self.send_header('Content-Length','1'); self.end_headers()\n"
+        "   self.wfile.write(b'x'); return\n"
         "  if self.path not in ('/head-405','/range-ignored'):\n"
         "   self.send_error(404); return\n"
         "  if self.path=='/head-405' and self.headers.get('Range')=='bytes=0-0':\n"
@@ -284,4 +300,33 @@ Test(curl_http, refresh_resolves_redirect_atomically) {
   cr_assert_eq(d->total_size, 12);
   queue_manager_remove(id);
   unsetenv("DOWNLOADMGR_ROOT");
+}
+
+Test(curl_http, refresh_caches_a_rejected_head_per_host_and_download) {
+  cr_assert_eq(setenv("DOWNLOADMGR_ROOT", "/tmp", 1), 0);
+  cr_assert_eq(db_init(":memory:"), 0);
+  char url[128], other[128], redirect[128];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d/counted-head", server_port);
+  snprintf(other, sizeof(other), "http://localhost:%d/counted-head", server_port);
+  snprintf(redirect, sizeof(redirect), "http://localhost:%d/redirect-counted", server_port);
+  uint32_t id = queue_manager_add(url, "/tmp/cdm-head-cache-fixture", NULL);
+  cr_assert_neq(id, 0);
+  cr_assert_eq(db_insert_download(id, url, "/tmp/cdm-head-cache-fixture", NULL), 0);
+  Download *d = queue_manager_find_by_id(id);
+  const char *hosts[] = {url, url, redirect, other, other, url};
+  for (size_t i = 0; i < sizeof(hosts) / sizeof(*hosts); i++) {
+    strcpy(d->url, hosts[i]);
+    cr_assert_eq(queue_manager_refresh_url(id), IPC_RESULT_OK);
+    cr_assert_eq(d->total_size, 1, "repeated rejected HEAD at step %zu", i);
+  }
+  queue_manager_remove(id);
+
+  id = queue_manager_add(url, "/tmp/cdm-head-cache-new-job", NULL);
+  cr_assert_neq(id, 0);
+  cr_assert_eq(db_insert_download(id, url, "/tmp/cdm-head-cache-new-job", NULL), 0);
+  cr_assert_eq(queue_manager_refresh_url(id), IPC_RESULT_OK);
+  cr_assert_eq(queue_manager_find_by_id(id)->total_size, 2,
+               "a new download must get its own HEAD attempt");
+  queue_manager_remove(id);
+  db_close();
 }

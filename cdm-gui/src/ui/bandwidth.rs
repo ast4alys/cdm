@@ -1,0 +1,201 @@
+//! Shared speed limit form for Settings and New download.
+
+use gpui_kit::component::{
+    ActiveTheme as _, IndexPath,
+    checkbox::Checkbox,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    select::{SearchableVec, Select, SelectEvent, SelectState},
+    v_flex,
+};
+use gpui_kit::{Context, Entity, Render, Subscription, WeakEntity, Window, div, prelude::*, rems};
+
+use crate::model::bandwidth::{BandwidthLimit, SpeedUnit};
+
+use super::RootView;
+use super::forms::{new_input, sync_input};
+
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    Global,
+    Download,
+}
+
+impl Scope {
+    fn draft(self, root: &RootView) -> &BandwidthLimit {
+        match self {
+            Self::Global => &root.settings.max_speed,
+            Self::Download => &root.model.downloads.dialogs.add.speed_limit,
+        }
+    }
+
+    fn draft_mut(self, root: &mut RootView) -> &mut BandwidthLimit {
+        match self {
+            Self::Global => &mut root.settings.max_speed,
+            Self::Download => &mut root.model.downloads.dialogs.add.speed_limit,
+        }
+    }
+
+    fn hint(self, enabled: bool) -> &'static str {
+        match (self, enabled) {
+            (Self::Global, false) => "Unlimited (uses full available bandwidth)",
+            (Self::Global, true) => "Applies across all active downloads.",
+            (Self::Download, false) => {
+                "Unlimited for this download. The global limit still applies."
+            }
+            (Self::Download, true) => "Caps this download within the global bandwidth limit.",
+        }
+    }
+}
+
+pub(super) struct BandwidthControl {
+    root: WeakEntity<RootView>,
+    scope: Scope,
+    amount: Entity<InputState>,
+    unit: Entity<SelectState<SearchableVec<String>>>,
+    _subscriptions: [Subscription; 3],
+}
+
+impl BandwidthControl {
+    pub(super) fn new(
+        root: &Entity<RootView>,
+        scope: Scope,
+        draft: &BandwidthLimit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let amount = new_input(window, cx, &draft.amount, "1.5");
+        let unit = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(SpeedUnit::ALL.map(|unit| unit.label().to_string()).to_vec()),
+                Some(IndexPath::new(draft.unit.index())),
+                window,
+                cx,
+            )
+        });
+        let amount_subscription = cx.subscribe_in(
+            &amount,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::Change => {
+                    let amount = input.read(cx).value().to_string();
+                    this.edit(cx, |draft| draft.amount = amount);
+                }
+                InputEvent::PressEnter { .. } if matches!(this.scope, Scope::Download) => {
+                    if let Some(root) = this.root.upgrade() {
+                        root.update(cx, |root, cx| root.submit_add_download(window, cx));
+                    }
+                }
+                _ => {}
+            },
+        );
+        let unit_subscription = cx.subscribe(
+            &unit,
+            |this, _, event: &SelectEvent<SearchableVec<String>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event
+                    && let Some(unit) = SpeedUnit::ALL
+                        .into_iter()
+                        .find(|unit| unit.label() == label)
+                {
+                    this.edit(cx, |draft| draft.unit = unit);
+                }
+            },
+        );
+        let root_subscription = cx.observe(root, |_, _, cx| cx.notify());
+        Self {
+            root: root.downgrade(),
+            scope,
+            amount,
+            unit,
+            _subscriptions: [amount_subscription, unit_subscription, root_subscription],
+        }
+    }
+
+    fn edit(&self, cx: &mut Context<Self>, edit: impl FnOnce(&mut BandwidthLimit)) {
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                edit(self.scope.draft_mut(root));
+                cx.notify();
+            });
+        }
+    }
+}
+
+impl Render for BandwidthControl {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(root) = self.root.upgrade() else {
+            return v_flex();
+        };
+        let draft = self.scope.draft(root.read(cx)).clone();
+        sync_input(&self.amount, &draft.amount, window, cx);
+        if self.unit.read(cx).selected_value().map(String::as_str) != Some(draft.unit.label()) {
+            self.unit.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(draft.unit.index())), window, cx)
+            });
+        }
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| "bandwidth-toggle".to_string())
+                    .child(
+                        Checkbox::new("bandwidth-toggle")
+                            .checked(draft.enabled)
+                            .label("Limit speed")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.edit(cx, |draft| draft.enabled = *checked);
+                            })),
+                    ),
+            )
+            .when(draft.enabled, |form| {
+                form.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "bandwidth-amount".to_string())
+                                .child(
+                                    Input::new(&self.amount)
+                                        .id("bandwidth-amount")
+                                        .aria_label("Speed limit amount")
+                                        .w_full(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(rems(6.))
+                                .flex_shrink_0()
+                                .debug_selector(|| "bandwidth-unit".to_string())
+                                .child(
+                                    Select::new(&self.unit)
+                                        .id("bandwidth-unit")
+                                        .accessibility_label("Speed limit unit")
+                                        .w_full(),
+                                ),
+                        ),
+                )
+            })
+            .when_some(draft.bytes_per_sec().err(), |form, error| {
+                form.child(
+                    div()
+                        .debug_selector(|| "bandwidth-error".to_string())
+                        .child(
+                            Label::new(error.message())
+                                .text_sm()
+                                .text_color(cx.theme().danger),
+                        ),
+                )
+            })
+            .child(
+                Label::new(self.scope.hint(draft.enabled))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+    }
+}

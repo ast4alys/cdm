@@ -37,6 +37,8 @@ static char g_excluded_sites[HOST_MAX_EXCLUSIONS][256];
 static size_t g_excluded_count;
 
 typedef struct {
+  char media_title[385], media_author[257];
+  char cover_base64[IPC_MEDIA_COVER_BASE64_MAX + 1];
   char cookie[4097];
   char user_agent[257];
   char referer[2049];
@@ -288,6 +290,103 @@ static bool parse_media_selection(const cJSON *root,
           media_selection_id(context->media_subtitle, 's', false));
 }
 
+static bool descriptor_number(const cJSON *root, const char *key, double max) {
+  const cJSON *value = cJSON_GetObjectItemCaseSensitive(root, key);
+  return !value || (cJSON_IsNumber(value) && value->valuedouble >= 0 &&
+                    value->valuedouble <= max);
+}
+
+static bool descriptor_url(const cJSON *root, const char *key) {
+  char url[2048];
+  if (!copy_context_field(root, key, url, sizeof(url)))
+    return false;
+  if (!url[0])
+    return true;
+  if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)
+    return false;
+  CURLU *parsed = curl_url();
+  bool result = parsed && curl_url_set(parsed, CURLUPART_URL, url,
+                                       CURLU_DISALLOW_USER) == CURLUE_OK;
+  curl_url_cleanup(parsed);
+  return result;
+}
+
+static bool descriptor_tracks(const cJSON *descriptor, const char *name, int max) {
+  const cJSON *tracks = cJSON_GetObjectItemCaseSensitive(descriptor, name);
+  if (!cJSON_IsArray(tracks) || cJSON_GetArraySize(tracks) > max)
+    return false;
+  const cJSON *track;
+  cJSON_ArrayForEach(track, tracks) {
+    char text[257], transport[5];
+    if (!cJSON_IsObject(track) ||
+        !copy_context_field(track, "transport", transport, sizeof(transport)) ||
+        (strcmp(transport, "http") && strcmp(transport, "hls") &&
+         strcmp(transport, "dash") && strcmp(transport, "sabr")) ||
+        !copy_context_field(track, "id", text, 64) ||
+        !copy_context_field(track, "codec", text, sizeof(text)) ||
+        !copy_context_field(track, "language", text, 33) ||
+        !copy_context_field(track, "label", text, 129) ||
+        !descriptor_url(track, "url") ||
+        !descriptor_number(track, "width", 65536) ||
+        !descriptor_number(track, "height", 65536) ||
+        !descriptor_number(track, "fps", 1000) ||
+        !descriptor_number(track, "bitrate", 9007199254740991.0))
+      return false;
+    const cJSON *initialization = cJSON_GetObjectItemCaseSensitive(track, "initialization");
+    if (initialization && (!cJSON_IsObject(initialization) ||
+        !descriptor_url(initialization, "url") ||
+        !descriptor_number(initialization, "start", 9007199254740991.0) ||
+        !descriptor_number(initialization, "length", 9007199254740991.0)))
+      return false;
+  }
+  return true;
+}
+
+static bool descriptor_scope(const char *url, const char *scope) {
+  CURLU *parsed = curl_url();
+  char *scheme = NULL, *host = NULL, *port = NULL;
+  bool valid = parsed &&
+      curl_url_set(parsed, CURLUPART_URL, url, CURLU_DISALLOW_USER) == CURLUE_OK &&
+      curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+      curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK;
+  if (valid) {
+    CURLUcode status = curl_url_get(parsed, CURLUPART_PORT, &port, CURLU_NO_DEFAULT_PORT);
+    valid = status == CURLUE_OK || status == CURLUE_NO_PORT;
+  }
+  char expected[2048];
+  if (valid) {
+    int n = snprintf(expected, sizeof(expected), "%s://%s%s%s", scheme, host,
+                     port ? ":" : "", port ? port : "");
+    valid = n > 0 && (size_t)n < sizeof(expected) && strcasecmp(expected, scope) == 0;
+  }
+  curl_free(scheme);
+  curl_free(host);
+  curl_free(port);
+  curl_url_cleanup(parsed);
+  return valid;
+}
+
+static const cJSON *descriptor_headers(const cJSON *root, const cJSON *descriptor) {
+  char value[2048];
+  const cJSON *version = cJSON_GetObjectItemCaseSensitive(descriptor, "version");
+  const cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "url");
+  const cJSON *headers = cJSON_GetObjectItemCaseSensitive(descriptor, "request_headers");
+  if (!cJSON_IsObject(descriptor) || !cJSON_IsNumber(version) ||
+      version->valuedouble != 1 || !cJSON_IsString(url) ||
+      !cJSON_IsObject(headers) ||
+      !copy_context_field(headers, "scope_origin", value, sizeof(value)) ||
+      !descriptor_scope(url->valuestring, value) ||
+      !descriptor_url(descriptor, "page_url") || !descriptor_url(descriptor, "thumbnail_url") ||
+      !copy_context_field(descriptor, "title", value, 385) ||
+      !copy_context_field(descriptor, "author", value, 257) ||
+      !descriptor_number(descriptor, "duration", 9007199254740991.0) ||
+      !descriptor_tracks(descriptor, "video_tracks", 32) ||
+      !descriptor_tracks(descriptor, "audio_tracks", 16) ||
+      !descriptor_tracks(descriptor, "subtitle_tracks", 16))
+    return NULL;
+  return headers;
+}
+
 static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
                         HostRequestContext *context, uint32_t *media_kind,
                         uint32_t *youtube_itag) {
@@ -305,6 +404,10 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
   } else if (strcmp(type->valuestring, "download_offer") != 0 || kind) {
     return false;
   }
+  const cJSON *descriptor = cJSON_GetObjectItemCaseSensitive(root, "media_descriptor");
+  const cJSON *headers = descriptor ? descriptor_headers(root, descriptor) : root;
+  if (!headers || (descriptor && *media_kind == IPC_BROWSER_MEDIA_NONE))
+    return false;
   memset(offer, 0, sizeof(*offer));
   memset(context, 0, sizeof(*context));
   if (!copy_field(root, "request_id", offer->request_id,
@@ -315,17 +418,17 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
       !copy_field(root, "mime", offer->mime, sizeof(offer->mime), false) ||
       !copy_field(root, "referrer", offer->referrer,
                   sizeof(offer->referrer), false) ||
-      !copy_context_field(root, "cookie", context->cookie,
+      !copy_context_field(headers, "cookie", context->cookie,
                           sizeof(context->cookie)) ||
-      !copy_context_field(root, "user_agent", context->user_agent,
+      !copy_context_field(headers, "user_agent", context->user_agent,
                           sizeof(context->user_agent)) ||
-      !copy_context_field(root, "referer", context->referer,
+      !copy_context_field(headers, "referer", context->referer,
                           sizeof(context->referer)) ||
-      !copy_context_field(root, "origin", context->origin,
+      !copy_context_field(headers, "origin", context->origin,
                           sizeof(context->origin)) ||
-      !copy_context_field(root, "accept", context->accept,
+      !copy_context_field(headers, "accept", context->accept,
                           sizeof(context->accept)) ||
-      !copy_context_field(root, "authorization", context->authorization,
+      !copy_context_field(headers, "authorization", context->authorization,
                           sizeof(context->authorization)) ||
       !parse_media_selection(root, context) ||
       !copy_context_field(root, "hls_audio_url", context->hls_audio_url,
@@ -334,6 +437,11 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
                           sizeof(context->youtube_sabr_url)) ||
       !copy_context_field(root, "youtube_request", context->youtube_request_b64,
                           sizeof(context->youtube_request_b64)))
+    return false;
+  if (descriptor &&
+      (!copy_context_field(descriptor, "title", context->media_title, sizeof(context->media_title)) ||
+       !copy_context_field(descriptor, "author", context->media_author, sizeof(context->media_author)) ||
+       !copy_context_field(descriptor, "cover_base64", context->cover_base64, sizeof(context->cover_base64))))
     return false;
   if (cJSON_GetObjectItemCaseSensitive(root, "site_format_id") ||
       cJSON_GetObjectItemCaseSensitive(root, "site_format_label") ||
@@ -386,17 +494,33 @@ static void clear_context(HostRequestContext *context) {
   for (size_t i = 0; i < sizeof(*context); i++) bytes[i] = 0;
 }
 
+static void clear_field(cJSON *root, const char *name) {
+  cJSON *field = cJSON_GetObjectItemCaseSensitive(root, name);
+  if (cJSON_IsString(field) && field->valuestring) {
+    size_t length = strlen(field->valuestring);
+    volatile unsigned char *bytes = (volatile unsigned char *)field->valuestring;
+    for (size_t j = 0; j < length; j++) bytes[j] = 0;
+  }
+}
+
 static void clear_context_fields(cJSON *root) {
   const char *keys[] = {"cookie", "user_agent", "referer", "referrer",
                         "origin", "accept", "authorization",
                         "hls_audio_url", "youtube_sabr_url", "youtube_request"};
+  cJSON *descriptor = cJSON_GetObjectItemCaseSensitive(root, "media_descriptor");
+  cJSON *headers = cJSON_GetObjectItemCaseSensitive(descriptor, "request_headers");
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-    cJSON *field = cJSON_GetObjectItemCaseSensitive(root, keys[i]);
-    if (cJSON_IsString(field) && field->valuestring) {
-      size_t length = strlen(field->valuestring);
-      volatile unsigned char *bytes =
-          (volatile unsigned char *)field->valuestring;
-      for (size_t j = 0; j < length; j++) bytes[j] = 0;
+    clear_field(root, keys[i]);
+    clear_field(headers, keys[i]);
+  }
+  clear_field(descriptor, "page_url");
+  clear_field(descriptor, "thumbnail_url");
+  const char *track_keys[] = {"video_tracks", "audio_tracks", "subtitle_tracks"};
+  for (size_t i = 0; i < sizeof(track_keys) / sizeof(track_keys[0]); ++i) {
+    cJSON *track;
+    cJSON_ArrayForEach(track, cJSON_GetObjectItemCaseSensitive(descriptor, track_keys[i])) {
+      clear_field(track, "url");
+      clear_field(cJSON_GetObjectItemCaseSensitive(track, "initialization"), "url");
     }
   }
 }
@@ -423,6 +547,14 @@ static char *context_offer_json(const IpcBrowserOffer *offer,
     const char *kind = media_kind == IPC_BROWSER_MEDIA_HLS ? "hls" :
                        media_kind == IPC_BROWSER_MEDIA_DASH ? "dash" : "video";
     ok = ok && cJSON_AddStringToObject(root, "kind", kind);
+  }
+  if (ok && (context->media_title[0] || context->media_author[0] || context->cover_base64[0])) {
+    cJSON *metadata = cJSON_AddObjectToObject(root, "media_metadata");
+    ok = metadata && cJSON_AddNumberToObject(metadata, "version", 1) &&
+         cJSON_AddStringToObject(metadata, "title", context->media_title) &&
+         cJSON_AddStringToObject(metadata, "author", context->media_author);
+    if (ok && context->cover_base64[0])
+      ok = cJSON_AddStringToObject(metadata, "cover_base64", context->cover_base64) != NULL;
   }
   if (context->hls_audio_url[0])
     ok = ok && cJSON_AddStringToObject(root, "hls_audio_url", context->hls_audio_url);
@@ -776,6 +908,11 @@ static bool handle_message_impl(const char *json) {
   char *context_json = use_json
       ? context_offer_json(&offered, &context, media_kind,
                            youtube_itag) : NULL;
+  if (context_json && strlen(context_json) > IPC_MAX_FRAME_SIZE && context.cover_base64[0]) {
+    clear_json(context_json);
+    context.cover_base64[0] = 0;
+    context_json = context_offer_json(&offered, &context, media_kind, youtube_itag);
+  }
   clear_context(&context);
   if (use_json) {
     /* Check the bounded daemon frame before starting or contacting it. */

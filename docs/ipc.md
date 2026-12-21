@@ -1,6 +1,15 @@
 # cdm daemon IPC (protocol v21)
 
-Source of truth: `src/platform/ipc_protocol.h`, `src/platform/ipc_socket.h`, and `src/platform/ipc_socket.c`. The transport is a per-user Unix stream socket (`XDG_RUNTIME_DIR/cdm.sock`, otherwise `$HOME/.local/share/cdm/ipc.sock`, otherwise `/tmp/cdm_<uid>.sock`). The socket is created with mode `0600` (`src/platform/ipc_socket.c:81`, `src/platform/ipc_socket.c:903`). The daemon accepts at most 16 clients (`src/platform/ipc_socket.c:32`).
+The [protocol header](../src/platform/ipc_protocol.h) defines version and
+message types. The [socket implementation](../src/platform/ipc_socket.c)
+handles framing and dispatch. The daemon accepts up to 16 clients.
+
+Linux uses a per-user Unix stream socket with mode `0600`. The daemon first
+checks `CDM_RUNTIME_DIR` and then `XDG_RUNTIME_DIR` for the directory containing
+`cdm.sock`, with fallbacks to
+`$HOME/.local/share/cdm/ipc.sock` and `/tmp/cdm_<uid>.sock`.
+Windows uses a [same-user named pipe](../src/platform/ipc_transport_windows.c).
+Run `cdm doctor` to see the resolved endpoint.
 
 ## Framing and negotiation
 
@@ -9,8 +18,6 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 `MSG_HELLO` (41) is a v1-framed empty request. Its unframed reply is native `uint16_t IPC_PROTOCOL_VERSION`, currently **21**. `ipc_client_connect_compatible()` uses a bounded HELLO exchange; if an old daemon closes or fails the exchange, the client reconnects and treats it as v1. A version below 2 uses v1 messages. Clients must check for version 5 before sending queue commands or a nondefault `queue_id` in type 42; older daemons may ignore that JSON key. Existing message payloads must remain byte-compatible; add a new type/versioned payload for new fields, never append fields to an existing wire struct.
 
 ## Message registry
-
-Types 1–17 are legacy. Type 7 exists in the enum but has no producer or request handler.
 
 | Type | Name | Request payload → unframed reply, or event payload |
 | ---: | --- | --- |
@@ -102,8 +109,8 @@ The daemon owns update policy, the feed fetch, the state file, and notifications
   "mode": "notify",
   "decision": "update",
   "message": "a newer release is available",
-  "notes_url": "https://github.com/opu-hossain/cdm/releases/tag/v0.4.0",
-  "asset_url": "https://github.com/opu-hossain/cdm/releases/download/v0.4.0/cdm-0.4.0.deb",
+  "notes_url": "https://github.com/ast4alys/cdm/releases/tag/v0.4.0",
+  "asset_url": "https://github.com/ast4alys/cdm/releases/download/v0.4.0/cdm-0.4.0.deb",
   "error": "",
   "last_check": 1767225600,
   "rollout": 100,

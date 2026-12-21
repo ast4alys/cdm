@@ -4,7 +4,7 @@ Release:        0.1.rc2%{?dist}
 Summary:        Core Download Manager with optional browser integration
 
 License:        MIT
-URL:            https://github.com/opu-hossain/cdm
+URL:            https://github.com/ast4alys/cdm
 Source0:        %{url}/archive/refs/tags/v0.5.1-rc2.tar.gz#/cdm-0.5.1-rc2.tar.gz
 
 BuildRequires:  cmake
@@ -21,6 +21,9 @@ BuildRequires:  libcurl-devel
 BuildRequires:  sqlite-devel
 BuildRequires:  openssl-devel
 BuildRequires:  libxml2-devel
+BuildRequires:  libavformat-free-devel
+BuildRequires:  libavcodec-free-devel
+BuildRequires:  libavutil-free-devel
 BuildRequires:  libxkbcommon-devel
 BuildRequires:  libxkbcommon-x11-devel
 BuildRequires:  libxcb-devel

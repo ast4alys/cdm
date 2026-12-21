@@ -158,7 +158,9 @@ int db_init(const char *db_path) {
                                           "queue_id", "schedule_paused",
                                           "category_id", "requires_browser_context", "media_kind", "companion_path", "site_grab", "last_error",
                                           "site_format_id", "site_format_has_audio", "site_grab_public",
-                                          "windows_file_identity", "windows_companion_identity"};
+                                          "windows_file_identity", "windows_companion_identity",
+                                          "http_resume_fingerprint", "posix_file_identity",
+                                          "http_strong_date", "http_output", "strict_stream", "stream_layout"};
   static const char *migration_types[] = {"TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "INTEGER DEFAULT 0", "INTEGER DEFAULT 0",
@@ -177,7 +179,13 @@ int db_init(const char *db_path) {
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(site_format_has_audio IN (0,1))",
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(site_grab_public IN (0,1))",
                                           "BLOB CHECK(windows_file_identity IS NULL OR length(windows_file_identity)=24)",
-                                          "BLOB CHECK(windows_companion_identity IS NULL OR length(windows_companion_identity)=24)"};
+                                          "BLOB CHECK(windows_companion_identity IS NULL OR length(windows_companion_identity)=24)",
+                                          "TEXT NOT NULL DEFAULT ''",
+                                          "BLOB CHECK(posix_file_identity IS NULL OR length(posix_file_identity)=16)",
+                                          "INTEGER NOT NULL DEFAULT 0 CHECK(http_strong_date IN (0,1))",
+                                          "INTEGER NOT NULL DEFAULT 0 CHECK(http_output BETWEEN 0 AND 2)",
+                                          "INTEGER NOT NULL DEFAULT 0 CHECK(strict_stream IN (0,1))",
+                                          "TEXT NOT NULL DEFAULT ''"};
 
   char *migration_error = NULL;
   /* SQLite requires a NULL default when adding REFERENCES with FK checks
@@ -302,7 +310,7 @@ int db_init(const char *db_path) {
       NULL, NULL, &migration_error) != SQLITE_OK)
     goto action_migration_failed;
 
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 15; COMMIT;", NULL, NULL,
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 19; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -864,8 +872,8 @@ static int insert_download(uint32_t id, const char *url,
       "extra_headers, expected_sha256, speed_limit_bps, reserved_file, "
       "auto_filename, auth_user, auth_password, queue_id, category_id, "
       "requires_browser_context, media_kind, site_grab, site_format_id, "
-      "site_format_has_audio, site_grab_public, windows_file_identity) "
-      "VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "site_format_has_audio, site_grab_public, windows_file_identity, strict_stream, stream_layout) "
+      "VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
     LOG_ERROR("prepare failed: %s", sqlite3_errmsg(g_db));
@@ -899,6 +907,8 @@ static int insert_download(uint32_t id, const char *url,
   sqlite3_bind_int(stmt, 20, opts && opts->site_format_has_audio ? 1 : 0);
   sqlite3_bind_int(stmt, 21, opts && opts->site_grab_public ? 1 : 0);
   sqlite3_bind_blob(stmt, 22, identity, identity_size, SQLITE_STATIC);
+  sqlite3_bind_int(stmt, 23, opts && opts->strict_stream);
+  sqlite3_bind_text(stmt, 24, opts && opts->strict_stream ? opts->stream_layout : "", -1, SQLITE_STATIC);
 
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
@@ -1216,7 +1226,11 @@ bool db_destination_exists(const char *dest_path) {
   if (!db_ready() || !dest_path)
     return false;
 
-  const char *sql = "SELECT 1 FROM downloads WHERE dest_path = ? LIMIT 1";
+  const char *sql = "SELECT 1 FROM downloads WHERE dest_path = ? "
+#ifdef _WIN32
+                    "COLLATE NOCASE "
+#endif
+                    "AND http_output != 0 AND status NOT IN ('DONE','CANCELED') LIMIT 1";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
     return false;
@@ -1224,6 +1238,22 @@ bool db_destination_exists(const char *dest_path) {
   bool exists = sqlite3_step(stmt) == SQLITE_ROW;
   sqlite3_finalize(stmt);
   return exists;
+}
+
+int db_set_http_output(uint32_t id, int state) {
+  sqlite3_stmt *stmt = NULL;
+  const char *sql = state == HTTP_OUTPUT_DIRECT
+      ? "UPDATE downloads SET http_output=?1, reserved_file=0, "
+        "posix_file_identity=NULL, windows_file_identity=NULL WHERE id=?2"
+      : "UPDATE downloads SET http_output=?1 WHERE id=?2";
+  if (!db_ready() || sqlite3_prepare_v2(g_db, sql,
+        -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = sqlite3_bind_int(stmt, 1, state) == SQLITE_OK &&
+            sqlite3_bind_int64(stmt, 2, id) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
 }
 
 int db_update_status(uint32_t id, const char *status) {
@@ -1244,6 +1274,47 @@ int db_update_status(uint32_t id, const char *status) {
   }
   return (rc == SQLITE_DONE) ? 0 : -1;
 }
+
+#ifndef _WIN32
+_Static_assert(sizeof(FileIdentity) == 16, "unexpected POSIX file identity layout");
+
+int db_set_posix_output(uint32_t id, const FileIdentity *identity) {
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() || sqlite3_prepare_v2(g_db,
+        "UPDATE downloads SET reserved_file=1,posix_file_identity=?1 WHERE id=?2",
+        -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = sqlite3_bind_blob(stmt, 1, identity, sizeof(*identity), SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_int64(stmt, 2, id) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
+}
+
+int db_get_posix_output(uint32_t id, FileIdentity *identity) {
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() || sqlite3_prepare_v2(g_db,
+        "SELECT posix_file_identity FROM downloads WHERE id=?",
+        -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  int result = -1;
+  if (sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK) {
+    int step = sqlite3_step(stmt);
+    if (step == SQLITE_DONE ||
+        (step == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_NULL)) {
+      result = 0;
+    } else if (step == SQLITE_ROW && sqlite3_column_bytes(stmt, 0) == sizeof(*identity)) {
+      const void *value = sqlite3_column_blob(stmt, 0);
+      if (value) {
+        memcpy(identity, value, sizeof(*identity));
+        result = 1;
+      }
+    }
+  }
+  sqlite3_finalize(stmt);
+  return result;
+}
+#endif
 
 int db_update_total_size(uint32_t id, uint64_t total_size) {
   if (!db_ready() || total_size > INT64_MAX)
@@ -1269,7 +1340,7 @@ int db_refresh_download(uint32_t id, const char *url, uint64_t total_size,
   if (!db_ready() || !url || !etag || !last_modified || total_size > INT64_MAX)
     return -1;
   const char *sql = "UPDATE downloads SET url=?, total_size=?, etag=?, "
-                    "last_modified=? WHERE id=? AND status<>'ACTIVE'";
+                    "last_modified=?, http_strong_date=0 WHERE id=? AND status<>'ACTIVE'";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
     return -1;
@@ -1284,22 +1355,38 @@ int db_refresh_download(uint32_t id, const char *url, uint64_t total_size,
   return rc == SQLITE_DONE && changed == 1 ? 0 : -1;
 }
 
-int db_update_validators(uint32_t id, const char *etag,
-                         const char *last_modified) {
+int db_update_http_validators(uint32_t id, const char *etag,
+                              const char *last_modified, bool strong_last_modified) {
   if (!db_ready() || !etag || !last_modified)
     return -1;
-  const char *sql = "UPDATE downloads SET etag = ?, last_modified = ? "
+  const char *sql = "UPDATE downloads SET etag = ?, last_modified = ?, http_strong_date = ? "
                     "WHERE id = ?";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
     return -1;
   sqlite3_bind_text(stmt, 1, etag, -1, SQLITE_STATIC);
   sqlite3_bind_text(stmt, 2, last_modified, -1, SQLITE_STATIC);
-  sqlite3_bind_int(stmt, 3, (int)id);
+  sqlite3_bind_int(stmt, 3, strong_last_modified);
+  sqlite3_bind_int64(stmt, 4, id);
   int rc = sqlite3_step(stmt);
   int changed = sqlite3_changes(g_db);
   sqlite3_finalize(stmt);
   return rc == SQLITE_DONE && changed == 1 ? 0 : -1;
+}
+
+int db_update_validators(uint32_t id, const char *etag, const char *last_modified) {
+  return db_update_http_validators(id, etag, last_modified, false);
+}
+
+bool db_http_has_strong_date(uint32_t id) {
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() || sqlite3_prepare_v2(g_db,
+        "SELECT http_strong_date FROM downloads WHERE id=?", -1, &stmt, NULL) != SQLITE_OK)
+    return false;
+  bool strong = sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK &&
+                sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1;
+  sqlite3_finalize(stmt);
+  return strong;
 }
 
 /* Chunk persistence */
@@ -1387,6 +1474,131 @@ int db_delete_chunks(uint32_t download_id) {
     LOG_WARN("delete failed for download_id=%u", download_id);
   }
   return (rc == SQLITE_DONE) ? 0 : -1;
+}
+
+int db_save_intervals(uint32_t id, const ByteInterval *intervals, size_t count,
+                      const char *fingerprint) {
+  if (!db_ready())
+    return -1;
+  for (size_t i = 0; i < count; i++)
+    if (intervals[i].start >= intervals[i].end || intervals[i].end > INT64_MAX)
+      return -1;
+
+  sqlite3_mutex *mutex = sqlite3_db_mutex(g_db);
+  sqlite3_mutex_enter(mutex);
+  bool begun = sqlite3_get_autocommit(g_db) &&
+      sqlite3_exec(g_db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
+  bool ok = begun && db_delete_chunks(id) == 0;
+  sqlite3_stmt *stmt = NULL;
+  if (ok && count)
+    ok = sqlite3_prepare_v2(g_db, "INSERT INTO chunks "
+        "(download_id,range_start,range_end,bytes_done) VALUES (?1,?2,?3,?4)",
+        -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK;
+  for (size_t i = 0; ok && i < count; i++) {
+    ByteInterval interval = intervals[i];
+    ok = sqlite3_bind_int64(stmt, 2, (sqlite3_int64)interval.start) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 3, (sqlite3_int64)(interval.end - 1)) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)(interval.end - interval.start)) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK;
+  }
+  sqlite3_finalize(stmt);
+  if (ok && fingerprint) {
+    stmt = NULL;
+    ok = strlen(fingerprint) == DB_HTTP_FINGERPRINT_SIZE - 1 &&
+        sqlite3_prepare_v2(g_db, "UPDATE downloads SET http_resume_fingerprint=?1 "
+            "WHERE id=?2", -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, fingerprint, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 2, id) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+  }
+  if (ok)
+    ok = sqlite3_exec(g_db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+  if (begun && !ok)
+    sqlite3_exec(g_db, "ROLLBACK", NULL, NULL, NULL);
+  sqlite3_mutex_leave(mutex);
+  return ok ? 0 : -1;
+}
+
+int db_load_http_fingerprint(uint32_t id, char out[DB_HTTP_FINGERPRINT_SIZE]) {
+  sqlite3_stmt *stmt = NULL;
+  out[0] = '\0';
+  if (!db_ready() ||
+      sqlite3_prepare_v2(g_db, "SELECT http_resume_fingerprint FROM downloads WHERE id=?",
+                         -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW;
+  if (ok) {
+    const unsigned char *value = sqlite3_column_text(stmt, 0);
+    int size = sqlite3_column_bytes(stmt, 0);
+    ok = value && (size == 0 || size == DB_HTTP_FINGERPRINT_SIZE - 1);
+    if (ok)
+      memcpy(out, value, (size_t)size + 1);
+  }
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
+}
+
+int db_load_intervals(uint32_t id, uint64_t total, uint64_t on_disk,
+                      ByteInterval **out, size_t *count) {
+  *out = NULL;
+  *count = 0;
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() ||
+      sqlite3_prepare_v2(g_db, "SELECT range_start, range_end, bytes_done "
+          "FROM chunks WHERE download_id=? ORDER BY range_start",
+          -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  if (sqlite3_bind_int64(stmt, 1, id) != SQLITE_OK) {
+    sqlite3_finalize(stmt);
+    return -1;
+  }
+  ByteInterval *intervals = NULL;
+  size_t length = 0, capacity = 0;
+  int step, result = 0;
+  while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+    uint64_t start = (uint64_t)sqlite3_column_int64(stmt, 0);
+    uint64_t end = (uint64_t)sqlite3_column_int64(stmt, 1);
+    uint64_t done = (uint64_t)sqlite3_column_int64(stmt, 2);
+    /* Old code also recorded an empty placeholder for unknown lengths. */
+    if (!done)
+      continue;
+    if (end >= total || start > end || done > end - start + 1 ||
+        start + done > on_disk) {
+      result = 1;
+      break;
+    }
+    uint64_t committed = start + done;
+    if (length && start <= intervals[length - 1].end) {
+      if (committed > intervals[length - 1].end)
+        intervals[length - 1].end = committed;
+      continue;
+    }
+    if (length == capacity) {
+      size_t next = capacity ? capacity * 2 : 8;
+      ByteInterval *grown = next > capacity && next <= SIZE_MAX / sizeof(*grown)
+                                ? realloc(intervals, next * sizeof(*grown)) : NULL;
+      if (!grown) {
+        result = -1;
+        break;
+      }
+      intervals = grown;
+      capacity = next;
+    }
+    intervals[length++] = (ByteInterval){start, committed};
+  }
+  sqlite3_finalize(stmt);
+  if (result == 0 && step != SQLITE_DONE)
+    result = -1;
+  if (result) {
+    free(intervals);
+    return result;
+  }
+  *out = intervals;
+  *count = length;
+  return 0;
 }
 
 /* Bulk queries / restore */
@@ -1616,7 +1828,7 @@ int db_restore_queue(void) {
                     "requires_browser_context, media_kind, site_grab, last_error, "
                     "site_format_id, site_format_has_audio, site_grab_public, windows_file_identity, "
                     "EXISTS(SELECT 1 FROM windows_media_publications p WHERE p.download_id=downloads.id "
-                    "AND p.primary_id=downloads.windows_file_identity) "
+                    "AND p.primary_id=downloads.windows_file_identity), http_output, strict_stream, stream_layout "
                     "FROM downloads WHERE status != 'DONE'";
 
   sqlite3_stmt *stmt = NULL;
@@ -1649,6 +1861,11 @@ int db_restore_queue(void) {
       strcpy(d->site_format_id, site_format_id);
     d->site_format_has_audio = sqlite3_column_int(stmt, 25) != 0;
     d->site_grab_public = sqlite3_column_int(stmt, 26) != 0;
+    d->http_output = sqlite3_column_int(stmt, 29);
+    d->strict_stream = sqlite3_column_int(stmt, 30) != 0;
+    const char *stream_layout = (const char *)sqlite3_column_text(stmt, 31);
+    if (d->strict_stream && stream_layout && strlen(stream_layout) == sizeof(d->stream_layout) - 1)
+      strcpy(d->stream_layout, stream_layout);
 #ifdef _WIN32
     d->media_pending_scan = sqlite3_column_int(stmt, 28) != 0;
     if (sqlite3_column_type(stmt, 27) == SQLITE_BLOB &&

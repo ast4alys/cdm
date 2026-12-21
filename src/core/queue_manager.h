@@ -5,9 +5,8 @@
 #define CORE_QUEUE_MANAGER_H
 
 #include "download_record.h"
-#ifdef _WIN32
 #include "../platform/file_io.h"
-#endif
+#include "../platform/ipc_protocol.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -37,8 +36,12 @@ typedef struct RequestOptions {
   bool site_grab; // legacy persisted external-site flag; execution is disabled
   bool site_grab_public; // legacy persisted consent flag
   char site_format_id[64]; // legacy persisted format ID
+  bool strict_stream;
+  char stream_layout[STREAM_LAYOUT_SIZE];
   bool site_format_has_audio;
   bool public_audio_context; // only a companion URL and optional public player origin
+  char media_cover_base64[IPC_MEDIA_COVER_BASE64_MAX + 1];
+  char media_title[385], media_author[257]; // optional browser metadata
   char hls_audio_url[2048]; // ephemeral companion playlist
   char youtube_sabr_url[2048]; // ephemeral, signed browser stream URL
   char youtube_request_b64[22000]; // ephemeral, includes playback token
@@ -80,6 +83,8 @@ typedef struct Download {
   bool site_grab; // immutable after queue publication; persisted
   bool site_grab_public; // immutable after queue publication; persisted
   char site_format_id[64]; // immutable after queue publication; persisted
+  bool strict_stream;
+  char stream_layout[STREAM_LAYOUT_SIZE];
   bool site_format_has_audio;
   char last_error[256]; // queue mutex; redacted diagnostic
   uint32_t queue_id; // 1 = default queue; 0 maps to default for old rows
@@ -107,16 +112,18 @@ typedef struct Download {
   DownloadChunk chunks[QM_MAX_CHUNKS];
   int chunk_count;
   bool reserved_file;
-#ifdef _WIN32
+  enum { HTTP_OUTPUT_DIRECT, HTTP_OUTPUT_STAGED, HTTP_OUTPUT_READY } http_output;
   bool has_file_identity;
-  bool media_pending_scan; // queue mutex; committed media can resume without browser context
   FileIdentity file_identity;
+#ifdef _WIN32
+  bool media_pending_scan; // queue mutex; committed media can resume without browser context
 #endif
   bool schedule_paused; // queue mutex; persisted so only scheduled pauses resume
   _Atomic bool auto_filename; // daemon may replace URL-derived name after probe
   int retry_count;
   time_t next_retry_at;
 
+  struct CurlHeadCache *head_cache; // queue mutex; download-owned, never persisted
   RequestOptions *request;
   bool requires_browser_context; // immutable except on restore; persisted marker
   /* request is installed before publication or under the queue mutex. The engine
@@ -167,10 +174,8 @@ void queue_manager_seed_next_id(uint32_t min_next_id);
 
 /** Remove a download from the queue (thread‑safe). */
 void queue_manager_remove(uint32_t id);
-#ifdef _WIN32
 /* Caller owns the download or has stopped it and prevents another worker. */
 int queue_manager_remove_owned_output(Download *download);
-#endif
 /* Caller holds queue_manager_get_mutex(). Removes only a non-ACTIVE entry and
  * leaves its destination file untouched. Returns true if an entry was freed. */
 bool queue_manager_forget_locked(uint32_t id);

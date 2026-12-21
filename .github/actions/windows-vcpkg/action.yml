@@ -118,6 +118,6 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ runner.temp }}/cdm-vcpkg-archives
-        key: windows-2022-${{ runner.arch }}-vcpkg-${{ hashFiles('packaging/windows/vcpkg.json', 'packaging/windows/enter-build-shell.ps1', 'CMakePresets.json') }}-${{ steps.abi.outputs.fingerprint }}
+        key: windows-2022-${{ runner.arch }}-vcpkg-${{ hashFiles('packaging/windows/vcpkg.json', 'packaging/windows/enter-build-shell.ps1', 'packaging/windows/triplets/*.cmake', 'CMakePresets.json') }}-${{ steps.abi.outputs.fingerprint }}
         restore-keys: |
           windows-2022-${{ runner.arch }}-vcpkg-

@@ -88,7 +88,8 @@ jobs:
           $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
           $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
           $testKey = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
-          cmake --preset windows-x64-desktop -DDOWNLOADMGR_RUST_GUI_PROFILE=dev "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
+          cmake --preset windows-x64-package -B build-windows-x64 -DBUILD_TESTING=ON `
+            -DDOWNLOADMGR_RUST_GUI_PROFILE=dev "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$testKey"
       - name: Run Windows desktop, protocol, and Rust checks
         shell: pwsh
         run: |
@@ -96,11 +97,11 @@ jobs:
           . ./packaging/windows/enter-build-shell.ps1
           $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
           $env:PATH = "$env:PATH;$env:ProgramFiles/Git/usr/bin"
-          cmake --build --preset windows-x64-desktop
+          cmake --build build-windows-x64
           python -B tests/test_ipc_protocol_sync.py ./build-windows-x64/cdm-gui.exe
-          $suite = ctest --preset windows-x64-desktop --show-only=json-v1 | ConvertFrom-Json
+          $suite = ctest --test-dir build-windows-x64 --show-only=json-v1 | ConvertFrom-Json
           if ('test_windows_managed_updates' -notin $suite.tests.name) { throw 'Windows managed update test is missing.' }
-          ctest --preset windows-x64-desktop --output-on-failure
+          ctest --test-dir build-windows-x64 --output-on-failure --no-tests=error
           python -B tests/test_windows_stage_desktop.py
           python -B tests/test_windows_package_version.py
           $env:CDM_TEST_WINDOWS_BINARY = (Resolve-Path build-windows-x64/cdm.exe).Path
@@ -119,10 +120,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           . ./packaging/windows/enter-build-shell.ps1
           $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
-          cmake --preset windows-x64-desktop -DBUILD_TESTING=OFF -DDOWNLOADMGR_RUST_GUI_PROFILE=release `
+          $dependencies = Join-Path $PWD 'build-windows-x64/vcpkg_installed'
+          cmake --preset windows-x64-package -DBUILD_TESTING=OFF -DDOWNLOADMGR_RUST_GUI_PROFILE=release `
+            "-DVCPKG_INSTALLED_DIR=$dependencies" `
             -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON "-DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=$env:CDM_UPDATE_PUBLIC_KEY_HEX"
-          cmake --build --preset windows-x64-desktop
-          & ./packaging/windows/stage-desktop.ps1 -BuildDir build-windows-x64 -StageDir build-windows-package/stage
+          cmake --build --preset windows-x64-package
+          & ./packaging/windows/stage-desktop.ps1 -BuildDir build-windows-x64-package -StageDir build-windows-package/stage
           & ./packaging/windows/build-setup.ps1 -SourceDir build-windows-package/stage -Out build-windows-package/setup
           & ./packaging/windows/check-setup.ps1 -Out build-windows-package/setup
           @{
@@ -149,6 +152,9 @@ jobs:
             build-windows-x64/cargo-gui.log
             build-windows-x64/cargo-gui.err
             build-windows-x64/vcpkg-manifest-install.log
+            build-windows-x64-package/cargo-gui.log
+            build-windows-x64-package/cargo-gui.err
+            build-windows-x64-package/vcpkg-manifest-install.log
           if-no-files-found: ignore
           retention-days: 7
       - name: Upload unsigned setup and build record

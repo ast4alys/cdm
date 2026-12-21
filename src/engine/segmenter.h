@@ -5,6 +5,7 @@
 #define ENGINE_SEGMENTER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -12,6 +13,19 @@ extern "C" {
 #endif
 
 #define MAX_WORKERS 16
+
+/* Byte intervals use an exclusive end. */
+typedef struct {
+  uint64_t start;
+  uint64_t end;
+} ByteInterval;
+
+bool segmenter_split(ByteInterval *remaining, ByteInterval *tail);
+/* Estimated time remaining, or zero if splitting cannot repay a request. */
+uint64_t segmenter_split_score(uint64_t remaining, uint64_t speed_bps,
+                               uint64_t request_ms);
+size_t segmenter_reserve(ByteInterval *remaining, size_t requested,
+                         uint64_t *offset);
 
 typedef struct {
   uint64_t start;

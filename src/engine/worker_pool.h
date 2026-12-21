@@ -109,6 +109,25 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
                 uint64_t total_speed_limit_bps, const RequestContext *ctx_in,
                 RebalancePool *rebalance, uint32_t download_id);
 
+/* State for one direct media asset GET, including optional cache revalidation. */
+typedef struct {
+  const char *if_none_match;
+  const char *if_modified_since;
+  bool http1;
+  bool not_modified;
+  CURLcode error;
+  FileInfo response;
+} WorkerAsset;
+
+bool worker_pool_fetch_asset(const char *url, Range range, const char *dest_path,
+#ifdef _WIN32
+                             const FileIdentity *identity,
+#endif
+                             _Atomic uint64_t *downloaded, _Atomic bool *cancel,
+                             _Atomic bool *pause, _Atomic uint64_t *progress,
+                             uint64_t speed_limit, const RequestContext *request,
+                             WorkerAsset *asset, uint32_t download_id);
+
 #ifdef __cplusplus
 }
 #endif

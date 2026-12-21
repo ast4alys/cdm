@@ -255,39 +255,40 @@ def main(cdm):
                 assert info["status"] == "ready", info
                 assert [track["height"] for track in info["variants"]] == [360, 720]
                 assert "geo.dailymotion" not in json.dumps(info)
-            if shutil.which("ffmpeg") and shutil.which("ffprobe"):
-                for name, source, codec in [
-                    ("picture", "color=size=320x180:duration=1", "mpeg4"),
-                    ("sound", "sine=duration=1", "aac"),
-                ]:
-                    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
-                                    "-i", source, "-c", codec, "-f", "hls", "-hls_segment_type",
-                                    "fmp4", "-hls_fmp4_init_filename", name + "-init.mp4",
-                                    name + ".m3u8"], cwd=root, check=True, timeout=15)
-                    for file in root_path.glob(name + "*"):
-                        PAIRED["/" + file.name] = file.read_bytes()
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-                    peer.settimeout(15)
-                    peer.connect(str(runtime / "cdm.sock"))
-                    offer_id = offer(peer, base + "/picture.m3u8", "paired", "",
-                                     audio_url=base + "/sound.m3u8")
-                    info = media_info(peer, offer_id)
-                    assert info["mp4_output"] and info["status"] == "automatic", info
-                    output = root_path / "Embedded episode.mp4"
-                    request(peer, 81, json.dumps({"offer_id": offer_id, "dest_path": str(output),
-                            "selection": {"video": "", "audio": "", "subtitle": ""}}).encode())
-                    result, download_id = struct.unpack("=II", exact(peer, 8))
-                    assert result == 0 and download_id
-                deadline = time.monotonic() + 15
-                while time.monotonic() < deadline:
-                    if output.is_file() and output.stat().st_size:
-                        break
-                    time.sleep(0.1)
+            fixtures = Path(__file__).parent / "fixtures" / "sabr"
+            for name, filename in (("picture", "video.mp4"), ("sound", "audio.m4a")):
+                data = (fixtures / filename).read_bytes()
+                moof = data.index(b"moof") - 4
+                PAIRED[f"/{name}-init.mp4"] = data[:moof]
+                PAIRED[f"/{name}.m4s"] = data[moof:]
+                PAIRED[f"/{name}.m3u8"] = (
+                    f'#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:1\n'
+                    f'#EXT-X-MAP:URI="{name}-init.mp4"\n#EXTINF:1,\n'
+                    f'{name}.m4s\n#EXT-X-ENDLIST\n').encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.settimeout(15)
+                peer.connect(str(runtime / "cdm.sock"))
+                offer_id = offer(peer, base + "/picture.m3u8", "paired", "",
+                                 audio_url=base + "/sound.m3u8")
+                info = media_info(peer, offer_id)
+                assert info["mp4_output"] and info["status"] == "automatic", info
+                output = root_path / "Embedded episode.mp4"
+                request(peer, 81, json.dumps({"offer_id": offer_id, "dest_path": str(output),
+                        "selection": {"video": "", "audio": "", "subtitle": ""}}).encode())
+                result, download_id = struct.unpack("=II", exact(peer, 8))
+                assert result == 0 and download_id
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if output.is_file() and output.stat().st_size:
+                    break
+                time.sleep(0.1)
+            assert output.read_bytes()[4:8] == b"ftyp"
+            if shutil.which("ffprobe"):
                 streams = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
                             "stream=codec_type,height", "-of", "json", str(output)])
                 tracks = json.loads(streams)["streams"]
                 assert [(t["codec_type"], t.get("height")) for t in tracks] == [
-                    ("video", 180), ("audio", None)], tracks
+                    ("video", 16), ("audio", None)], tracks
         finally:
             daemon.send_signal(signal.SIGTERM)
             try:

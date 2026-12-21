@@ -10,7 +10,7 @@ on:
       - '.github/workflows/pages.yml'
   workflow_dispatch:
   workflow_run:
-    workflows: [Release]
+    workflows: [Release, "Release (signed Windows)"]
     types: [completed]
 
 permissions: {}
@@ -67,14 +67,30 @@ jobs:
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
       - name: Stage static site and shared CDM assets
         run: sh site/stage.sh "$RUNNER_TEMP/cdm-pages"
-      - name: Stage the signed APT repository when available
+      - name: Restore the signed APT repository from gh-pages
         run: |
           set -euo pipefail
+          # Every deployment replaces the site, so include the stored APT tree
+          # even for site-only changes and manual redeployments.
           repo_url="https://github.com/$GITHUB_REPOSITORY.git"
           if git ls-remote --exit-code "$repo_url" refs/heads/gh-pages >/dev/null; then
             git clone --depth 1 --single-branch --branch gh-pages "$repo_url" "$RUNNER_TEMP/cdm-apt-pages"
-            if [[ -d "$RUNNER_TEMP/cdm-apt-pages/apt" ]]; then
-              cp -R "$RUNNER_TEMP/cdm-apt-pages/apt" "$RUNNER_TEMP/cdm-pages/"
+            apt_root="$RUNNER_TEMP/cdm-apt-pages/apt"
+            if [[ -d "$apt_root" ]]; then
+              test -s "$apt_root/cdm-archive-keyring.gpg"
+              test -d "$apt_root/pool"
+              test -n "$(find "$apt_root/pool" -name '*.deb' -type f -print -quit)"
+              shopt -s nullglob
+              suites=("$apt_root"/dists/*/)
+              test "${#suites[@]}" -gt 0
+              for suite in "${suites[@]}"; do
+                test -s "${suite}InRelease"
+                test -s "${suite}Release"
+                test -s "${suite}Release.gpg"
+                test -n "$(find "$suite" -name Packages -type f -print -quit)"
+              done
+              test ! -e "$RUNNER_TEMP/cdm-pages/apt"
+              cp -a "$apt_root" "$RUNNER_TEMP/cdm-pages/apt"
             fi
           elif [[ "$?" -ne 2 ]]; then
             echo "::error::Could not check the signed APT repository."

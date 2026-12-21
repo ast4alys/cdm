@@ -36,6 +36,7 @@ DOC_FILES = (
     "CONTRIBUTING.md",
     "docs/RELEASE_CHECKLIST.md",
 )
+SECURITY_POLICY = "SECURITY.md"
 CHECKS = (
     ("CMakeLists.txt", ("scripts/version.py", "emit-c", "cdm_version.h")),
     (".github/workflows/release.yml", ("scripts/version.py",)),
@@ -366,6 +367,31 @@ def _package_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def update_security_policy(text: str, release: Release) -> str:
+    """Render the supported-versions table from the update feed boundary."""
+    major, minor, _ = map(int, release.version.split("."))
+    _, oldest_minor, _ = map(int, release.min_supported.split("."))
+    rows = [
+        "| Version line | Security fixes | Feature fixes |",
+        "| --- | --- | --- |",
+        f"| `{major}.{minor}.x` (current) | Yes | Yes |",
+    ]
+    if oldest_minor < minor:
+        rows.append(f"| `{major}.{oldest_minor}.x` (previous) | Yes | No |")
+    older = (f"`{major}.{oldest_minor - 1}.x` and older" if oldest_minor
+             else "All earlier versions")
+    rows.append(f"| {older} | No | No |")
+
+    section = re.search(r"(?ms)^## Supported versions\n.*?(?=^## |\Z)", text)
+    table = re.search(r"(?m)^\|[^\n]+(?:\n\|[^\n]+)*",
+                      section[0] if section else "")
+    if section is None or table is None:
+        raise VersionError(f"{SECURITY_POLICY}: missing supported versions table")
+    start = section.start() + table.start()
+    end = section.start() + table.end()
+    return text[:start] + "\n".join(rows) + text[end:]
+
+
 def check_tree(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     try:
@@ -428,7 +454,7 @@ def check_tree(root: Path = ROOT) -> list[str]:
     )
     _expect(
         "packaging/aur/cdm-bin/PKGBUILD",
-        f"cdm-${{_upstream_version}}-linux-x86_64.pkg.tar.zst",
+        f"cdm-${{_upstream_version}}-linux-x86_64.AppImage",
         aur,
         errors,
         "binary asset source",
@@ -469,15 +495,6 @@ def check_tree(root: Path = ROOT) -> list[str]:
         "packaging/fedora/cdm.spec",
         f"v{release.product}.tar.gz",
         spec,
-        errors,
-        f"tag v{release.product}",
-    )
-
-    flatpak = _read(root, "packaging/flatpak/io.github.opu_hossain.cdm.yml", errors)
-    _expect(
-        "packaging/flatpak/io.github.opu_hossain.cdm.yml",
-        f"tag: v{release.product}",
-        flatpak,
         errors,
         f"tag v{release.product}",
     )
@@ -526,6 +543,16 @@ def check_tree(root: Path = ROOT) -> list[str]:
     changelog_text = _read(root, changelog.CHANGELOG, errors)
     if changelog_text is not None:
         errors.extend(changelog.check_text(changelog_text, release.product))
+    security = _read(root, SECURITY_POLICY, errors)
+    if security is not None:
+        try:
+            if security != update_security_policy(security, release):
+                errors.append(
+                    f"{SECURITY_POLICY}: supported versions table is out of sync "
+                    f"for {release.product}"
+                )
+        except VersionError as error:
+            errors.append(str(error))
     checklist = _read(root, "docs/RELEASE_CHECKLIST.md", errors)
     _expect(
         "docs/RELEASE_CHECKLIST.md",

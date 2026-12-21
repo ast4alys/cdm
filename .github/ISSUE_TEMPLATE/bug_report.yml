@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a reproducible problem in CDM.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Report vulnerabilities privately using the [security policy](https://github.com/ast4alys/cdm/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: CDM version
+      description: Paste the output of `cdm --version`. For a source build, include the commit.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and desktop
+      description: Include the Linux distribution and desktop or window manager, or the Windows edition and build.
+    validations:
+      required: true
+  - type: input
+    id: install-method
+    attributes:
+      label: Installation method
+      placeholder: DEB, RPM, Arch package, Flatpak, AppImage, portable bundle, Windows setup, or source build
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and extension versions
+      description: Include both versions if the issue involves browser integration.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Start with any settings or prerequisites needed to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what you expected and what happened, including any error message.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Paste relevant output from `cdm doctor`, `cdm log tail -n 100`, or the browser console. Remove credentials, tokens, cookies, and private URLs before posting.
+      render: text

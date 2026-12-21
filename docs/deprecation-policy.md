@@ -1,8 +1,5 @@
 # Deprecation and compatibility policy
 
-Phase 7 defines how long cdm supports old releases and old on-disk or on-wire
-interfaces. The rule is deliberately small enough to audit.
-
 ## Product support window
 
 cdm supports the current minor line and the one immediately before it. For a

@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use crate::ipc::{AddOptions, DownloadDetails};
-use crate::model::{AddDownloadDraft, Dialog, format_bytes, is_http_url};
+use crate::model::{AddDownloadDraft, Dialog, DraftError, format_bytes, is_http_url};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, IndexPath, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -33,6 +33,7 @@ use gpui_kit::{
 };
 
 use super::RootView;
+use super::bandwidth::{BandwidthControl, Scope};
 use super::forms::{input_widget, new_input, normalize, sync_input};
 
 /// `IPC_BROWSER_HAS_COOKIE` / `HAS_USER_AGENT` / `HAS_REFERER`.
@@ -219,6 +220,10 @@ impl RootView {
                         window.close_dialog(cx);
                     }
                 }
+            }
+            Err(DraftError::InvalidSpeedLimit(_)) => {
+                self.model.downloads.dialogs.add.advanced = true;
+                self.dialog_error = None;
             }
             Err(error) => {
                 self.dialog_error = Some(error.message().to_string());
@@ -523,7 +528,6 @@ enum AddField {
     Referrer,
     Headers,
     Sha256,
-    SpeedLimit,
 }
 
 impl AddField {
@@ -533,12 +537,7 @@ impl AddField {
             Self::Folder | Self::Cookie => 1024,
             Self::Headers => 4096,
             Self::Sha256 => 65,
-            Self::SpeedLimit => 16,
         }
-    }
-
-    fn numeric(self) -> bool {
-        self == Self::SpeedLimit
     }
 
     fn value_mut(self, draft: &mut AddDownloadDraft) -> &mut String {
@@ -549,7 +548,6 @@ impl AddField {
             Self::Referrer => &mut draft.referrer,
             Self::Headers => &mut draft.headers,
             Self::Sha256 => &mut draft.sha256,
-            Self::SpeedLimit => &mut draft.speed_limit_text,
         }
     }
 }
@@ -562,7 +560,7 @@ struct AddDownloadDialog {
     referrer: Entity<InputState>,
     headers: Entity<InputState>,
     sha256: Entity<InputState>,
-    speed: Entity<InputState>,
+    speed: Entity<BandwidthControl>,
     queue: Entity<SelectState<SearchableVec<String>>>,
     _subscriptions: Vec<Subscription>,
     _root_subscription: Subscription,
@@ -605,7 +603,9 @@ impl AddDownloadDialog {
         let referrer = new_input(window, cx, &draft.referrer, "https://example.com/page");
         let headers = new_input(window, cx, &draft.headers, "Authorization: Bearer …");
         let sha256 = new_input(window, cx, &draft.sha256, "Optional checksum");
-        let speed = new_input(window, cx, &draft.speed_limit_text, "0");
+        let speed = cx.new(|cx| {
+            BandwidthControl::new(&root, Scope::Download, &draft.speed_limit, window, cx)
+        });
 
         bind_input(cx, window, &url, AddField::Url, &mut subscriptions);
         bind_input(cx, window, &folder, AddField::Folder, &mut subscriptions);
@@ -619,7 +619,6 @@ impl AddDownloadDialog {
         );
         bind_input(cx, window, &headers, AddField::Headers, &mut subscriptions);
         bind_input(cx, window, &sha256, AddField::Sha256, &mut subscriptions);
-        bind_input(cx, window, &speed, AddField::SpeedLimit, &mut subscriptions);
         subscriptions.push(cx.subscribe(
             &queue,
             |this, _, event: &SelectEvent<SearchableVec<String>>, cx| {
@@ -652,7 +651,7 @@ impl AddDownloadDialog {
         cx: &mut Context<Self>,
     ) {
         let value = input.read(cx).value().to_string();
-        let value = normalize(field.numeric(), field.capacity(), &value);
+        let value = normalize(false, field.capacity(), &value);
         if value != input.read(cx).value() {
             input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
         }
@@ -747,7 +746,6 @@ impl Render for AddDownloadDialog {
         sync_input(&self.referrer, &draft.referrer, window, cx);
         sync_input(&self.headers, &draft.headers, window, cx);
         sync_input(&self.sha256, &draft.sha256, window, cx);
-        sync_input(&self.speed, &draft.speed_limit_text, window, cx);
         let advanced = draft.advanced;
 
         let mut form = Form::vertical()
@@ -853,11 +851,7 @@ impl Render for AddDownloadDialog {
                                             ),
                                     ),
                                 )
-                                .child(
-                                    Field::new()
-                                        .label("Speed limit (bytes/sec, 0 = unlimited)")
-                                        .child(input_widget("add-speed", &self.speed)),
-                                ),
+                                .child(Field::new().label_indent(false).child(self.speed.clone())),
                         ),
                 ),
             );
@@ -1439,6 +1433,52 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn add_bandwidth_control_validates_decimal_input(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
+        draw(cx);
+        cx.simulate_input("https://example.com/file.zip");
+        click(cx, "add-toggle-advanced");
+        draw(cx);
+        assert!(cx.debug_bounds("bandwidth-amount").is_none());
+
+        click(cx, "bandwidth-toggle");
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.dialogs.add.validate()),
+            Ok(5 * 1024 * 1024)
+        );
+
+        click(cx, "bandwidth-amount");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("1.5");
+        draw(cx);
+        assert!(cx.debug_bounds("bandwidth-error").is_none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.dialogs.add.validate()),
+            Ok(1536 * 1024)
+        );
+
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("-1");
+        draw(cx);
+        assert!(cx.debug_bounds("bandwidth-error").is_some());
+        click(cx, "add-download-submit");
+        assert!(view.read_with(cx, |view, _| {
+            view.model.downloads.dialogs.is_open(Dialog::AddDownload)
+        }));
+
+        draw(cx);
+        click(cx, "bandwidth-toggle");
+        draw(cx);
+        assert!(cx.debug_bounds("bandwidth-amount").is_none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.dialogs.add.validate()),
+            Ok(0)
+        );
+    }
+
+    #[gpui_kit::test]
     fn add_dialog_resets_after_successful_submit(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         let default_folder = view.read_with(cx, |view, _| view.model.default_folder.clone());
@@ -1448,7 +1488,8 @@ mod tests {
             view.model.downloads.dialogs.add.advanced = true;
             view.model.downloads.dialogs.add.cookie = "session=1".to_string();
             view.model.downloads.dialogs.add.sha256 = "abc123".to_string();
-            view.model.downloads.dialogs.add.speed_limit_text = "1024".to_string();
+            view.model.downloads.dialogs.add.speed_limit =
+                crate::model::bandwidth::BandwidthLimit::from_bytes(1024);
             cx.notify();
         });
         draw(cx);
@@ -1471,7 +1512,7 @@ mod tests {
             assert!(add.cookie.is_empty());
             assert!(add.sha256.is_empty());
             assert!(!add.advanced);
-            assert_eq!(add.speed_limit_text, "0");
+            assert_eq!(add.speed_limit.bytes_per_sec(), Ok(0));
             assert_eq!(add.folder, default_folder);
 
             assert_eq!(view.model.total_count(), 11);

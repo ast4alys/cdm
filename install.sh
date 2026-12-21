@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install a checksum-verified cdm release bundle on Linux.
 #
-#   curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.3.1-rc1/install.sh
+#   curl -fsSLO https://github.com/ast4alys/cdm/releases/download/v0.3.1-rc1/install.sh
 #   chmod +x install.sh
 #   ./install.sh --prefix "$HOME/.local"
 #
@@ -11,7 +11,7 @@
 set -euo pipefail
 
 CDM_VERSION_DEFAULT="0.5.1-rc2"
-CDM_REPO_DEFAULT="https://github.com/opu-hossain/cdm"
+CDM_REPO_DEFAULT="https://github.com/ast4alys/cdm"
 
 VERSION="${CDM_VERSION:-$CDM_VERSION_DEFAULT}"
 REPO="${CDM_REPO:-$CDM_REPO_DEFAULT}"

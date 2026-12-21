@@ -49,11 +49,11 @@ class Origin(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_HEAD(self):
-        if self.path == "/second.bin":
-            self.server.second_request.set()
         self.send_body_headers()
 
     def do_GET(self):
+        if self.path == "/second.bin":
+            self.server.second_request.set()
         if self.path == "/retry.bin" and not self.server.retry_requested.is_set():
             self.server.retry_requested.set()
             self.send_error(503)
@@ -90,14 +90,23 @@ class MediaOrigin(BaseHTTPRequestHandler):
                     b'</Representation></AdaptationSet></Period></MPD>')
         else:
             data = f"{prefix}/{name}".encode()
+        validator = '"' + hashlib.sha256(data).hexdigest() + '"'
+        if not head:
+            not_modified = self.headers.get("If-None-Match") == validator
+            with self.server.count_mutex:
+                self.server.counts[path] = self.server.counts.get(path, 0) + 1
+                if not_modified:
+                    self.server.not_modified.append(path)
+            if not_modified:
+                self.send_response(304)
+                self.end_headers()
+                return
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("ETag", '"' + hashlib.sha256(data).hexdigest() + '"')
+        self.send_header("ETag", validator)
         self.end_headers()
         if head:
             return
-        with self.server.count_mutex:
-            self.server.counts[path] = self.server.counts.get(path, 0) + 1
         if name == "b.ts" and prefix != "/offer":
             if prefix in {"/pause", "/cancel", "/first"}:
                 self.server.first_request.set()
@@ -362,6 +371,7 @@ def media_digest(prefix):
 
 def check_media_admission(executable, env, root, destinations, server, origin):
     server.counts = {}
+    server.not_modified = []
     server.count_mutex = threading.Lock()
     env = {**env, "PATH": str(root / "missing-tool")}
     with running_daemon(executable, env, root / "adaptive-daemon.txt"):
@@ -393,8 +403,9 @@ def check_media_admission(executable, env, root, destinations, server, origin):
                 server.release.set()
                 command(executable, env, "cli", "resume", job)
                 wait_for_state(executable, env, job, "DONE")
-                assert server.counts["/pause/a.ts"] == 1
-                assert server.counts["/pause/b.ts"] == 2
+                assert server.counts["/pause/a.ts"] == 2, server.counts
+                assert server.counts["/pause/b.ts"] == 2, server.counts
+                assert server.not_modified == ["/pause/a.ts"], server.not_modified
                 assert hashlib.sha256((destinations / "pause.m3u8").read_bytes()).hexdigest() == media_digest(action)
             else:
                 assert not (destinations / "cancel.m3u8").exists()

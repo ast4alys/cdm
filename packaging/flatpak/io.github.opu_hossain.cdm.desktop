@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Core Download Manager
-Comment=Download manager
-Icon=io.github.opu_hossain.cdm
-Exec=cdm gui
-Terminal=false
-Categories=Network;Utility;
-StartupNotify=true

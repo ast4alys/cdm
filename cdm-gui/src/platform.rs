@@ -33,16 +33,16 @@ pub(crate) fn main_window_geometry(
     minimum_size: Size<Pixels>,
 ) -> (WindowBounds, Size<Pixels>) {
     if cfg!(windows) {
-        // Start with native maximization. Give the restored window room for its
-        // frame even when display scaling makes the work area smaller than our
-        // preferred size.
-        let restore_size = cx.primary_display().map_or(preferred_size, |display| {
-            preferred_size.min(&display.visible_bounds().size.map(|length| length * 0.9))
-        });
-        let restore_bounds = Bounds::centered(None, restore_size, cx);
+        use gpui_kit::{px, size};
+
+        let preferred_size = size(px(1000.), px(640.));
+        let bounds = cx.primary_display().map_or_else(
+            || Bounds::centered(None, preferred_size, cx),
+            |display| window_bounds_in_work_area(display.visible_bounds(), preferred_size),
+        );
         (
-            WindowBounds::Maximized(restore_bounds),
-            minimum_size.min(&restore_size),
+            WindowBounds::Windowed(bounds),
+            minimum_size.min(&bounds.size),
         )
     } else {
         (
@@ -50,6 +50,13 @@ pub(crate) fn main_window_geometry(
             minimum_size,
         )
     }
+}
+
+fn window_bounds_in_work_area(
+    work_area: Bounds<Pixels>,
+    preferred_size: Size<Pixels>,
+) -> Bounds<Pixels> {
+    Bounds::centered_at(work_area.center(), preferred_size.min(&work_area.size))
 }
 
 pub(crate) fn prepare_command_output() {
@@ -347,6 +354,34 @@ fn spawn(opener: &str, target: &str) -> bool {
         .is_ok()
 }
 
+// GPUI Fast disables client-side resize gestures on Linux. The window manager
+// still controls native resize, maximize, and tiling.
+pub(crate) const FIT_BROWSER_OFFER_WINDOW: bool = cfg!(any(windows, target_os = "linux"));
+
+pub(crate) fn can_fit_browser_offer(
+    window: &gpui_kit::Window,
+    initial: Size<Pixels>,
+    requested: Size<Pixels>,
+) -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    if window.is_maximized()
+        || window.is_fullscreen()
+        || matches!(window.window_decorations(), gpui_kit::Decorations::Client { tiling } if tiling.is_tiled())
+    {
+        return false;
+    }
+
+    // With server-side decorations GPUI Fast does not expose tiled edges.
+    // Keep the compositor's viewport when it differs from our size requests.
+    let viewport = window.viewport_size();
+    [initial, requested].into_iter().any(|size| {
+        (viewport.width - size.width).abs() <= gpui_kit::px(1.)
+            && (viewport.height - size.height).abs() <= gpui_kit::px(1.)
+    })
+}
+
 /// Tell the native host that the GPUI native window exists. The descriptor is
 /// intentionally inherited only for this one-byte handshake.
 #[cfg(unix)]
@@ -415,6 +450,47 @@ pub(crate) fn test_download_directory() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::is_web_url;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_main_window_fits_an_offset_work_area() {
+        use gpui_kit::{Bounds, point, px, size};
+
+        let work_area = Bounds {
+            origin: point(px(-1400.), px(50.)),
+            size: size(px(1200.), px(540.)),
+        };
+        let actual = super::window_bounds_in_work_area(work_area, size(px(1000.), px(640.)));
+        assert_eq!(actual.origin, point(px(-1300.), px(50.)));
+        assert_eq!(actual.size, size(px(1000.), px(540.)));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn windows_main_window_starts_compact_and_windowed(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{WindowBounds, point, px, size};
+
+        cx.update(|cx| {
+            let minimum = size(px(900.), px(600.));
+            let (bounds, actual_minimum) =
+                super::main_window_geometry(cx, size(px(1180.), px(760.)), minimum);
+            let WindowBounds::Windowed(bounds) = bounds else {
+                panic!("the Windows main window must start in windowed mode");
+            };
+            assert_eq!(bounds.size, size(px(1000.), px(640.)));
+            assert_eq!(actual_minimum, minimum);
+            if let Some(display) = cx.primary_display() {
+                let area = display.visible_bounds();
+                assert_eq!(
+                    bounds.origin,
+                    point(
+                        area.origin.x + (area.size.width - bounds.size.width) / 2.,
+                        area.origin.y + (area.size.height - bounds.size.height) / 2.,
+                    )
+                );
+            }
+        });
+    }
 
     #[test]
     fn daemon_autostart_requires_an_absent_endpoint() {

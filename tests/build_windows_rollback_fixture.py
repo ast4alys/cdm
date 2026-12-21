@@ -31,11 +31,13 @@ def main():
 
     prepare = runpy.run_path(str(WINDOWS / "prepare-msi.py"))
     payload = output / "payload.wxs"
-    prepare["write_payload"](stage, list(prepare["payload_files"](stage)), payload)
+    payload_bytes = prepare["write_payload"](stage, list(prepare["payload_files"](stage)), payload)
     marker = output / "install-source"
     marker.write_bytes(b"msi")
     subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                     WINDOWS / "build-lifecycle.ps1", "-Out", output, "-Test"], check=True)
+    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    WINDOWS / "build-setup-wizard.ps1", "-Out", output], check=True)
 
     authoring = ET.parse(WINDOWS / "cdm.wxs")
     package = authoring.find(f"{{{WIX}}}Package")
@@ -55,6 +57,7 @@ def main():
     bundle = output / "rollback-fixture.exe"
     versions = ["-d", f"MsiVersion={args.numeric_version}",
                 "-d", f"ProductVersion={args.product_version}",
+                "-d", f"EstimatedSizeKiB={(payload_bytes + len(b'msi') + 1023) // 1024}",
                 "-d", f"IconSource={WINDOWS.parents[1] / 'resources/cdm.ico'}"]
     # wix.cmd is also supported for the locally unpacked pinned WiX tool.
     subprocess.run([wix, "build", "-arch", "x64", *versions,
@@ -65,6 +68,9 @@ def main():
                     *versions, "-d", f"MsiSource={msi}",
                     "-d", f"SetupFileName={bundle.name}",
                     "-d", f"SetupTheme={WINDOWS / 'setup-theme.xml'}",
+                    "-d", f"SetupLicense={output / 'setup-license.rtf'}",
+                    "-d", f"SetupRail={output / 'setup-rail.png'}",
+                    "-d", f"SetupWizard={output / 'cdm-setup-wizard.dll'}",
                     WINDOWS / "bundle.wxs",
                     "-o", bundle], check=True)
     print(bundle)

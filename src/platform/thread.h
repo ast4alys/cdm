@@ -58,6 +58,7 @@ int dm_thread_detach(dm_thread_t *thread);
 /** Sleep the calling thread for `ms` milliseconds. */
 void dm_thread_sleep_ms(unsigned int ms);
 int64_t dm_monotonic_ms(void);
+int64_t dm_monotonic_us(void);
 bool dm_local_time(time_t stamp, struct tm *out);
 
 /** Return the current process id. */

@@ -65,7 +65,8 @@ static bool request_options_present(const RequestOptions *opts) {
          (opts->cookie[0] != '\0' || opts->referrer[0] != '\0' ||
           opts->extra_headers[0] != '\0' || opts->expected_sha256[0] != '\0' ||
           opts->speed_limit_bps != 0 || opts->auth_user[0] != '\0' ||
-          opts->auth_password[0] != '\0');
+          opts->auth_password[0] != '\0' || opts->media_title[0] ||
+          opts->media_author[0] || opts->media_cover_base64[0]);
 }
 
 static void clear_browser_request(Download *download) {
@@ -84,6 +85,7 @@ static void free_download(Download *download) {
   if (download->media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(download->dest_path);
 #endif
   clear_browser_request(download);
+  curl_head_cache_release(download->head_cache);
   free(download->request);
   free(download);
 }
@@ -215,6 +217,10 @@ static uint32_t add_download(const char *url, const char *dest_path,
   d->dest_path[sizeof(d->dest_path) - 1] = '\0';
   atomic_store(&d->auto_filename, auto_filename);
   d->media_kind = opts ? opts->media_kind : DOWNLOAD_MEDIA_NONE;
+  if (opts && opts->strict_stream) {
+    d->strict_stream = true;
+    memcpy(d->stream_layout, opts->stream_layout, sizeof(d->stream_layout));
+  }
   d->site_grab = opts && opts->site_grab;
   d->site_grab_public = opts && opts->site_grab_public;
   if (opts) {
@@ -278,8 +284,41 @@ void queue_manager_seed_next_id(uint32_t min_next_id) {
   dm_mutex_unlock(&g_mutex);
 }
 
-#ifdef _WIN32
+static int remove_http_output(Download *download) {
+  FileIdentity identity;
+  if (download->has_file_identity) {
+    identity = download->file_identity;
+  } else {
+#ifndef _WIN32
+    if (db_get_posix_output(download->id, &identity) != 1)
+      return -1;
+#else
+    return -1;
+#endif
+  }
+  char partial[sizeof(download->dest_path)];
+  if (!file_download_partial_path(download->dest_path, download->id,
+                                  partial, sizeof(partial)))
+    return -1;
+  const char *path = partial;
+  int status = file_download_owned_status(path, &identity, NULL);
+  if (status == 0) {
+    path = download->dest_path;
+    status = file_download_owned_status(path, &identity, NULL);
+  }
+  if (status < 0 || (status == 1 && file_download_remove_owned(path, &identity) != 0) ||
+      (download->id && db_set_http_output(download->id, HTTP_OUTPUT_DIRECT) != 0))
+    return -1;
+  download->http_output = HTTP_OUTPUT_DIRECT;
+  download->reserved_file = false;
+  download->has_file_identity = false;
+  return 0;
+}
+
 int queue_manager_remove_owned_output(Download *download) {
+  if (download->http_output != HTTP_OUTPUT_DIRECT)
+    return remove_http_output(download);
+#ifdef _WIN32
   if (!download->has_file_identity)
     return 0;
   if (download->media_kind == DOWNLOAD_MEDIA_HLS ||
@@ -326,8 +365,14 @@ int queue_manager_remove_owned_output(Download *download) {
     return -1;
   download->media_pending_scan = false;
   return 0;
-}
+#else
+  if (download->media_kind == DOWNLOAD_MEDIA_NONE && !download->reserved_file &&
+      !download->chunk_count)
+    return 0;
+  return !download->dest_path[0] || unlink(download->dest_path) == 0 ||
+                 errno == ENOENT ? 0 : -1;
 #endif
+}
 
 void queue_manager_remove(uint32_t id) {
   ensure_mutex();
@@ -344,12 +389,7 @@ void queue_manager_remove(uint32_t id) {
         return;
       }
       *prev_ptr = cur->next;
-#ifdef _WIN32
       (void)queue_manager_remove_owned_output(cur);
-#else
-      if (cur->dest_path[0] != '\0')
-        unlink(cur->dest_path);
-#endif
       free_download(cur);
       break;
     }
@@ -906,7 +946,7 @@ int queue_manager_refresh_url(uint32_t id) {
   Download *d = g_head;
   while (d && d->id != id) d = d->next;
   if (!d) { dm_mutex_unlock(&g_mutex); return IPC_RESULT_NOT_FOUND; }
-  if (d->status == DOWNLOAD_ACTIVE ||
+  if (d->strict_stream || d->status == DOWNLOAD_ACTIVE ||
       (d->requires_browser_context && !d->request)) {
     dm_mutex_unlock(&g_mutex);
     return IPC_RESULT_REJECTED;
@@ -919,6 +959,10 @@ int queue_manager_refresh_url(uint32_t id) {
   size = d->total_size;
   bytes = atomic_load(&d->bytes_downloaded);
   chunks = d->chunk_count;
+  if (!d->head_cache)
+    d->head_cache = curl_head_cache_create();
+  CurlHeadCache *cache = d->head_cache;
+  curl_head_cache_retain(cache);
   dm_mutex_unlock(&g_mutex);
 
   RequestContext context = {
@@ -926,7 +970,7 @@ int queue_manager_refresh_url(uint32_t id) {
       .extra_headers = options.extra_headers, .auth_user = options.auth_user,
       .auth_password = options.auth_password,
       .user_agent = options.user_agent[0] ? options.user_agent : NULL,
-      .sensitive = options.browser_context};
+      .sensitive = options.browser_context, .head_cache = cache};
   FileInfo info = {0};
   int result = IPC_RESULT_ERROR;
   if (curl_client_head(url, &context, &info) != 0 ||
@@ -961,6 +1005,7 @@ int queue_manager_refresh_url(uint32_t id) {
   }
   dm_mutex_unlock(&g_mutex);
 clear:
+  curl_head_cache_release(cache);
   /* The snapshot may contain browser cookies or authentication credentials. */
   for (size_t i = 0; i < sizeof(options); i++) secret[i] = 0;
   return result;

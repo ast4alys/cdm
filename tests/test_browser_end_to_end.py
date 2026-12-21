@@ -85,6 +85,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = CONTENT[start : end + 1]
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Accept-Ranges", "bytes")
+        if self.path.startswith("/file-name.png?"):
+            self.send_header("Content-Disposition", 'attachment; filename="file-name.png"')
         self.end_headers()
         self.wfile.write(payload)
 
@@ -227,6 +229,23 @@ def main(cdm: str, native_host: str) -> None:
             assert "offer_events" in reply["capabilities"], reply
             assert "media_selection" in reply["capabilities"], reply
             url = f"http://127.0.0.1:{server.server_port}/browser-size.bin"
+            invalid = json.dumps({
+                "type": "media_offer", "kind": "video", "request_id": "invalid-descriptor",
+                "url": f"http://127.0.0.1:{server.server_port}/fixture.bin",
+                "media_descriptor": {
+                    "version": 1, "video_tracks": [], "audio_tracks": [], "subtitle_tracks": [],
+                    "request_headers": {
+                        "scope_origin": "https://example.invalid",
+                        "authorization": "Bearer descriptor-fixture",
+                    },
+                },
+            }).encode()
+            host.stdin.write(struct.pack("=I", len(invalid)) + invalid)
+            host.stdin.flush()
+            reply = native_reply(host, time.monotonic() + 10)
+            assert reply["type"] == "error", reply
+            assert reply["request_id"] == "invalid-descriptor", reply
+
             offer = json.dumps({
                 "type": "download_offer", "request_id": "flow-test-1",
                 "url": url, "filename": "sample.bin", "browser": "chromium",
@@ -294,10 +313,17 @@ def main(cdm: str, native_host: str) -> None:
                     break
 
             contextual = json.dumps({
-                "type": "download_offer", "request_id": "context-flow",
+                "type": "media_offer", "kind": "video", "request_id": "context-flow",
                 "url": f"http://127.0.0.1:{server.server_port}/protected.bin",
                 "filename": "protected.bin", "referrer": CONTEXT["referer"],
-                **CONTEXT,
+                "media_descriptor": {
+                    "version": 1, "title": "Fixture", "author": "Test author",
+                    "video_tracks": [{"id": "", "transport": "http"}],
+                    "audio_tracks": [], "subtitle_tracks": [],
+                    "request_headers": {
+                        "scope_origin": f"http://127.0.0.1:{server.server_port}", **CONTEXT,
+                    },
+                },
             }).encode()
             host.stdin.write(struct.pack("=I", len(contextual)) + contextual)
             host.stdin.flush()
@@ -321,7 +347,7 @@ def main(cdm: str, native_host: str) -> None:
                     assert event["state"] == "complete", event
                     break
             assert protected.read_bytes() == CONTENT
-            assert any(method == "HEAD" for method, _ in OBSERVED), OBSERVED
+            assert all(method == "GET" for method, _ in OBSERVED), OBSERVED
             assert any(method == "GET" for method, _ in OBSERVED), OBSERVED
             assert all(fields == CONTEXT for _, fields in OBSERVED)
             data_dir = root_path / ".local/share/cdm"

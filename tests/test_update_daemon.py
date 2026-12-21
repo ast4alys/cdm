@@ -7,7 +7,6 @@ import http.server
 import json
 import os
 from pathlib import Path
-import pty
 import socket
 import struct
 import subprocess
@@ -154,8 +153,10 @@ def main(cdm: str) -> None:
             os.environ,
             HOME=temporary,
             XDG_RUNTIME_DIR=str(runtime),
+            CDM_RUNTIME_DIR=str(runtime),
             DOWNLOADMGR_ROOT=temporary,
             CDM_DISABLE_KEYRING="1",
+            CDM_FOREGROUND="1",
         )
         for name in (
             "XDG_CONFIG_HOME",
@@ -164,6 +165,8 @@ def main(cdm: str) -> None:
             "XDG_STATE_HOME",
             "CDM_CONFIG_HOME",
             "CDM_DATA_HOME",
+            "CDM_CACHE_HOME",
+            "CDM_STATE_HOME",
         ):
             env.pop(name, None)
         # A source build skips background checks by design; mark this daemon as
@@ -179,19 +182,18 @@ def main(cdm: str) -> None:
         config_path = root / ".config/cdm/config.toml"
         write_config(config_path, url)
 
-        master, slave = pty.openpty()
         daemon = subprocess.Popen(
             [cdm, "daemon"],
-            stdin=slave,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
         )
-        os.close(slave)
-        os.close(master)
         try:
             socket_path = runtime / "cdm.sock"
             wait_for_socket(socket_path, daemon)
+            running = run(cdm, env, "daemon", "status")
+            assert f"Daemon: running (pid {daemon.pid})" in running.stdout, running.stdout
 
             # The daemon checks immediately at startup and persists the result.
             status = wait_for_status(

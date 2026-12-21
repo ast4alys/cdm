@@ -43,13 +43,15 @@ stage="$work/$bundle"
 mkdir -p "$stage_root" "$stage"
 
 echo "==> Building cdm ${VERSION} bundle (${ARCH})" >&2
-cmake -S "$ROOT" -B "$BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DBUILD_TESTING=OFF \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON \
-    -DDOWNLOADMGR_BUILD_RUST_GUI="$GUI_OPTION"
-cmake --build "$BUILD_DIR" --parallel "$(nproc)"
+if [[ "${CDM_PACKAGE_FROM_BUILD:-0}" != "1" ]]; then
+    cmake -S "$ROOT" -B "$BUILD_DIR" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON \
+        -DDOWNLOADMGR_BUILD_RUST_GUI="$GUI_OPTION"
+    cmake --build "$BUILD_DIR" --parallel "$(nproc)"
+fi
 
 DESTDIR="$stage_root" cmake --install "$BUILD_DIR"
 

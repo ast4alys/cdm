@@ -27,13 +27,13 @@ FILES = (
     "packaging/aur/cdm-bin/PKGBUILD",
     "packaging/aur/cdm-bin/.SRCINFO",
     "packaging/fedora/cdm.spec",
-    "packaging/flatpak/io.github.opu_hossain.cdm.yml",
     "install.sh",
     "browser/chromium/manifest.json",
     "browser/firefox/manifest.json",
     "cdm-gui/Cargo.toml",
     "cdm-gui/Cargo.lock",
     changelog.CHANGELOG,
+    version_service.SECURITY_POLICY,
     *DOCS,
 )
 
@@ -101,6 +101,8 @@ def bump(kind, requested=None):
     updated[".release.toml"] = version_service.update_release_text(
         original[".release.toml"], new, ".release.toml"
     )
+    security = version_service.SECURITY_POLICY
+    updated[security] = version_service.update_security_policy(original[security], new)
 
     pkgbuild = original["packaging/arch/PKGBUILD"]
     updated["packaging/arch/PKGBUILD"] = one(
@@ -132,7 +134,7 @@ def bump(kind, requested=None):
         "packaging/aur/cdm-bin/.SRCINFO",
     )
     srcinfo = re.sub(
-        r"^(\tsource_[^=]+ = .*)$",
+        r"^(\t(?:noextract|source_x86_64) = .*)$",
         lambda match: match.group(1).replace(current.product, new.product),
         srcinfo,
         flags=re.MULTILINE,
@@ -153,14 +155,6 @@ def bump(kind, requested=None):
     spec = replace_value(spec, f"cdm-{current.product}", f"cdm-{new.product}",
                          "packaging/fedora/cdm.spec")
     updated["packaging/fedora/cdm.spec"] = spec
-
-    flatpak = original["packaging/flatpak/io.github.opu_hossain.cdm.yml"]
-    updated["packaging/flatpak/io.github.opu_hossain.cdm.yml"] = replace_value(
-        flatpak,
-        f"tag: v{current.product}",
-        f"tag: v{new.product}",
-        "packaging/flatpak/io.github.opu_hossain.cdm.yml",
-    )
 
     install_script = original["install.sh"]
     updated["install.sh"] = one(

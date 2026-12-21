@@ -5,9 +5,9 @@
 //! grid. Only the visible range is built each frame; selection is held by
 //! download ID in the model, so filtering and refresh never lose it.
 
-use std::rc::Rc;
+use std::{fmt::Write as _, rc::Rc};
 
-use crate::model::{AppModel, DownloadRow, Status, format_bytes};
+use crate::model::{AppModel, DownloadRow, Status, format_bytes, format_eta};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::{
@@ -200,6 +200,7 @@ fn row_view(
                 )
                 .child(
                     Label::new(meta)
+                        .id(("download-subtitle", row_id))
                         .text_sm()
                         .text_color(muted_foreground)
                         .truncate(),
@@ -301,12 +302,18 @@ fn file_extension(row: &DownloadRow) -> String {
 fn meta_line(row: &DownloadRow) -> String {
     let total = format_bytes(row.total_bytes);
     match &row.status {
-        Status::Active => format!(
-            "{} of {} · {}/s",
-            format_bytes(row.bytes_received),
-            total,
-            format_bytes(row.speed_bps)
-        ),
+        Status::Active => {
+            let mut subtitle = format!(
+                "{} of {} · {}/s",
+                format_bytes(row.bytes_received),
+                total,
+                format_bytes(row.speed_bps)
+            );
+            if let Some(seconds) = row.active_eta_seconds() {
+                let _ = write!(subtitle, " · {} left", format_eta(seconds));
+            }
+            subtitle
+        }
         Status::Paused => format!("{} of {} · paused", format_bytes(row.bytes_received), total),
         Status::Done => {
             if row.total_bytes == 0 {
@@ -464,6 +471,82 @@ mod tests {
 
         assert_eq!(file_extension(&row), "APPI");
         assert_eq!(file_kind(&row), tokens::FileKind::Installer);
+    }
+
+    #[test]
+    fn active_subtitle_formats_eta_and_omits_unavailable_estimates() {
+        let mut row = DownloadRow {
+            status: Status::Active,
+            bytes_received: 10,
+            speed_bps: 2,
+            eta_seconds: crate::model::UNKNOWN_ETA,
+            ..DownloadRow::default()
+        };
+
+        for (total, duration) in [(11, "00:01"), (130, "01:00"), (7212, "01:00:01")] {
+            row.total_bytes = total;
+            assert!(meta_line(&row).ends_with(&format!(" · {duration} left")));
+        }
+
+        row.eta_seconds = 30;
+        assert!(meta_line(&row).ends_with(" · 00:30 left"));
+
+        for status in [
+            Status::Done,
+            Status::Paused,
+            Status::Queued,
+            Status::Error,
+            Status::Canceled,
+        ] {
+            row.status = status;
+            assert!(!meta_line(&row).contains(" left"));
+        }
+
+        row.status = Status::Active;
+        for (total, speed) in [(100, 0), (0, 2), (10, 2), (9, 2)] {
+            row.total_bytes = total;
+            row.speed_bps = speed;
+            assert!(!meta_line(&row).contains(" left"));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn active_subtitle_fits_on_one_line_at_minimum_width_in_both_themes(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update(cx, |view, cx| {
+            view.model.downloads.set_rows(vec![DownloadRow {
+                bytes_received: 4 * 1024 * 1024,
+                total_bytes: 1024 * 1024 * 1024,
+                speed_bps: 4 * 1024 * 1024,
+                ..DownloadRow::new(1, 0, "", "/tmp/archive.zip", Status::Active, 0.004)
+            }]);
+            cx.notify();
+        });
+        cx.simulate_window_resize(
+            cx.windows()[0],
+            size(
+                px(crate::ui::MIN_WINDOW_WIDTH),
+                px(crate::ui::MIN_WINDOW_HEIGHT),
+            ),
+        );
+
+        for theme in [crate::theme::ThemeId::Light, crate::theme::ThemeId::Dark] {
+            let subtitle = cx.update(|window, cx| {
+                crate::ui::theme_bridge::apply(theme, false, cx);
+                window.render_frame(cx);
+                let subtitle = window.find(("download-subtitle", 1_u32));
+                assert_eq!(
+                    subtitle.value(),
+                    Some("4.0 MB of 1.0 GB · 4.0 MB/s · 04:15 left")
+                );
+                assert!(subtitle.bounds().size.height < rems(2.).to_pixels(window.rem_size()));
+                subtitle.bounds()
+            });
+            let status = cx
+                .debug_bounds("status-1")
+                .expect("status pill is rendered");
+            assert!(subtitle.right() <= status.left());
+        }
     }
 
     #[gpui_kit::test]

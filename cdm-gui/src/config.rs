@@ -9,6 +9,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::config_schema::{self as schema, Apply, FieldType};
+use crate::model::bandwidth::{BandwidthLimit, MAX_SPEED_LIMIT};
 use crate::model::default_download_folder;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub struct UiSettings {
     pub retry_attempts: String,
     pub retry_base_delay: String,
     pub retry_max_delay: String,
-    pub max_speed: String,
+    pub max_speed: BandwidthLimit,
     pub update_mode: String,
     pub update_channel: String,
     pub update_check_interval: String,
@@ -63,7 +64,7 @@ impl Default for UiSettings {
             retry_attempts: schema::RETRY_MAX_ATTEMPTS.default.to_string(),
             retry_base_delay: schema::RETRY_BASE_DELAY_SEC.default.to_string(),
             retry_max_delay: schema::RETRY_MAX_DELAY_SEC.default.to_string(),
-            max_speed: schema::THROTTLE_MAX_SPEED_BYTES_PER_SEC.default.to_string(),
+            max_speed: BandwidthLimit::default(),
             update_mode: schema::UPDATE_MODE.default.to_string(),
             update_channel: schema::UPDATE_CHANNEL.default.to_string(),
             update_check_interval: schema::UPDATE_CHECK_INTERVAL_HOURS.default.to_string(),
@@ -137,14 +138,12 @@ impl UiSettings {
                 settings.retry_max_delay = base.to_string();
             }
         }
-        if let Some(throttle) = group(config, "throttle") {
-            read_number(
-                throttle,
-                "max_speed_bytes_per_sec",
-                schema::THROTTLE_MAX_SPEED_BYTES_PER_SEC.min,
-                schema::THROTTLE_MAX_SPEED_BYTES_PER_SEC.max,
-                &mut settings.max_speed,
-            );
+        if let Some(bytes) = group(config, "throttle")
+            .and_then(|throttle| throttle.get("max_speed_bytes_per_sec"))
+            .and_then(Value::as_u64)
+            .filter(|&bytes| bytes <= MAX_SPEED_LIMIT)
+        {
+            settings.max_speed = BandwidthLimit::from_bytes(bytes);
         }
         if let Some(timeouts) = group(config, "timeouts") {
             read_number(
@@ -357,19 +356,10 @@ impl UiSettings {
         if retry_max_delay < retry_base_delay {
             return Err("Retry maximum delay must not be shorter than the base delay.".to_string());
         }
-        let field = schema::THROTTLE_MAX_SPEED_BYTES_PER_SEC;
-        let max_speed = parse_range(&self.max_speed, field.min, field.max).ok_or_else(|| {
-            format!(
-                "Global speed limit must be between {} and {} bytes/sec.",
-                field.min, field.max
-            )
-        })?;
-        if !schema::UPDATE_MODE_CHOICES.contains(&self.update_mode.as_str()) {
-            return Err("Choose a valid update mode.".to_string());
-        }
-        if !schema::UPDATE_CHANNEL_CHOICES.contains(&self.update_channel.as_str()) {
-            return Err("Choose a valid update channel.".to_string());
-        }
+        let max_speed = self
+            .max_speed
+            .bytes_per_sec()
+            .map_err(|error| error.message().to_string())?;
         let field = schema::UPDATE_CHECK_INTERVAL_HOURS;
         let update_check_interval = parse_range(&self.update_check_interval, field.min, field.max)
             .ok_or_else(|| {
@@ -412,7 +402,7 @@ struct ValidatedSettings {
     retry_attempts: i64,
     retry_base_delay: i64,
     retry_max_delay: i64,
-    max_speed: i64,
+    max_speed: u64,
     update_check_interval: i64,
 }
 
@@ -618,7 +608,7 @@ mod tests {
         assert_eq!(settings.max_connections, "4");
         assert_eq!(settings.user_agent, "test/1");
         assert_eq!(settings.retry_attempts, "7");
-        assert_eq!(settings.max_speed, "2048");
+        assert_eq!(settings.max_speed.bytes_per_sec(), Ok(2048));
         assert_eq!(settings.connect_timeout, "20");
         assert!(settings.clipboard_monitor);
         assert_eq!(settings.theme, "dark");
@@ -729,7 +719,7 @@ mod tests {
         assert_eq!(settings.retry_attempts, "7");
         assert_eq!(settings.retry_base_delay, "3");
         assert_eq!(settings.retry_max_delay, "42");
-        assert_eq!(settings.max_speed, "1048576");
+        assert_eq!(settings.max_speed.bytes_per_sec(), Ok(1048576));
         assert_eq!(settings.connect_timeout, "15");
         assert_eq!(settings.transfer_timeout, "120");
         assert!(settings.clipboard_monitor);

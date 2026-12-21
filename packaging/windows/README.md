@@ -2,14 +2,13 @@
 
 The Windows port targets Windows 11 x64 on local NTFS. The release candidate
 uses one offline per-user setup EXE. Run the commands below from the
-repository root in x64 PowerShell. Use the [VM test guide](../../docs/windows-testing.md)
-for interactive smoke tests and release acceptance.
+repository root in x64 PowerShell. Use the [VM smoke tests](#vm-smoke-tests) for an interactive check.
 
 If you are starting from a fresh checkout, clone the repository after
 installing Git for Windows.
 
 ```powershell
-git clone https://github.com/opu-hossain/cdm.git
+git clone https://github.com/ast4alys/cdm.git
 Set-Location cdm
 ```
 
@@ -117,13 +116,18 @@ wix extension add -g WixToolset.Util.wixext/4.0.6
 wix --version
 ```
 
+The wizard build uses the matching WiX 4.0.6 native SDK headers. It downloads
+and verifies the two pinned NuGet packages, `WixToolset.BootstrapperCore.Native`
+and `WixToolset.BalUtil`. For an offline build, put their `.nupkg` files in a
+local directory and set `CDM_WIX_SDK_DIR` to that directory.
+
 Use a separate build directory with tests disabled and the test key cleared.
 Release builds supply the release verification key through the same option.
 Stop at any failed build or packaging command before proceeding.
 
 ```powershell
 $packageBuild = "build-windows-package-$([guid]::NewGuid().ToString('n').Substring(0, 8))"
-cmake --preset windows-x64-desktop -B $packageBuild -DBUILD_TESTING=OFF -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=
+cmake --preset windows-x64-package -B $packageBuild -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX=
 cmake --build $packageBuild --parallel
 .\packaging\windows\stage-desktop.ps1 -BuildDir $packageBuild -StageDir "$packageBuild\stage"
 .\packaging\windows\build-setup.ps1 -SourceDir "$packageBuild\stage" -Out "$packageBuild\setup"
@@ -131,35 +135,51 @@ cmake --build $packageBuild --parallel
 Get-ChildItem "$packageBuild\setup" -Filter '*-setup.exe'
 ```
 
+The `windows-x64-package` preset uses Release-only vcpkg dependencies. The
+desktop developer preset keeps the standard triplet with both build types.
+For app changes, reuse `$packageBuild` so CMake and Cargo can reuse build
+outputs, then stage into an empty directory. When changing only installer
+assets or WiX sources, rerun `build-setup.ps1` and `check-setup.ps1` against the
+existing stage from the same build.
+
 Use `cdm-<version>-windows-x86_64-setup.exe` for installer testing. The setup
 includes its MSI and cabinet. Build intermediates are under `setup\internal`.
-Use the [VM test guide](../../docs/windows-testing.md) to verify the installed
+Use the [VM smoke tests](#vm-smoke-tests) to verify the installed
 app, CLI, and browser handoff. Generated `build-windows-*` directories and
 `cdm-gui\target` are ignored by Git. Remove individual build directories once
 you have saved the setup EXE and any logs you need.
 
 ## Install and use the test build
 
-On the first setup page, choose **Add cdm to my PATH**. It starts off
-unchecked on a fresh install. The checkbox controls the current user's PATH,
-and later installers start with the installed choice. Open a new terminal
-after setup to run `cdm` from any directory.
+Read the license, select a destination folder, and review the size and available
+space. New installs default to `%LOCALAPPDATA%\Programs\cdm` and can reuse that
+folder if it already exists. Upgrades and
+repairs use the registered installation folder. **Additional tasks** offers a
+desktop shortcut, a shortcut in the **Core Download Manager** Start Menu folder,
+opening CDM at sign-in, and **Add cdm to my PATH**. Sign-in and PATH start
+unchecked on a fresh install. Open a new
+terminal after enabling PATH to run `cdm` from any directory.
 
-Choose **Browser setup** on the completion screen to load the installed
-extensions in Chrome, Edge, or Firefox. See the
+On the completion screen, **Finish** opens CDM when **Launch Core Download
+Manager** is checked. Choose **Browser setup** for instructions to load the
+installed extensions in Chrome, Edge, or Firefox. See the
 [Windows browser instructions](../../docs/browser-integration.md#register-on-windows).
 
 The installer installs the three sibling EXEs, runtime DLLs, browser ZIPs, and
-license notices under `%LOCALAPPDATA%\Programs\cdm`. It adds Start and desktop
-shortcuts and one entry named `cdm` in Installed Apps and in Control Panel's
+license notices under the selected folder. It adds the selected shortcuts and
+one entry named `cdm` in Installed Apps and in Control Panel's
 Programs and Features. The entry shows the project
 version, such as `0.4.2-rc1`. Burn and MSI use the numeric version internally
-to order release candidates and stable upgrades. The installer and application
+to order release candidates and stable upgrades. After `scripts/cdm-release bump`,
+rebuild setup to show the updated `.release.toml` product version on Welcome.
+The installer and application
 icons use `resources/cdm.ico`, rasterized from the Linux icon in
 `resources/cdm.svg`. Run a newer setup EXE to upgrade in place.
 To install an older version, uninstall first through Installed Apps or Programs
-and Features. Uninstall removes the installed program, settings, logs, and queue database.
-Completed downloads stay in their destination folders.
+and Features. Uninstall removes the program, shortcuts, and its registrations.
+It keeps settings, download history, and logs by default. Select **Remove settings,
+download history, and logs** to delete that local state. Quiet uninstall keeps
+the state. Completed downloads stay in their destination folders.
 Login startup is opt-in. Setup registers the native messaging host for the
 bundled extension copies. Load an extension in each browser profile that
 should use cdm.
@@ -225,17 +245,17 @@ reviewers for `windows-signing` and `windows-qualification`. The existing
 `UPDATE_SIGNING_KEY` supplies the Ed25519 release feed key.
 
 1. Push the matching release tag from a commit on `main`, or dispatch
-   **Release** at that revision with both candidate inputs empty.
+   **Release (signed Windows)** at that revision with both candidate inputs empty.
 2. Download `windows-signed-candidate` from the successful run. It also runs
    the Linux regression workflow. Keep
    `candidate.json` and `build.json` with the evidence. The signing job
    timestamps and verifies the three first-party programs, the lifecycle DLL,
    the MSI, the detached Burn engine, and the final setup before recording the
    SHA-256. The MSI stays in the bundle.
-3. Run the [qualification matrix](../../docs/windows-testing.md#qualify-the-signed-candidate).
+3. Run the [qualification matrix](#qualify-the-signed-candidate).
    Retain installer logs, platform and browser details, and Linux test logs
    with the completed qualification JSON.
-4. Dispatch **Release** again at the same tag or its exact commit. Supply that
+4. Dispatch **Release (signed Windows)** again at the same tag or its exact commit. Supply that
    run ID as `candidate_run` and the completed JSON as `qualification`.
    Approve the qualification environment after reviewing the record and logs.
    Publication verifies the candidate SHA-256 again, adds it to the Linux
@@ -245,3 +265,142 @@ reviewers for `windows-signing` and `windows-qualification`. The existing
 
 References for [WiX Bundle signing](https://docs.firegiant.com/wix/tools/signing/)
 and [SignTool verification](https://learn.microsoft.com/windows/win32/seccrypto/using-signtool-to-verify-a-file-signature).
+
+### Native media qualification
+
+After bootstrapping the pinned vcpkg revision and entering the x64 developer
+shell, use a separate build directory for native media qualification. To open
+the VM later from the Linux host, run `~/win-vm/run-win.sh ssh`. In the VM,
+enter the repository checkout and the x64 developer shell before running the
+commands below.
+
+```powershell
+cmake --preset windows-x64-native-media
+cmake --build --preset windows-x64-native-media --parallel
+ctest --test-dir build-windows-x64-native-media --output-on-failure
+python -B packaging/windows/stage_desktop.py stage --build-dir build-windows-x64-native-media --stage-dir build-windows-x64-native-media/staged
+```
+
+The normal desktop build records the vcpkg DLL hashes. The staging script
+walks the PE import graph and copies its transitive runtime DLLs and vcpkg
+notices. The manifest requests the FFmpeg libraries without the CLI or
+GPL/nonfree features. The pinned port may include built-in codecs. The
+runtime backend copies packets without opening an encoder.
+
+## VM smoke tests
+
+Use a Windows 11 x64 VM with a standard user account. Test the staged desktop
+in a directory with spaces and repeat the smoke test after installing setup.
+Run from the staged or installed directory in PowerShell.
+
+```powershell
+.\cdm.exe doctor
+.\cdm-gui.exe --ipc-version | Write-Output
+.\cdm.exe gui
+.\cdm.exe daemon status
+.\cdm.exe cli list
+.\cdm.exe update status
+```
+
+Compare the IPC version to [the daemon protocol](../../docs/ipc.md). The GUI
+should start one daemon. An installed setup should report `msi` as the
+installation source, and `update apply` should give manual upgrade instructions.
+
+Serve a test file from a separate PowerShell with Python installed.
+
+```powershell
+$origin = New-Item -ItemType Directory (Join-Path $env:TEMP "cdm-origin-$([guid]::NewGuid())")
+[IO.File]::WriteAllBytes((Join-Path $origin.FullName 'hello.bin'), [byte[]](0..255))
+python -m http.server 8765 --bind 127.0.0.1 --directory $origin.FullName
+```
+
+Download `http://127.0.0.1:8765/hello.bin` and compare its hash to the source
+with `Get-FileHash`. Check Reveal in file manager, tray actions with the GUI
+closed, tray recovery after Explorer restarts, and notification suppression.
+Enable and disable login startup with `cdm.exe daemon enable` and
+`cdm.exe daemon disable`, signing out and back in after each change.
+Check the installer and dashboard at normal and high DPI.
+
+### Browser matrix
+
+In clean Chrome, Chromium, Edge, and Firefox profiles, follow the
+[staged browser registration instructions](../../docs/browser-integration.md#register-a-staged-build-or-a-separate-extension-copy).
+For Chrome, Edge, and Firefox, repeat with the installed extension and host
+registration from setup. Record the browser and extension versions, extension
+ID, native host manifest and executable, and registry view. Use
+`reg query <key> /ve /reg:32` and `/reg:64` to inspect the registrations.
+
+Use loopback fixtures to check capture, confirmation, dismissal, and progress
+for direct files and supported [media](../../docs/media.md). Confirm that
+acceptance creates one daemon job and dismissal returns control to the browser.
+Check offer expiry, host disconnect, readiness timeout, and missing or
+mismatched GUI in a copied stage. Verify installed host registrations are
+removed on uninstall.
+
+### Qualify the signed candidate
+
+Use a clean Windows 11 x64 VM snapshot with two standard accounts and no
+developer tools or extra runtime dependencies. Match the setup SHA-256,
+publisher, and timestamp to the candidate record before disconnecting the
+external network. Keep the verified setup intact. Use distinct Burn and MSI
+logs for each install attempt.
+
+```powershell
+$setup = (Resolve-Path .\cdm-*-windows-x86_64-setup.exe).Path
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
+    Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, UBR
+Get-FileHash -LiteralPath $setup -Algorithm SHA256
+Get-AuthenticodeSignature -LiteralPath $setup |
+    Format-List Status, SignerCertificate, TimeStamperCertificate
+Start-Process -FilePath $setup -ArgumentList '/log', "`"$env:TEMP\cdm-clean-install.log`"" -Wait
+```
+
+| Case | Evidence |
+| --- | --- |
+| Offline install | Install without elevation. Check one Installed Apps entry, CLI/GUI startup, login opt-in off, and a recoverable offline `update check` error. |
+| Running upgrade and resume | Leave a ranged transfer active on the older version. Exercise Retry and Cancel with a busy GUI or native host. After upgrading, compare queue IDs, completed hashes, HTTP ranges, login, settings, and browser registrations. |
+| RC ordering and downgrade | Verify RC-to-stable ordering and that an older setup cannot replace the newer version in place. Record package versions and fixture hashes. |
+| Rollback | Check cancellation with a busy GUI. On a disposable snapshot, deny writes to the older install's `browser` directory to attempt a later failure with the exact candidate. Restore the ACL and verify files and integrations against the pre-upgrade record. Use the separate rollback fixture for deterministic failure after file writes. |
+| Uninstall and second account | Check cancellation, default state retention, optional state removal, and preservation of completed downloads. Verify unrelated Run/native messaging values and the other user's installation survive. |
+| Missing and modified payload | On a clean snapshot, verify separate truncated and modified setup copies fail without installing anything. Record their hashes and recheck the original. |
+| PATH opt-in and cleanup | Check unchecked and checked installs, persistence during upgrade, and cleanup on clearing the choice or uninstalling. |
+| Staged and installed desktop | Run the smoke tests and browser matrix. Verify repair or upgrade leaves the daemon from a separate staged installation running. |
+| Windows power actions | In a disposable VM, use `powercfg /a` and verify Sleep and Shutdown after the queue drains. Record power events, daemon logs, and queue/file state after waking or restarting. |
+
+Build the deterministic rollback fixture from the newer staged desktop in the
+x64 developer shell with the pinned WiX tools.
+
+```powershell
+$version = python -B scripts/version.py get product
+$msiVersion = python -B scripts/version.py windows-msi
+python -B tests/build_windows_rollback_fixture.py "$packageBuild\stage" "$packageBuild\rollback" --product-version $version --numeric-version $msiVersion
+```
+
+Archive the [Windows desktop tests](#clean-desktop-build-and-tests) and Linux
+CTest and Rust results from the candidate workflow or its exact commit.
+Record evidence for each passed check in the unpacked candidate directory.
+
+```powershell
+$candidate = Get-Content .\candidate.json -Raw | ConvertFrom-Json
+$checks = [ordered]@{}
+@(
+    'offline_install', 'running_upgrade_resume', 'rc_to_stable_and_downgrade',
+    'rollback', 'uninstall_and_second_account', 'missing_and_modified_payload',
+    'path_opt_in_and_cleanup',
+    'windows_ctest_rust_protocol', 'staged_desktop', 'installed_desktop_login_tray',
+    'browser_staged_and_installed', 'linux_full_ctest_and_rust', 'windows_sleep_and_shutdown'
+) | ForEach-Object { $checks[$_] = @{ result = 'pending'; evidence = '' } }
+[ordered]@{
+    version = $candidate.version
+    msi_version = $candidate.msi_version
+    commit = $candidate.commit
+    sha256 = $candidate.sha256
+    tester = ''
+    windows_build = ''
+    linux_environment = ''
+    checks = $checks
+} | ConvertTo-Json -Depth 5 | Set-Content .\qualification.json
+```
+
+Keep the completed record alongside the logs and supply it with the candidate
+run ID during [publication](#release-signing-and-publication).

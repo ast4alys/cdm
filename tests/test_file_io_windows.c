@@ -25,9 +25,17 @@ typedef struct {
   char marker;
 } Write;
 
-static DWORD WINAPI write_marker(void *context) {
-  Write *write = context;
-  return file_pwrite(write->handle, &write->marker, 1, write->offset) != 0;
+static DWORD WINAPI write_marker(void *arg) {
+  Write *write = arg;
+  HANDLE event = file_write_event_create();
+  if (!event)
+    return 1;
+  bool ok = file_pwrite_with_event(write->handle, &write->marker, 1,
+                                   write->offset, event) == 0 &&
+            file_pwrite_with_event(write->handle, &write->marker, 1,
+                                   write->offset + 1, event) == 0;
+  file_write_event_close(event);
+  return ok ? 0 : 1;
 }
 
 static bool read_marker(FILE *file, uint64_t offset, char marker) {
@@ -243,6 +251,13 @@ int main(void) {
   CHECK(!file_path_exists(invalid_path));
   CHECK(file_preallocate(invalid_path, INT64_MAX) == -1);
   CHECK(!file_path_exists(invalid_path));
+  CHECK(file_preallocate(invalid_path, 0) == 0);
+  output = file_open_rw(invalid_path);
+  CHECK(output != INVALID_FILE_HANDLE);
+  CHECK(file_handle_preallocate(output, 1024 * 1024));
+  CHECK(file_handle_allocated_size(output) >= 1024 * 1024);
+  CHECK(file_get_size(invalid_path) == 1024 * 1024);
+  file_close(output);
   output = file_open_rw(path);
   CHECK(output != INVALID_FILE_HANDLE);
   Write writes[] = {{output, boundary - 1, 'A'}, {output, boundary + 7, 'B'}};
@@ -255,6 +270,7 @@ int main(void) {
     DWORD exit_code;
     CHECK(GetExitCodeThread(threads[i], &exit_code) && exit_code == 0);
   }
+  CHECK(file_handle_flush(output));
   CHECK(file_pwrite(output, "X", 1, (uint64_t)INT64_MAX) == -1);
   CHECK(file_pwrite(output, "X", (size_t)MAXDWORD + 1, 0) == -1);
   file_close(output);
@@ -262,7 +278,18 @@ int main(void) {
   CHECK(file_preallocate(path, 0) == -2);
   reader = file_fopen(path, "rb");
   CHECK(reader && read_marker(reader, boundary - 1, 'A') &&
-        read_marker(reader, boundary + 7, 'B') && read_marker(reader, 7, 0));
+        read_marker(reader, boundary, 'A') && read_marker(reader, boundary + 7, 'B') &&
+        read_marker(reader, boundary + 8, 'B') && read_marker(reader, 7, 0));
+  fclose(reader);
+  reader = NULL;
+  output = file_open_rw(path);
+  CHECK(output != INVALID_FILE_HANDLE && file_handle_resize(output, 0));
+  CHECK(file_handle_preallocate(output, 1024 * 1024));
+  CHECK(file_handle_allocated_size(output) >= 1024 * 1024);
+  attributes = GetFileAttributesW(file);
+  CHECK(attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_SPARSE_FILE));
+  file_close(output);
+  output = INVALID_FILE_HANDLE;
   CHECK(test_destination_policy(root) == 0);
 
 cleanup:

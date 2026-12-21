@@ -4,8 +4,10 @@
 #ifndef PERSISTENCE_DB_H
 #define PERSISTENCE_DB_H
 
+#include "../engine/segmenter.h"
 #include "../core/download_record.h"
 #include "../core/queue_manager.h"
+#include "../platform/file_io.h"
 #include "../platform/ipc_socket.h" // for IpcDownloadDetails
 #include "../platform/media_storage.h"
 
@@ -118,13 +120,32 @@ int db_update_site_error(uint32_t id, const char *redacted_error);
 int db_update_media_output(uint32_t id, const char *path, uint64_t size);
 int db_update_resolved_destination(uint32_t id, const char *dest_path);
 bool db_destination_exists(const char *dest_path);
+int db_set_http_output(uint32_t id, int state);
 int db_update_status(uint32_t id, const char *status);
+#ifndef _WIN32
+int db_set_posix_output(uint32_t id, const FileIdentity *identity);
+/* Returns 1 for a saved identity, 0 for a legacy reservation, or -1 on error. */
+int db_get_posix_output(uint32_t id, FileIdentity *identity);
+#endif
 int db_update_total_size(uint32_t id, uint64_t total_size);
 /* One SQL statement; failure leaves all metadata unchanged. */
 int db_refresh_download(uint32_t id, const char *url, uint64_t total_size,
                          const char *etag, const char *last_modified);
+int db_update_http_validators(uint32_t id, const char *etag,
+                              const char *last_modified, bool strong_last_modified);
+bool db_http_has_strong_date(uint32_t id);
 int db_update_validators(uint32_t id, const char *etag,
                          const char *last_modified);
+
+/* Replace durable coverage atomically. Load coalesces legacy chunk prefixes
+ * and returns 1 if coverage exceeds the representation or output length.
+ * The caller owns the returned interval array. */
+#define DB_HTTP_FINGERPRINT_SIZE 65
+int db_save_intervals(uint32_t id, const ByteInterval *intervals, size_t count,
+                      const char *fingerprint);
+int db_load_http_fingerprint(uint32_t id, char out[DB_HTTP_FINGERPRINT_SIZE]);
+int db_load_intervals(uint32_t id, uint64_t total, uint64_t on_disk,
+                      ByteInterval **out, size_t *count);
 
 /* Chunk persistence for resume support. */
 

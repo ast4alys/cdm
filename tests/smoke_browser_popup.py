@@ -115,7 +115,12 @@ def main(cdm: str, gui: str) -> None:
 
             def do_HEAD(self):
                 time.sleep(0.5)
-                self.send_error(404)
+                try:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             do_GET = do_HEAD
 

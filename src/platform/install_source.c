@@ -370,7 +370,7 @@ const char *cdm_install_source_update_command(CdmInstallSource source) {
   case CDM_INSTALL_SOURCE_MSI:
 #ifdef _WIN32
     return "download and run the newer Windows x64 setup.exe from "
-           "https://github.com/opu-hossain/cdm/releases";
+           "https://github.com/ast4alys/cdm/releases";
 #endif
   case CDM_INSTALL_SOURCE_WINGET:
     return "winget upgrade --id OpuHossain.cdm";

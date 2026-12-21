@@ -1,13 +1,16 @@
 # Browser integration
 
-cdm offers HTTP(S) browser downloads to a native host and the Rust GPUI
-confirmation window. Chromium uses `downloads.onDeterminingFilename` for early
+cdm hands HTTP(S) browser downloads to its daemon through a native messaging
+host. Detected media is listed in the extension toolbar popup. Selecting a
+file or stream opens the Rust GPUI confirmation window.
+Chromium uses `downloads.onDeterminingFilename` for early
 interception, with `onCreated` as fallback; Firefox uses `onCreated`. Filters and
 per-site Ask/Always/Never policy are evaluated before cancellation. Cancellation
 starts before cookie/header lookup; an accepted offer is erased from browser
 history, while a rejected/failed offer is restored exactly once. Partial files
-created before cancellation are not guaranteed to be deleted. Link/page
-**Download with cdm** menu choices never cancel browser downloads.
+created before cancellation are not guaranteed to be deleted.
+**Download link with cdm** and **Download page with cdm** menu choices never
+cancel browser downloads.
 
 URL-only offers are the default. In the toolbar popup, enable browser-session
 capture per origin to grant optional cookie permission. Cookie, User-Agent, Referer, Origin, and Accept capture is bounded
@@ -93,7 +96,7 @@ that browser's cdm registration. Run removal with the same config directory
 used for installation. If the registry value points elsewhere, cdm leaves it
 in place and reports a conflict.
 
-See the [Windows browser matrix](windows-testing.md#browser-matrix) for the
+See the [Windows browser matrix](../packaging/windows/README.md#browser-matrix) for the
 remaining real-browser qualification. The Brave, Opera, and Vivaldi flags
 are available on Linux.
 
@@ -118,7 +121,7 @@ are available on Linux.
    2 MiB. Click **Dismiss test** and dismiss the offer. Check that the browser
    downloads that file and CDM adds no second job. To check native messaging
    independently of automatic capture, right-click either link and choose
-   **Download with cdm**.
+   **Download link with cdm**.
 4. If the offer never opens, check the extension's background or service-worker
    console. Use the registry table above with `org.cdm.browser.windows` as the
    final key name. Its default value should point to the native messaging
@@ -134,8 +137,8 @@ are available on Linux.
    and choose **Load unpacked**. Select the installed
    `share/cdm/browser/chromium` directory (`/usr/share/cdm/browser/chromium`
    for distro packages or `/usr/local/share/cdm/browser/chromium` for a
-   default source install). The source tree's `browser/chromium` directory
-   also works for development.
+   default source install). For development, load the generated
+   `build/browser/chromium` directory.
 3. Copy the 32-character extension ID shown by the browser. Register the host:
 
    ```sh
@@ -157,8 +160,8 @@ extension and its ID changes, run the install command again with the new ID.
 The Firefox MV3 extension uses the fixed Gecko ID `browser@cdm.local`. For
 development, open `about:debugging#/runtime/this-firefox`, choose **Load
 Temporary Add-on**, and select the installed
-`share/cdm/browser/firefox/manifest.json` file (or the source-tree copy). Then
-register its host:
+`share/cdm/browser/firefox/manifest.json` file or the generated
+`build/browser/firefox/manifest.json`. Then register its host:
 
 ```sh
 cdm browser install --firefox --id browser@cdm.local
@@ -178,6 +181,22 @@ temporary add-on, remove it and load its installed `manifest.json` again in
 `about:debugging`. If a download stays in the browser without a cdm badge or
 popup, inspect the extension's background/service-worker console first: a
 startup error can prevent the download listener from registering.
+
+## Build the extensions for development
+
+From the repository root, configure CMake and build the browser bundle target.
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=OFF
+cmake --build build --target browser_extension_bundle
+```
+
+Use `build/browser/chromium` for Chromium and `build/browser/firefox` for Firefox.
+The same build writes `cdm-chromium.zip` and `cdm-firefox.zip` in `build/browser`.
+Edit shared scripts, pages, and styles in `browser/shared/`. The source folders
+`browser/chromium/` and `browser/firefox/` supply the manifests, browser-specific
+READMEs, and Chromium's service worker. After making a change, rebuild the
+target and reload the extension in the browser.
 
 ## Install Edge, Brave, Opera, or Vivaldi on Linux
 
@@ -211,45 +230,42 @@ unverified for the four added flags in this environment.
 
 ## Toolbar, handshake, and progress
 
-The action opens a toolbar popup with current-tab media and supported track
-choices, and per-site automation/session/Authorization controls. Downloads
-themselves are managed in cdm; the popup does not list the daemon queue or DB
-history. Badge count and single-download percentage update from daemon events.
-Options remains available for global filters and a list of recently detected media.
+The action opens a toolbar popup with current-tab media, supported track
+choices, and per-site automation, session, and Authorization controls. Use
+Options for global interception filters. Manage the queue and download
+history in cdm. The toolbar badge updates from daemon events.
 
-On connection the extension sends native `{type:"hello",protocol:1,...}`. The
-host responds with host/daemon versions and capability names. Hello-capable
-clients use one persistent v2 progress socket and a v20 offer-event
-subscription, with reconnect reconciliation; legacy clients retain the old
-polling behavior. Offer state and progress arrive as events, so no queue is
-duplicated in browser storage.
+On connection the extension sends native `{type:"hello",protocol:1,...}`.
+The host responds with host and daemon versions and capability names.
+Hello-capable clients use one persistent v2 progress socket and a v20
+offer-event subscription with reconnect reconciliation. Legacy clients retain
+their polling behavior.
+
+On Windows and stacking Linux desktops such as GNOME, KDE Plasma, and XFCE,
+the download offer uses a compact, content-fitting layout with client-side
+resizing disabled. Tiling window managers such as Hyprland, Sway, and i3
+manage the offer as a normal tiled window. On Linux, GPUI Fast 0.1.20 does
+not advertise fixed-size hints on Wayland or X11, so the compositor or
+window manager controls the outer window bounds.
 
 ## Detect and download media
 
-Media detection is active by default on HTTP(S) pages that the browser lets
-the extension access, including embedded HTTP(S) players. Start playback and
-open the toolbar popup or use **Download this video** when it appears on the
-player. A single choice opens CDM directly. When several choices are available,
-select one from the player menu. On YouTube, use **Download with cdm** and
-choose a quality. Confirm the
-filename and folder in CDM. The choices stay available if you cancel the offer.
-CDM uses the player title when available. For embedded Dailymotion videos
-whose catalog cannot be read, the menu can offer resolutions observed during
-playback. FFmpeg combines separate video and audio streams into the suggested MP4.
+Media detection is active by default on permitted HTTP(S) pages, including
+embedded HTTP(S) players. Start playback and open the extension toolbar
+popup. Its media list is the only place the extension offers detected media.
+Select a direct file, stream, or available quality to review its filename and
+folder in cdm. The choices remain available after you cancel a confirmation.
 
-CDM detects direct audio and video using response types, filenames, and the
-source the player loaded. It also detects HLS and DASH manifests requested by
-web players, including players whose video element uses a Blob URL. Playable
-HLS and DASH variants depend on the native engines. See [media.md](media.md)
-for supported stream formats and optional ffmpeg muxing. DRM-protected
-playback, unsupported live streams, and browser-only Blob/data media with no
-transferable HTTP(S) source are outside this workflow.
+CDM observes response metadata for direct audio and video and detects HLS and
+DASH manifests, including those used by players with a Blob URL. Play a public
+YouTube video to see available qualities. If a quality needs fresh playback
+authorization, keep the video playing and refresh the media list. Supported
+layouts and remuxing are described in [Media downloads](media.md).
 
 Chromium and Firefox require HTTP(S) host access to observe playback requests,
-including requests to a separate CDN. The browser can prompt for this access
-on installation or upgrade. Cookie and Authorization sharing continue to
-require their existing opt-ins. Recent candidate URLs and metadata may be held
-in extension-only browser session memory so they survive background suspension.
+including requests to a separate CDN. Cookie and Authorization sharing
+require their existing opt-ins. Recent candidate URLs and metadata can be held
+in extension-only session memory across background suspension.
 
 ## Automatic interception settings
 
@@ -317,10 +333,8 @@ installation never edits a browser profile automatically.
 - **Host not found or access denied:** rerun `cdm browser install` with the
   correct browser flag and ID. Restart the browser after registering the host.
 - **Popup cannot open:** cdm needs a graphical desktop session and a matching
-  `cdm-gui` beside `cdm_native_host`, on `PATH`, or set through `CDM_GUI_BINARY`. Wayland/Hyprland
-  should treat the offer as a normal resizable utility window; float it with a
-  window rule if desired. Run the daemon
-  and browser as the same user and check
+  `cdm-gui` beside `cdm_native_host`, on `PATH`, or set through
+  `CDM_GUI_BINARY`. Run the daemon and browser as the same user and check
   `~/.local/state/cdm/daemon.log`, `native-host.log`, and
   `gui.log` for IPC or download errors.
 - **Browser still has a partial file:** the browser may start writing before
@@ -333,20 +347,7 @@ installation never edits a browser profile automatically.
   restarts. Reload it through `about:debugging` or install a signed package.
 
 Required permissions are `downloads`, `nativeMessaging`, `activeTab`,
-`contextMenus`, `storage`, `scripting`, `webRequest`, and HTTP(S) host access.
+`contextMenus`, `storage`, `scripting`, `webRequest`, `webNavigation`, and
+HTTP(S) host access.
 Optional `cookies` is requested by the site-specific user gesture. Extension
 context enablement and correlated headers are held in memory.
-
-## Phase 3 verification status
-
-On 2026-12-03, the Debug suite passes 51/51 targets, including Node
-extension/options tests, native-host JSON/context tests, local HTTP/IPC refresh
-tests, and isolated registration tests for all seven flags. The staged
-native-host binary also passes its protocol smoke. Chrome/Chromium and Firefox
-are the release browser targets; Edge, Brave, Opera, and Vivaldi registration
-flags are shipped but their extension smoke is deferred by user decision.
-Installed-browser visual/handshake smoke for Chromium and Firefox
-remains a manual release acceptance check: load each extension, register its
-host, verify confirmation and progress, test consent on/off,
-filters/exclusions and explicit menu bypass, and verify refresh success/failure
-against a local HTTP fixture.

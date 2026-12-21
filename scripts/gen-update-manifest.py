@@ -26,7 +26,7 @@ import version as version_service  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA = ROOT / "packaging/update-manifest.schema.json"
-DEFAULT_REPO = "https://github.com/opu-hossain/cdm"
+DEFAULT_REPO = "https://github.com/ast4alys/cdm"
 
 OS_NAMES = {
     "linux": "linux",

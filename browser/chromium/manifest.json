@@ -3,15 +3,10 @@
   "name": "Core Download Manager",
   "description": "Offer browser downloads to cdm.",
   "version": "0.5.1.2",
-  "permissions": ["downloads", "nativeMessaging", "activeTab", "contextMenus", "storage", "scripting", "webRequest"],
+  "permissions": ["downloads", "nativeMessaging", "activeTab", "contextMenus", "storage", "scripting", "webRequest", "webNavigation"],
   "options_ui": {"page": "options.html", "open_in_tab": true},
   "optional_permissions": ["cookies"],
   "host_permissions": ["http://*/*", "https://*/*"],
-  "content_scripts": [{
-    "matches": ["http://*/*", "https://*/*"],
-    "js": ["media_overlay.js"],
-    "all_frames": true
-  }],
   "background": {"service_worker": "service_worker.js"},
   "action": {"default_title": "Core Download Manager", "default_popup": "popup.html"}
 }

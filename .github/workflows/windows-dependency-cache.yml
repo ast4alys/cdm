@@ -1,0 +1,54 @@
+name: Windows dependency cache
+
+# Release tags can restore caches written on the default branch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-dependency-cache.yml
+      - .github/actions/windows-vcpkg/**
+      - CMakePresets.json
+      - packaging/windows/enter-build-shell.ps1
+      - packaging/windows/triplets/**
+      - packaging/windows/vcpkg.json
+  schedule:
+    - cron: '17 5 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-dependency-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13.5'
+      - uses: ./.github/actions/windows-vcpkg
+        id: vcpkg
+        with:
+          cache-mode: readwrite
+      - name: Install Windows packaging dependencies
+        if: steps.vcpkg.outputs.archives-hit != 'true'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./packaging/windows/enter-build-shell.ps1
+          $env:VCPKG_ROOT = $env:CDM_VCPKG_ROOT
+          cmake --preset windows-x64-package -DDOWNLOADMGR_BUILD_RUST_GUI=OFF
+      - name: Save Windows vcpkg packages
+        if: steps.vcpkg.outputs.archives-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/cdm-vcpkg-archives
+          key: ${{ steps.vcpkg.outputs.archives-key }}

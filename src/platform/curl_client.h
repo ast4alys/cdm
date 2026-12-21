@@ -16,6 +16,8 @@ extern "C" {
 
 /* Types. */
 
+typedef struct CurlHeadCache CurlHeadCache;
+
 typedef struct {
   const char *cookie;
   const char *referrer;
@@ -25,12 +27,16 @@ typedef struct {
   const char *auth_password;
   const char *user_agent;
   bool sensitive; // redact request URL in diagnostics
+  bool compact_range; // Write a single strict remote range starting at local offset zero.
   uint64_t required_range_total; // Require an exact Content-Range if nonzero.
+  CurlHeadCache *head_cache; // Optional download-owned HEAD rejection cache.
+  const char *stream_origin; // Apply the strict anonymous stream policy.
 } RequestContext;
 
 typedef struct {
   uint64_t total_size; // 0 = unknown
   bool supports_ranges;
+  bool strong_last_modified; // established by the streaming HTTP probe
   char content_disposition[512]; // Empty if no usable header was received.
   char etag[256]; // Raw ETag value, including quotes or W/ prefix.
   char last_modified[128]; // Raw Last-Modified date.
@@ -38,6 +44,13 @@ typedef struct {
 } FileInfo;
 
 /* Functions. */
+
+CurlHeadCache *curl_head_cache_create(void);
+void curl_head_cache_retain(CurlHeadCache *cache);
+void curl_head_cache_release(CurlHeadCache *cache);
+
+/* Capture safe validators from a complete HTTP header line. */
+void curl_client_read_validators(FileInfo *info, const char *data, size_t length);
 
 /**
  * Probe file metadata with HEAD, falling back to a one-byte range GET.

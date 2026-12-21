@@ -190,12 +190,12 @@ impl OfferModel {
         }
         if !progress.dest_path.is_empty() {
             self.destination = progress.dest_path.clone();
-            self.filename = progress
-                .dest_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&self.filename)
-                .to_string();
+            if let Some(filename) = Path::new(&progress.dest_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+            {
+                self.filename = filename.to_string();
+            }
         }
         if progress.status.eq_ignore_ascii_case("CANCELED")
             || (progress.status.eq_ignore_ascii_case("DONE") && !self.is_done())

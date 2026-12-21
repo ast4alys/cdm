@@ -6,13 +6,11 @@
 #include "../core/queue_manager.h"
 #include "../core/scheduler.h"
 #include "../persistence/db.h"
-#include "../platform/bandwidth.h"
 #include "../platform/file_io.h"
 #include "../platform/ipc_socket.h"
 #include "../platform/install_source.h"
 #include "../platform/paths.h"
 #include "../platform/thread.h"
-#include "../platform/spawn.h"
 #include "../platform/tray.h"
 #include "../update/service.h"
 #include "../utils/config.h"
@@ -412,11 +410,6 @@ int run_daemon(void) {
 #endif
 
   config_init(NULL);
-  DownloadManagerConfig media_config;
-  config_get(&media_config);
-  spawn_media_tools_init_with_path(media_config.ffmpeg_path_configured
-                                      ? media_config.ffmpeg_path : NULL);
-
   if (g_daemon_log_migrated)
     LOG_INFO("Migrated daemon log from %s to %s", g_old_daemon_log_path,
              g_daemon_log_path);
@@ -503,7 +496,6 @@ int run_daemon(void) {
     int64_t next_tick = dm_monotonic_ms() + 200;
     scheduler_tick();
     scheduler_report_progress();
-    bandwidth_tick();
     int64_t remaining = next_tick - dm_monotonic_ms();
     do {
       ipc_server_poll(remaining > 0 ? (int)remaining : 0);

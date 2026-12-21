@@ -2,62 +2,80 @@
 
 ## Supported versions
 
-cdm supports the current minor line and the one immediately before it. Fixes
-land on the current line first and are backported when the older line is still
-within its support window. The update feed publishes the same boundary as
-`min_supported`; clients older than that value are told to install manually.
+The current minor line receives security and feature fixes. The previous minor
+line in the same major receives security and critical correctness fixes.
+A new major starts a fresh support window.
 
 | Version line | Security fixes | Feature fixes |
 | --- | --- | --- |
-| `0.3.x` (current) | Yes | Yes |
-| `0.2.x` (previous) | Yes | No |
-| `0.1.x` and older | No | No |
+| `0.5.x` (current) | Yes | Yes |
+| `0.4.x` (previous) | Yes | No |
+| `0.3.x` and older | No | No |
 
-The table tracks the current checkout; `python3 scripts/version.py get
-min_supported` is the authoritative value for a release and the generated
-update manifest is authoritative once published. The full deprecation rules
-are in [docs/deprecation-policy.md](docs/deprecation-policy.md).
+The release tooling maintains this table. Run
+`python3 scripts/version.py get min_supported` to see the update feed's lower
+bound for the checkout. Clients below the published bound receive manual
+installation instructions. See the [deprecation policy](docs/deprecation-policy.md).
 
 ## Report a vulnerability
 
-Please email **opuhossain@tutamail.com** privately with a description of the
-issue, reproduction steps, affected version or commit, and potential impact.
-This is the public maintainer address listed in `packaging/arch/PKGBUILD`. Do
-not put exploit details in a public issue before maintainers have had a chance
-to assess the report.
-
-If the repository's GitHub Security page offers **Report a vulnerability**, you
-may use that private reporting form instead. Its availability depends on a
-repository setting; this policy does not assume it is enabled.
+Email the maintainer privately at [opuhossain@tutamail.com](mailto:opuhossain@tutamail.com)
+or use **Report a vulnerability** on the [GitHub Security page](https://github.com/ast4alys/cdm/security)
+when the form is available. Include the affected version or commit, operating
+system, installation method, reproduction steps, impact, and any requested
+credit. Keep report details private until coordinated disclosure.
 
 ## Response process
 
-Maintainers aim to:
+Maintainers aim to acknowledge reports within **3 business days** and complete
+an initial assessment within **10 business days**. Record the report,
+reproduction details, affected builds, and requested credit in a private GitHub
+Security Advisory draft. Redirect reports outside security scope to the issue
+tracker without copying private details.
 
-1. Acknowledge a report within **3 business days**.
-2. Complete an initial severity assessment within **10 business days**.
-3. Ship a fix for critical or high-severity issues within **30 days**, and for
-   other issues in the next scheduled patch release.
-4. Coordinate public disclosure with the reporter, normally within **90 days**
-   of the acknowledgement. A shorter embargo is used when exploitation is
-   active; a longer one only by agreement with the reporter.
+### Triage and severity
 
-A report that is not a security issue is redirected to the normal issue tracker
-without public details. A report about a third-party dependency is handled with
-Dependabot and the upstream project, with an advisory when cdm users must act.
+Use CVSS 3.1 and the impact on cdm users to assess severity.
 
-The detailed triage, embargo, advisory, and release steps are in
-[docs/security-response.md](docs/security-response.md). Signing-key and release
-tag procedures are in [docs/key-rotation.md](docs/key-rotation.md).
+| Severity | Examples | Fix target |
+| --- | --- | --- |
+| Critical | Remote code execution in the daemon or native host, or update signature bypass | 7 days |
+| High | Privilege boundary escape, writes outside the download root, or credential disclosure | 30 days |
+| Medium | Daemon denial of service, weakened transport policy, or sensitive log output | Next patch release |
+| Low | A hardening gap with a realistic precondition | Next minor release |
+
+Develop the fix privately, add a regression test, and run the C, Rust, and
+Python suites. For updater or packaging fixes, also run the relevant loopback
+update tests. Use the feed's `kill_switch` to limit exposure when the updater
+itself is affected and keep existing assets available. Advance `min_supported`
+when older updaters must stop using the affected path.
+
+For dependency issues, coordinate with upstream and review the relevant
+Dependabot update or a focused Cargo bump. Check the upstream changelog and
+advisory, run the locked Rust tests and lint checks, and run the C suite if
+the change affects the daemon or shared tooling. Review vendored C updates
+manually and update the license notices with the sources.
+
+### Disclosure
+
+Coordinate public disclosure with the reporter, normally within **90 days**
+of acknowledgement. Active exploitation may shorten the embargo. Agree with
+the reporter before extending it.
+
+Publish the fixed version before or alongside the GitHub Security Advisory, and
+include the affected and fixed versions, upgrade instructions, release tag,
+and requested credit. Request a CVE when downstream packagers are affected.
+Announce the fix in the release notes and relevant package channels.
+Use the [release checklist](docs/RELEASE_CHECKLIST.md) to verify publication.
+
+Record the incident timeline, root cause, detection gaps, and follow-up work in
+the advisory or a private post-mortem. For a signing-key incident, follow the
+[key rotation runbook](docs/key-rotation.md) before the next release.
 
 ## Scope
 
-The current source and package configuration target Linux. Windows and macOS are
-not yet supported. Include the exact cdm version, operating system, and package
-or build method in a report when relevant.
-
-In scope includes the daemon, CLI, browser popup, native messaging host, Rust
-desktop client, update checker/download/apply path, packaging scripts, and the
-release workflow. Reports that require a compromised maintainer account, a
-malicious local administrator, or physical access to an unlocked machine are
-generally out of scope.
+Reports may cover the Linux releases and Windows 11 x64 release candidates,
+including the daemon, CLI, Rust desktop client, browser extensions and native
+host, updater, packaging, and release workflow. Reports requiring a compromised
+maintainer account, malicious local administrator, or physical access to an
+unlocked machine are generally outside scope.

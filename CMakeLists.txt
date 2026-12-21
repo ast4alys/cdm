@@ -107,6 +107,9 @@ add_library(cdm_vendor STATIC
 target_include_directories(cdm_vendor PUBLIC src/vendor)
 
 include(cmake/ClientAssets.cmake)
+if(WIN32 OR NOT DOWNLOADMGR_FOUNDATION_ONLY)
+    include(cmake/MediaMuxer.cmake)
+endif()
 
 # Windows shares the foundation dependencies and fixtures with its lifecycle build.
 if(WIN32 OR DOWNLOADMGR_FOUNDATION_ONLY)
@@ -186,6 +189,7 @@ target_link_libraries(cdm_sqlite INTERFACE ${SQLite3_LIBRARIES})
 set(PLATFORM_SOURCES
     src/platform/bandwidth.c
     src/platform/curl_client.c
+    src/platform/curl_stream.c
     src/platform/daemon_autostart.c
     src/platform/diskspace.c
     src/platform/file_io.c
@@ -231,6 +235,8 @@ set(UTILS_SOURCES
 set(ENGINE_SOURCES
     src/engine/dash.c
     src/engine/engine_runner.c
+    src/engine/http_download.c
+    src/engine/http_fairness.c
     src/engine/hls.c
     src/engine/youtube_sabr.c
     src/engine/youtube_download.c
@@ -271,6 +277,8 @@ add_library(downloadmgr_core STATIC
     ${PERSISTENCE_SOURCES}
     ${UPDATE_SOURCES}
 )
+target_sources(downloadmgr_core PRIVATE src/engine/media_remux.c)
+target_link_libraries(downloadmgr_core PRIVATE cdm_native_muxer)
 downloadmgr_enable_warnings(downloadmgr_core)
 downloadmgr_enable_sanitizer(downloadmgr_core)
 
@@ -361,6 +369,7 @@ target_link_libraries(cdm_native_host PRIVATE downloadmgr_core)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
+    cdm_add_muxer_test()
     add_executable(test_hls tests/test_hls.c)
     add_executable(test_dash tests/test_dash.c)
     downloadmgr_enable_warnings(test_dash)
@@ -373,7 +382,17 @@ if(BUILD_TESTING)
     add_test(NAME test_hls COMMAND test_hls)
     find_package(Python3 COMPONENTS Interpreter)
     if(UNIX AND NOT WIN32 AND Python3_Interpreter_FOUND)
-        add_executable(hls_download_driver tests/hls_download_driver.c)
+        add_executable(stream_fetch_driver tests/stream_fetch_driver.c
+                       src/platform/curl_stream.c)
+        target_compile_definitions(stream_fetch_driver PRIVATE CDM_STREAM_FETCH_FIXTURE=1)
+        downloadmgr_enable_warnings(stream_fetch_driver)
+        downloadmgr_enable_sanitizer(stream_fetch_driver)
+        target_link_libraries(stream_fetch_driver PRIVATE downloadmgr_core)
+        add_test(NAME test_stream_fetch COMMAND ${Python3_EXECUTABLE} -B
+                 ${CMAKE_SOURCE_DIR}/tests/test_stream_fetch.py
+                 $<TARGET_FILE:stream_fetch_driver>)
+        set_tests_properties(test_stream_fetch PROPERTIES SKIP_RETURN_CODE 77)
+        add_executable(hls_download_driver tests/hls_download_driver.c tests/worker_pool_fixture.c)
         downloadmgr_enable_warnings(hls_download_driver)
         downloadmgr_enable_sanitizer(hls_download_driver)
         target_link_libraries(hls_download_driver PRIVATE downloadmgr_core)
@@ -383,6 +402,9 @@ if(BUILD_TESTING)
         add_test(NAME test_hls_download COMMAND ${Python3_EXECUTABLE} -B
                  ${CMAKE_SOURCE_DIR}/tests/test_hls_download.py
                  $<TARGET_FILE:hls_download_driver>)
+        add_test(NAME test_hls_transport_retry COMMAND ${Python3_EXECUTABLE} -B
+                 ${CMAKE_SOURCE_DIR}/tests/test_hls_download.py
+                 $<TARGET_FILE:hls_download_driver> retry)
     endif()
 endif()
 
@@ -417,7 +439,7 @@ set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Core Download Manager")
 set(CPACK_PACKAGE_DESCRIPTION
     "Core Download Manager (cdm) is a segmented download manager with a Rust/GPUI desktop client, a CLI, a resident daemon, and optional Chromium/Firefox browser integration.")
 set(CPACK_PACKAGE_CONTACT "Core Download Manager maintainers")
-set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/opu-hossain/cdm")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/ast4alys/cdm")
 
 # Version service: scripts/version.py is the only reader of .release.toml.
 # It generates the C header used by `cdm --version` and `cdm doctor`.
@@ -513,7 +535,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i[3-6]86|x86)$")
 else()
     set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${CMAKE_SYSTEM_PROCESSOR}")
 endif()
-set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/opu-hossain/cdm")
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/ast4alys/cdm")
 set(CPACK_DEBIAN_PACKAGE_DESCRIPTION "${CPACK_PACKAGE_DESCRIPTION}")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
     "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/conffiles"

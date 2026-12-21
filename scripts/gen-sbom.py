@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REPO_URL = "https://github.com/opu-hossain/cdm"
+REPO_URL = "https://github.com/ast4alys/cdm"
 SPEC_VERSION = "1.5"
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 SEMVER_RE = re.compile(
@@ -138,7 +138,7 @@ def build_sbom(
             },
             "component": {
                 "type": "application",
-                "bom-ref": f"pkg:github/opu-hossain/cdm@{version}",
+                "bom-ref": f"pkg:github/ast4alys/cdm@{version}",
                 "name": "cdm",
                 "version": version,
                 "licenses": [{"license": {"id": "MIT"}}],

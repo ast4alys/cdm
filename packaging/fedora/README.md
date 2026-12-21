@@ -1,37 +1,15 @@
-# Fedora / COPR
+# Fedora COPR
 
-`cdm.spec` builds cdm, `cdm-gui`, and the browser native host from the tagged
-source tarball. `build-srpm.sh` produces the source RPM that COPR consumes.
-
-## One-time COPR setup
+Enable the project's COPR repository and install on Fedora:
 
 ```sh
-sudo dnf install copr-cli rpm-build
-copr-cli create cdm --chroot fedora-45-x86_64 --chroot fedora-45-aarch64
+sudo dnf copr enable ast4alys/cdm && sudo dnf install cdm
 ```
 
-Add an API token to `~/.config/copr` (see `man copr-cli`).
-For an existing project, enable the Fedora 45 chroots in COPR project settings.
+COPR Auto-rebuild uses the GitHub webhook to build the tagged source from
+`packaging/fedora/cdm.spec`. GitHub Actions validates the spec. Configure the
+webhook for release tags using the [release checklist](../../docs/RELEASE_CHECKLIST.md#distribution-channels).
 
-## Build a release
-
-```sh
-srpm="$(./packaging/fedora/build-srpm.sh)"
-copr-cli build cdm "$srpm"
-```
-
-COPR can also build directly from the repository:
-
-```sh
-copr-cli buildscm cdm \
-  --clone-url https://github.com/opu-hossain/cdm.git \
-  --commit v0.3.1-rc1 \
-  --spec packaging/fedora/cdm.spec
-```
-
-The release workflow can submit the build automatically when the
-`COPR_API_TOKEN` and `COPR_LOGIN` secrets and the `CDM_COPR_PROJECT` repository
-variable are set.
-
-The spec installs `/usr/share/cdm/install-source` with the value `rpm`, so the
-daemon reports package-manager ownership and refuses in-app replacement.
+You can also submit the release spec URL in the COPR web UI or submit a local
+source RPM produced by `packaging/fedora/build-srpm.sh`. Check the build and
+enabled chroots in COPR before verifying installation and upgrades on Fedora.

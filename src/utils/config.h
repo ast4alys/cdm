@@ -63,8 +63,6 @@ typedef struct {
   char ui_theme[8]; // [ui] system|light|dark; default system
   char scanner_command[1024]; // [security], empty disables scanning
   char scanner_args[2048]; // [security], optional arguments; may be sensitive
-  char ffmpeg_path[4096]; // [tools], empty uses PATH at daemon startup
-  bool ffmpeg_path_configured; // true for a nonempty or invalid override
   char log_level[16];      // [log] error|warn|info|debug|off
   char log_categories[1024]; // [log] "engine=debug,ipc=warn"
   char log_format[8];      // [log] text|json

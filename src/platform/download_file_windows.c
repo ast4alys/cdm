@@ -608,6 +608,30 @@ static bool rename_child(HANDLE file, HANDLE directory, const wchar_t *name,
   return rename_child_with_policy(file, directory, name, length, false);
 }
 
+int file_download_move_owned(const char *from, const char *to,
+                             const FileIdentity *identity) {
+  DownloadPath source = {0}, destination = {0};
+  int result = -1;
+  if (identity && open_download_path(&source, from) &&
+      open_download_path(&destination, to)) {
+    FileIdentity parent;
+    HANDLE directory = parent_handle(&destination);
+    if (read_identity(parent_handle(&source), &parent) &&
+        same_identity(directory, &parent)) {
+      HANDLE file = open_output(&source, DELETE, 0, FILE_OPEN,
+                                FILE_SYNCHRONOUS_IO_NONALERT, identity);
+      if (file != INVALID_HANDLE_VALUE) {
+        result = rename_child(file, directory, destination.leaf,
+                              wcslen(destination.leaf)) ? 0 : -1;
+        close_file(file);
+      }
+    }
+  }
+  close_path(&destination);
+  close_path(&source);
+  return result;
+}
+
 static bool move_to_quarantine(HANDLE file, HANDLE directory, const DownloadPath *path,
                                char *out, size_t out_size) {
   /* NTFS limits each component to 255 UTF-16 code units. */
@@ -823,7 +847,17 @@ FILE *file_download_read_owned(const char *target, const FileIdentity *identity,
   close_path(&path);
   return read_stream(handle, size);
 }
-int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offset) {
+HANDLE file_write_event_create(void) {
+  return CreateEventW(NULL, TRUE, FALSE, NULL);
+}
+
+void file_write_event_close(HANDLE event) {
+  if (event)
+    close_file(event);
+}
+
+int file_pwrite_with_event(FileHandle file, const void *buffer, size_t size,
+                           uint64_t offset, HANDLE event) {
   if (offset > INT64_MAX || size > MAXDWORD || size > (uint64_t)INT64_MAX - offset) {
     SetLastError(ERROR_ARITHMETIC_OVERFLOW);
     return -1;
@@ -834,22 +868,44 @@ int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offse
     return -1;
   }
 #endif
-  OVERLAPPED operation = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
-  operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-  if (!operation.hEvent)
+  const unsigned char *bytes = buffer;
+  while (size) {
+    if (!event || !ResetEvent(event))
+      return -1;
+    OVERLAPPED operation = {
+        .Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32), .hEvent = event};
+    DWORD written = 0;
+    BOOL ok = WriteFile(file->handle, bytes, (DWORD)size, &written, &operation);
+    if (!ok && GetLastError() == ERROR_IO_PENDING)
+      ok = GetOverlappedResult(file->handle, &operation, &written, TRUE);
+    if (!ok)
+      return -1;
+    if (!written) {
+      SetLastError(ERROR_WRITE_FAULT);
+      return -1;
+    }
+    bytes += written;
+    offset += written;
+    size -= written;
+  }
+  return 0;
+}
+
+int file_pwrite(FileHandle file, const void *buffer, size_t size, uint64_t offset) {
+  HANDLE event = file_write_event_create();
+  if (!event)
     return -1;
-  DWORD written = 0;
-  BOOL ok = WriteFile(file->handle, buffer, (DWORD)size, &written, &operation);
-  if (!ok && GetLastError() == ERROR_IO_PENDING)
-    ok = GetOverlappedResult(file->handle, &operation, &written, TRUE);
-  if (ok && written != size)
-    SetLastError(ERROR_WRITE_FAULT);
-  close_file(operation.hEvent);
-  return ok && written == size ? 0 : -1;
+  int result = file_pwrite_with_event(file, buffer, size, offset, event);
+  file_write_event_close(event);
+  return result;
 }
 
 bool file_download_flush(FileHandle file) {
   return FlushFileBuffers(file->handle) != 0;
+}
+
+bool file_handle_flush(FileHandle file) {
+  return file_download_flush(file);
 }
 
 bool file_download_handle_size(FileHandle file, uint64_t *size) {
@@ -865,7 +921,70 @@ bool file_handle_size(FileHandle file, uint64_t *size) {
 }
 
 bool file_handle_resize(FileHandle file, uint64_t size) {
-  return media_stage_resize(file, size);
+  if (size > INT64_MAX) {
+    SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+    return false;
+  }
+  FILE_END_OF_FILE_INFO end = {.EndOfFile.QuadPart = (LONGLONG)size};
+  return SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end, sizeof(end)) != 0;
+}
+
+static bool set_sparse_overlapped(FileHandle file, bool sparse) {
+  OVERLAPPED operation = {.hEvent = file_write_event_create()};
+  if (!operation.hEvent)
+    return false;
+  FILE_SET_SPARSE_BUFFER setting = {.SetSparse = sparse};
+  DWORD transferred;
+  BOOL ok = DeviceIoControl(file->handle, FSCTL_SET_SPARSE, &setting,
+                            sizeof(setting), NULL, 0, &transferred, &operation);
+  if (!ok && GetLastError() == ERROR_IO_PENDING)
+    ok = GetOverlappedResult(file->handle, &operation, &transferred, TRUE);
+  file_write_event_close(operation.hEvent);
+  return ok != 0;
+}
+
+bool file_handle_preallocate(FileHandle file, uint64_t size) {
+  if (!size)
+    return true;
+  if (size > INT64_MAX) {
+    SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+    return false;
+  }
+#ifdef CDM_ENABLE_TEST_FAILPOINTS
+  if (getenv("CDM_TEST_DISK_FULL_ALLOCATE")) {
+    SetLastError(ERROR_DISK_FULL);
+    return false;
+  }
+#endif
+  uint64_t existing;
+  if (!file_handle_size(file, &existing))
+    return false;
+  if (existing >= size)
+    return true;
+  FILE_BASIC_INFO attributes;
+  if (existing == 0) {
+    if (!GetFileInformationByHandleEx(file->handle, FileBasicInfo, &attributes,
+                                      sizeof(attributes)))
+      return false;
+    if ((attributes.FileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
+        !set_sparse_overlapped(file, false))
+      return false;
+  }
+  FILE_ALLOCATION_INFO allocation = {.AllocationSize.QuadPart = (LONGLONG)size};
+  if (!SetFileInformationByHandle(file->handle, FileAllocationInfo, &allocation,
+                                  sizeof(allocation))) {
+    DWORD error = GetLastError();
+    if (error != ERROR_INVALID_FUNCTION && error != ERROR_NOT_SUPPORTED)
+      return false;
+  }
+  return file_handle_resize(file, size);
+}
+
+uint64_t file_handle_allocated_size(FileHandle file) {
+  FILE_STANDARD_INFO info;
+  return GetFileInformationByHandleEx(file->handle, FileStandardInfo, &info,
+                                      sizeof(info)) && info.AllocationSize.QuadPart > 0
+             ? (uint64_t)info.AllocationSize.QuadPart : 0;
 }
 
 bool file_download_disk_full(void) {
@@ -898,6 +1017,18 @@ bool file_download_size_owned(const char *target, const FileIdentity *identity,
 
 bool file_download_size(const char *target, uint64_t *size) {
   return file_download_size_owned(target, NULL, size);
+}
+
+int file_download_owned_status(const char *path, const FileIdentity *identity,
+                               uint64_t *size) {
+  uint64_t length;
+  if (file_download_size_owned(path, identity, &length)) {
+    if (size)
+      *size = length;
+    return 1;
+  }
+  DWORD error = GetLastError();
+  return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 0 : -1;
 }
 
 uint64_t file_get_size(const char *path) {
@@ -1186,25 +1317,7 @@ bool media_stage_resize(FileHandle file, uint64_t size) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return false;
   }
-  /* set_length issues a synchronous sparse-file IOCTL. Use an event when
-   * resizing an overlapped writer so sparse allocation finishes first. */
-  if (size) {
-    OVERLAPPED operation = {0};
-    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!operation.hEvent)
-      return false;
-    DWORD transferred;
-    BOOL sparse = DeviceIoControl(file->handle, FSCTL_SET_SPARSE, NULL, 0,
-                                   NULL, 0, &transferred, &operation);
-    if (!sparse && GetLastError() == ERROR_IO_PENDING)
-      sparse = GetOverlappedResult(file->handle, &operation, &transferred, TRUE);
-    close_file(operation.hEvent);
-    if (!sparse)
-      return false;
-  }
-  FILE_END_OF_FILE_INFO end = {.EndOfFile.QuadPart = (LONGLONG)size};
-  return SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end,
-                                    sizeof(end)) != 0;
+  return (!size || set_sparse_overlapped(file, true)) && file_handle_resize(file, size);
 }
 
 int media_stage_remove_owned(MediaStage *stage, const char *name,

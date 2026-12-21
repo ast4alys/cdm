@@ -7,6 +7,7 @@
 //! back into the model.
 
 mod actions;
+mod bandwidth;
 mod commands;
 mod dialogs;
 mod forms;

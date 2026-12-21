@@ -56,27 +56,6 @@ int spawn_daemon_detached(const char *exe_path);
 /** Launch a browser offer in the Rust GPUI client, or the legacy C fallback. */
 int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id);
 
-/* Cache the ffmpeg executable path once, before daemon workers start. */
-void spawn_media_tools_init(void);
-/* NULL discovers FFmpeg on PATH. An explicit value must be an absolute
- * executable path. Pass an empty string to mark invalid configuration. */
-void spawn_media_tools_init_with_path(const char *configured_path);
-bool spawn_ffmpeg_available(void);
-#define SPAWN_FFMPEG_CLEANUP_FAILED (-3)
-/* Fixed argv, local input/output only.
- * 0 success, -2 interrupted, -1 spawn failure, positive exit/timeout status.
- * Windows returns SPAWN_FFMPEG_CLEANUP_FAILED if tree exit is unconfirmed. */
-int spawn_ffmpeg_remux(const char *input, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause,
-                       int timeout_sec);
-
-int spawn_ffmpeg_merge(const char *video, const char *audio, const char *output,
-                       const _Atomic bool *cancel, const _Atomic bool *pause, int timeout_sec);
-/* Copy video and encode WebM/Opus audio as AAC for a compatible MP4. */
-int spawn_ffmpeg_merge_opus(const char *video, const char *audio, const char *output,
-                            const _Atomic bool *cancel, const _Atomic bool *pause,
-                            int timeout_sec);
-
 /* No shell. scanner_args supports quotes/backslashes; file_path is last argv.
  * 0 clean, positive child exit (124 timeout), -1 launch/parse error,
  * -2 cancel or pause. */

@@ -66,7 +66,7 @@ def row(database, job):
         ).fetchone()
 
 
-def run(executable, ffmpeg, scanner, root, proxy):
+def run(executable, scanner, root, proxy):
     env = isolated_environment(root)
     for key in tuple(env):
         if key.lower().endswith("_proxy"):
@@ -76,7 +76,7 @@ def run(executable, ffmpeg, scanner, root, proxy):
     output.mkdir()
     config = Path(env["CDM_CONFIG_HOME"]) / "config.toml"
     config.parent.mkdir()
-    config.write_text(f"[tools]\nffmpeg_path = '{ffmpeg}'\n[retry]\nmax_attempts = 0\n",
+    config.write_text("[retry]\nmax_attempts = 0\n",
                       encoding="utf-8")
     database = Path(env["CDM_DATA_HOME"]) / "downloads.db"
     dest = output / "vidéo.mp4"
@@ -118,7 +118,7 @@ def run(executable, ffmpeg, scanner, root, proxy):
         assert set(proxy.requests) == {"fixture.googlevideo.com:443"}
         assert sorted(p.name for p in output.iterdir()) == [dest.name]
         assert dest.stat().st_size == 0
-        assert not (root / "argv.txt").exists() and not scanner_marker.exists()
+        assert not scanner_marker.exists()
         archive = root / "downloads.json"
         export_archive(executable, env, archive, "--include-history")
         with closing(sqlite3.connect(database)) as db:
@@ -136,14 +136,14 @@ def run(executable, ffmpeg, scanner, root, proxy):
 
 
 def main():
-    executable, ffmpeg, scanner = (Path(arg).resolve() for arg in sys.argv[1:])
+    executable, scanner = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="cdm youtube 测 ", dir=executable.parent) as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), DenyingProxy) as proxy:
             proxy.requests = []
             worker = threading.Thread(target=proxy.serve_forever, daemon=True)
             worker.start()
             try:
-                run(executable, ffmpeg, scanner, Path(tmp), proxy)
+                run(executable, scanner, Path(tmp), proxy)
             finally:
                 proxy.shutdown()
                 worker.join()

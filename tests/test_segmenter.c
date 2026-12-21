@@ -66,3 +66,42 @@ Test(choose_worker_count, thresholds) {
   cr_assert_eq(choose_worker_count(100 * 1024 * 1024, 99), 16);
   cr_assert_eq(choose_worker_count(100 * 1024 * 1024, 0), 1);
 }
+
+Test(segmenter, bisects_only_when_both_halves_fit) {
+  ByteInterval tail;
+  ByteInterval active = {.start = 100, .end = 1048676};
+  cr_assert(segmenter_split(&active, &tail));
+  cr_assert_eq(active.end, 524388);
+  cr_assert_eq(tail.start, 524388);
+  cr_assert_eq(tail.end, 1048676);
+  active = (ByteInterval){100, 524387};
+  cr_assert(!segmenter_split(&active, &tail));
+  active.end++;
+  cr_assert(segmenter_split(&active, &tail));
+  cr_assert_eq(tail.start, 262244);
+}
+
+Test(segmenter, reserves_only_bytes_before_stolen_boundary) {
+  ByteInterval active = {.start = 99, .end = 105};
+  uint64_t offset = 0;
+  cr_assert_eq(segmenter_reserve(&active, 16, &offset), 6);
+  cr_assert_eq(offset, 99);
+  cr_assert_eq(active.start, 105);
+  cr_assert_eq(segmenter_reserve(&active, 16, &offset), 0);
+}
+
+Test(segmenter, split_score_favors_the_slowest_remaining_work) {
+  const uint64_t mib = 1024 * 1024;
+  uint64_t larger_fast = segmenter_split_score(8 * mib, 32 * mib, 50);
+  uint64_t smaller_slow = segmenter_split_score(2 * mib, mib / 2, 50);
+  cr_assert_eq(larger_fast, 250);
+  cr_assert_eq(smaller_slow, 4000);
+  cr_assert_gt(smaller_slow, larger_fast);
+}
+
+Test(segmenter, a_split_must_pay_for_the_extra_request) {
+  const uint64_t mib = 1024 * 1024;
+  cr_assert_eq(segmenter_split_score(mib / 2, 32 * mib, 50), 0);
+  cr_assert_eq(segmenter_split_score(mib / 2 - 1, mib, 1), 0);
+  cr_assert_gt(segmenter_split_score(mib / 2, mib, 100), 0);
+}

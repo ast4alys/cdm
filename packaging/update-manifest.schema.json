@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/opu-hossain/cdm/raw/main/packaging/update-manifest.schema.json",
+  "$id": "https://github.com/ast4alys/cdm/raw/main/packaging/update-manifest.schema.json",
   "title": "cdm update manifest",
   "description": "Static release feed consumed by the cdm update checker.",
   "type": "object",

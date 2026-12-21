@@ -1,5 +1,6 @@
 """Loopback-only DASH dispatch, retained-track persistence and merge smoke."""
 import http.server
+import json
 from contextlib import closing
 import os
 from pathlib import Path
@@ -11,15 +12,21 @@ import tempfile
 import threading
 
 
-def main(driver, tool_fixture=None):
+def main(driver):
     bodies = {"/video.mp4": b"synthetic-video", "/audio.m4a": b"synthetic-audio"}
     bodies["/main.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><SegmentList><SegmentURL media="video.mp4"/></SegmentList></Representation></AdaptationSet><AdaptationSet contentType="audio"><Representation bandwidth="20"><SegmentList><SegmentURL media="audio.m4a"/></SegmentList></Representation></AdaptationSet></Period></MPD>"""
     bodies["/live.mpd"] = b"""<MPD type="dynamic"><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><SegmentList><SegmentURL media="video.mp4"/></SegmentList></Representation></AdaptationSet></Period></MPD>"""
     bodies["/denied.mpd"] = bodies["/main.mpd"]
+    bodies["/packed.mp4"] = b"xxINITabcdefghxx"
+    bodies["/packed.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><BaseURL>packed.mp4</BaseURL><SegmentList><Initialization range="2-5"/><SegmentURL mediaRange="6-9"/><SegmentURL mediaRange="10-13"/></SegmentList></Representation></AdaptationSet></Period></MPD>"""
+    bodies["/single-file.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><BaseURL>packed.mp4</BaseURL><SegmentBase indexRange="6-9"><Initialization range="0-5"/></SegmentBase></Representation></AdaptationSet></Period></MPD>"""
     counts = {}
+    requests = []
+    not_modified = []
     fail_audio = False
     class Handler(http.server.BaseHTTPRequestHandler):
         def serve(self, head):
+            requests.append((self.command, self.path, self.headers.get("Range")))
             if self.path not in bodies:
                 self.send_error(404)
                 return
@@ -32,7 +39,19 @@ def main(driver, tool_fixture=None):
             if not head:
                 counts[self.path] = counts.get(self.path, 0) + 1
             data = bodies[self.path]
-            self.send_response(200)
+            byte_range = self.headers.get("Range")
+            if not head and self.headers.get("If-None-Match") == '"fixture-v1"':
+                not_modified.append(self.path)
+                self.send_response(304)
+                self.end_headers()
+                return
+            if not head and self.path == "/packed.mp4" and byte_range:
+                start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                data = data[start:end + 1]
+            else:
+                self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("ETag", '"fixture-v1"')
             self.end_headers()
@@ -54,7 +73,6 @@ def main(driver, tool_fixture=None):
                 folder.mkdir(exist_ok=True)
                 env = os.environ.copy()
                 env["PATH"] = path
-                env["CDM_FIXTURE_MODE"] = "partial"
                 env["DOWNLOADMGR_ROOT"] = str(root)
                 result = subprocess.run([driver, f"http://127.0.0.1:{server.server_port}{manifest}", str(folder / "output.mp4"), str(folder / "db.sqlite"), str(config), control], env=env, cwd=folder, check=True, text=True, capture_output=True, timeout=30)
                 return int(result.stdout.split()[0]), result.stderr
@@ -65,6 +83,26 @@ def main(driver, tool_fixture=None):
                     row = db.execute("select dest_path, companion_path, total_size, status, media_kind from downloads").fetchone()
                 assert row[3:] == ("QUEUED", 2), row
                 return row
+            packed = root / "packed"
+            rc, error = attempt(packed, "/definitely/missing", manifest="/packed.mpd")
+            assert rc == 0, error
+            with closing(sqlite3.connect(packed / "db.sqlite")) as db:
+                published = db.execute("SELECT dest_path FROM downloads").fetchone()[0]
+            assert Path(published).read_bytes() == b"INITabcdefgh"
+
+            assert sorted(request for request in requests if request[1] == "/packed.mp4") == [
+                ("GET", "/packed.mp4", r) for r in ("bytes=10-13", "bytes=2-5", "bytes=6-9")]
+            requests.clear()
+
+            single = root / "single"
+            rc, error = attempt(single, "/definitely/missing", manifest="/single-file.mpd")
+            assert rc == 0, error
+            with closing(sqlite3.connect(single / "db.sqlite")) as db:
+                published = db.execute("SELECT dest_path FROM downloads").fetchone()[0]
+            assert Path(published).read_bytes() == bodies["/packed.mp4"]
+            assert [request for request in requests if request[1] == "/packed.mp4"] == [
+                ("GET", "/packed.mp4", None)]
+
             missing = root / "missing"
             rc, _ = attempt(root / "live", "/definitely/missing", manifest="/live.mpd")
             assert rc == -9, "dynamic DASH must fail without scheduler retries"
@@ -102,7 +140,7 @@ def main(driver, tool_fixture=None):
             assert counts["/video.mp4"] == before + 1
             fail_audio = False
             row = run(partial, "/definitely/missing")
-            assert counts["/video.mp4"] == before + 1, "resumed video redownloaded"
+            assert counts["/video.mp4"] == before + 2 and not_modified == ["/video.mp4"]
             assert Path(row[1]).read_bytes() == bodies["/audio.m4a"]
             for control in ("dash-pause", "dash-cancel"):
                 folder = root / control
@@ -123,38 +161,74 @@ def main(driver, tool_fixture=None):
             before = counts["/main.mpd"]
             rc, _ = attempt(context, "/definitely/missing")
             assert rc == -5 and counts["/main.mpd"] == before
-            tool = root / "tools"
-            tool.mkdir()
-            if os.name == "nt":
-                shutil.copyfile(tool_fixture, tool / "ffmpeg.exe")
-            else:
-                (tool / "ffmpeg").write_text("#!/bin/sh\nexit 7\n")
-                (tool / "ffmpeg").chmod(0o700)
-            row = run(root / "failed-tool", str(tool))
-            assert Path(row[0]).read_bytes() == bodies["/video.mp4"] and Path(row[1]).read_bytes() == bodies["/audio.m4a"]
-            assert not list((root / "failed-tool").glob(".cdm-media-*"))
-            ffmpeg = shutil.which("ffmpeg")
-            if ffmpeg:
-                v, a = root / "video.mp4", root / "audio.m4a"
-                subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=16x16:d=0.25", "-c:v", "mpeg4", str(v)], check=True, capture_output=True, timeout=10)
-                subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.25", "-c:a", "aac", str(a)], check=True, capture_output=True, timeout=10)
-                bodies["/video.mp4"], bodies["/audio.m4a"] = v.read_bytes(), a.read_bytes()
-                row = run(root / "merged", os.environ.get("PATH", ""))
-                assert row[1] == ""
-                assert Path(row[0]).read_bytes()[4:8] == b"ftyp"
-                assert row[2] == Path(row[0]).stat().st_size
-                ffprobe = shutil.which("ffprobe")
-                if ffprobe:
-                    streams = subprocess.check_output(
-                        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
-                         "-of", "csv=p=0", row[0]], text=True, timeout=10,
-                    ).splitlines()
-                    assert sorted(streams) == ["audio", "video"], streams
-                row = run(root / "real-tracks-no-tool", "/definitely/missing")
-                assert Path(row[0]).read_bytes() == v.read_bytes()
-                assert Path(row[1]).read_bytes() == a.read_bytes()
-            else:
-                print("SKIP real DASH merge: ffmpeg missing")
+            fixtures = Path(__file__).parent / "fixtures"
+            v, a = fixtures / "sabr" / "video.mp4", fixtures / "sabr" / "audio.m4a"
+            bodies["/video.mp4"], bodies["/audio.m4a"] = v.read_bytes(), a.read_bytes()
+            row = run(root / "merged", "/definitely/missing")
+            assert row[1] == ""
+            assert Path(row[0]).read_bytes()[4:8] == b"ftyp"
+            assert row[2] == Path(row[0]).stat().st_size
+            ffprobe = shutil.which("ffprobe")
+            if ffprobe:
+                streams = subprocess.check_output(
+                    [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
+                     "-of", "csv=p=0", row[0]], text=True, timeout=10,
+                ).splitlines()
+                assert sorted(streams) == ["audio", "video"], streams
+            vp9, opus = fixtures / "remux" / "video.webm", fixtures / "sabr" / "audio.webm"
+            bodies["/video.mp4"], bodies["/audio.m4a"] = vp9.read_bytes(), opus.read_bytes()
+            bodies["/main.mpd"] = bodies["/main.mpd"].replace(
+                b'contentType="video"', b'mimeType="video/webm"').replace(
+                b'contentType="audio"', b'mimeType="audio/webm"')
+            row = run(root / "native-webm", "/definitely/missing")
+            output = Path(row[0])
+            assert row[1] == "" and output.suffix == ".webm"
+            assert output.read_bytes().startswith(b"\x1a\x45\xdf\xa3")
+            if ffprobe:
+                codecs = subprocess.check_output([ffprobe, "-v", "error", "-show_entries",
+                    "stream=codec_name", "-of", "csv=p=0", row[0]], text=True, timeout=10)
+                assert sorted(codecs.splitlines()) == ["opus", "vp9"]
+            bodies["/captions.srt"] = b"1\n00:00:00,000 --> 00:00:00,200\nCaption fixture\n"
+            bodies["/main.mpd"] = bodies["/main.mpd"].replace(b"</Period>", b"""
+                <AdaptationSet mimeType="application/x-srt" lang="eng">
+                  <Representation bandwidth="1"><SegmentList>
+                    <SegmentURL media="captions.srt"/>
+                  </SegmentList></Representation>
+                </AdaptationSet></Period>""")
+            captions = root / "native-captions"
+            rc, error = attempt(captions, "/definitely/missing", "dash:s0")
+            assert rc == 0, error
+            with closing(sqlite3.connect(captions / "db.sqlite")) as db:
+                published = db.execute("SELECT dest_path FROM downloads").fetchone()[0]
+            assert Path(published).suffix == ".mkv"
+            if ffprobe:
+                streams = subprocess.check_output([ffprobe, "-v", "error", "-select_streams", "s",
+                    "-show_entries", "stream=codec_name:stream_tags=language",
+                    "-of", "csv=p=0", published], text=True, timeout=10)
+                assert streams.strip() == "subrip,eng"
+
+            bodies["/alternate.m4a"] = a.read_bytes()
+            bodies["/main.mpd"] = bodies["/main.mpd"].replace(b"</Period>", b"""
+                <AdaptationSet mimeType="audio/mp4" lang="jpn">
+                  <Representation bandwidth="1"><SegmentList>
+                    <SegmentURL media="alternate.m4a"/>
+                  </SegmentList></Representation>
+                </AdaptationSet></Period>""")
+            folder = root / "mixed-exact-renditions"
+            rc, error = attempt(folder, "/definitely/missing", "dash:v0.100|a1|s0")
+            assert rc == 0, error
+            with closing(sqlite3.connect(folder / "db.sqlite")) as db:
+                published = Path(db.execute("SELECT dest_path FROM downloads").fetchone()[0])
+            assert published.suffix == ".mkv" and published.read_bytes().startswith(b"\x1a\x45\xdf\xa3")
+            if ffprobe:
+                probe = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-show_streams",
+                    "-of", "json", str(published)], text=True, timeout=10))
+                streams = probe["streams"]
+                assert [(s["codec_type"], s["codec_name"]) for s in streams] == [
+                    ("video", "vp9"), ("audio", "aac"), ("subtitle", "subrip")], streams
+                assert streams[1].get("tags", {}).get("language") == "jpn", streams[1]
+                assert streams[2].get("tags", {}).get("language") == "eng", streams[2]
+
     finally:
         server.shutdown()
         server.server_close()

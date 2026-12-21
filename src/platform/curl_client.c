@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "curl_client.h"
+#include "curl_stream.h"
 #include "thread.h"
 
 #include "../utils/log.h"
@@ -13,6 +14,7 @@
 #include <string.h>
 #ifdef _WIN32
 #define strncasecmp _strnicmp
+#define strcasecmp _stricmp
 #define strtok_r strtok_s
 #else
 #include <strings.h>
@@ -51,6 +53,26 @@ static void copy_header_value(char *out, size_t capacity, const char *data,
   out[n] = '\0';
 }
 
+static void clear_unsafe_validator(char *value) {
+  for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+    if (*p < 32 || *p == 127) {
+      value[0] = '\0';
+      return;
+    }
+}
+
+void curl_client_read_validators(FileInfo *info, const char *data, size_t length) {
+  if (length > 5 && strncasecmp(data, "ETag:", 5) == 0) {
+    copy_header_value(info->etag, sizeof(info->etag), data, length, 5);
+    clear_unsafe_validator(info->etag);
+  }
+  if (length > 14 && strncasecmp(data, "Last-Modified:", 14) == 0) {
+    copy_header_value(info->last_modified, sizeof(info->last_modified), data,
+                      length, 14);
+    clear_unsafe_validator(info->last_modified);
+  }
+}
+
 static size_t probe_header_callback(void *data, size_t size, size_t nmemb,
                                     void *userdata) {
   ProbeState *state = userdata;
@@ -70,12 +92,7 @@ static size_t probe_header_callback(void *data, size_t size, size_t nmemb,
                       sizeof(state->info->content_disposition), data, total,
                       20);
   }
-  if (total > 5 && strncasecmp(data, "ETag:", 5) == 0)
-    copy_header_value(state->info->etag, sizeof(state->info->etag), data,
-                      total, 5);
-  if (total > 14 && strncasecmp(data, "Last-Modified:", 14) == 0)
-    copy_header_value(state->info->last_modified,
-                      sizeof(state->info->last_modified), data, total, 14);
+  curl_client_read_validators(state->info, data, total);
   if (total > 14 && strncasecmp(data, "Content-Range:", 14) == 0) {
     char value[96];
     size_t n = total - 14;
@@ -210,6 +227,103 @@ CURLcode curl_perform_interruptible(CURL *curl, const _Atomic bool *cancel,
   return result;
 }
 
+typedef struct RejectedHeadHost {
+  struct RejectedHeadHost *next;
+  char *name;
+} RejectedHeadHost;
+
+struct CurlHeadCache {
+  dm_mutex_t mutex;
+  _Atomic unsigned refs;
+  RejectedHeadHost *rejected;
+};
+
+CurlHeadCache *curl_head_cache_create(void) {
+  CurlHeadCache *cache = calloc(1, sizeof(*cache));
+  if (cache && dm_mutex_init(&cache->mutex) != 0) {
+    free(cache);
+    return NULL;
+  }
+  if (cache)
+    atomic_init(&cache->refs, 1);
+  return cache;
+}
+
+void curl_head_cache_retain(CurlHeadCache *cache) {
+  if (cache)
+    atomic_fetch_add(&cache->refs, 1);
+}
+
+void curl_head_cache_release(CurlHeadCache *cache) {
+  if (!cache || atomic_fetch_sub(&cache->refs, 1) != 1)
+    return;
+  while (cache->rejected) {
+    RejectedHeadHost *host = cache->rejected;
+    cache->rejected = host->next;
+    curl_free(host->name);
+    free(host);
+  }
+  dm_mutex_destroy(&cache->mutex);
+  free(cache);
+}
+
+static char *head_host(const char *url) {
+  CURLU *parsed = curl_url();
+  char *host = NULL;
+  if (parsed && url && curl_url_set(parsed, CURLUPART_URL, url, 0) == CURLUE_OK)
+    (void)curl_url_get(parsed, CURLUPART_HOST, &host, 0);
+  curl_url_cleanup(parsed);
+  return host;
+}
+
+static bool head_rejected(const CurlHeadCache *cache, const char *name) {
+  for (const RejectedHeadHost *host = cache->rejected; host; host = host->next)
+    if (strcasecmp(host->name, name) == 0)
+      return true;
+  return false;
+}
+
+/* Takes ownership of the hostname returned by the curl URL API. */
+static void remember_head_rejection(CurlHeadCache *cache, char *name) {
+  if (name && !head_rejected(cache, name)) {
+    RejectedHeadHost *host = malloc(sizeof(*host));
+    if (host) {
+      *host = (RejectedHeadHost){.next = cache->rejected, .name = name};
+      cache->rejected = host;
+      return;
+    }
+  }
+  curl_free(name);
+}
+
+typedef struct {
+  CURL *curl;
+  const CurlHeadCache *cache;
+  bool skipped;
+} HeadConnection;
+
+static char *effective_head_host(CURL *curl) {
+  char *effective = NULL;
+  if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective) != CURLE_OK)
+    return NULL;
+  return head_host(effective);
+}
+
+/* libcurl still owns redirection and authentication. Check each redirect
+ * target before it receives a HEAD, while the cache mutex is held. */
+static int check_head_host(void *userdata, char *peer, char *local,
+                           int peer_port, int local_port) {
+  (void)peer;
+  (void)local;
+  (void)peer_port;
+  (void)local_port;
+  HeadConnection *connection = userdata;
+  char *host = effective_head_host(connection->curl);
+  connection->skipped = host && head_rejected(connection->cache, host);
+  curl_free(host);
+  return connection->skipped ? CURL_PREREQFUNC_ABORT : CURL_PREREQFUNC_OK;
+}
+
 int curl_client_head(const char *url, const RequestContext *ctx, FileInfo *out) {
   return curl_client_head_interruptible(url, ctx, out, NULL, NULL);
 }
@@ -230,14 +344,15 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
 
   DownloadManagerConfig config;
   config_get(&config);
-  CURLcode proxy_result = curl_apply_proxy(curl, &config);
+  bool strict = ctx && ctx->stream_origin;
+  CURLcode proxy_result = strict ? CURLE_OK : curl_apply_proxy(curl, &config);
   if (proxy_result != CURLE_OK) {
     LOG_WARN("Could not configure proxy for probe: %s",
              curl_easy_strerror(proxy_result));
     curl_easy_cleanup(curl);
     return -1;
   }
-  CURLcode auth_result = curl_apply_basic_auth(curl, ctx);
+  CURLcode auth_result = strict ? CURLE_OK : curl_apply_basic_auth(curl, ctx);
   if (auth_result != CURLE_OK) {
     LOG_WARN("Could not configure authentication for probe: %s",
              curl_easy_strerror(auth_result));
@@ -260,7 +375,7 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
 
   struct curl_slist *headers = NULL;
-  if (ctx) {
+  if (ctx && !strict) {
     if (ctx->cookie && ctx->cookie[0])
       curl_easy_setopt(curl, CURLOPT_COOKIE, ctx->cookie);
     if (ctx->referrer && ctx->referrer[0])
@@ -270,22 +385,55 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
       curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
   }
 
-  CURLcode res = curl_perform_interruptible(curl, cancel, pause);
-
+  if (strict && !curl_stream_configure(curl, ctx->stream_origin, url)) {
+    curl_easy_cleanup(curl);
+    return -1;
+  }
+  CurlHeadCache *cache = ctx ? ctx->head_cache : NULL;
+  char *host = cache ? head_host(url) : NULL;
+  CURLcode res = CURLE_OK;
   long http_status = 0;
-  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+  bool success = false;
+  /* Serialize HEAD decisions within a download; range probes can run in parallel. */
+  if (cache)
+    dm_mutex_lock(&cache->mutex);
+  if (!host || !head_rejected(cache, host)) {
+    HeadConnection connection = {.curl = curl, .cache = cache};
+    if (cache && !strict) {
+      curl_easy_setopt(curl, CURLOPT_PREREQDATA, &connection);
+      curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, check_head_host);
+    }
+    res = curl_perform_interruptible(curl, cancel, pause);
+    if (cache && !strict) {
+      curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, NULL);
+      curl_easy_setopt(curl, CURLOPT_PREREQDATA, NULL);
+    }
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+    success = res == CURLE_OK && http_status >= 200 && http_status < 300;
+    if (cache && res == CURLE_HTTP_RETURNED_ERROR && http_status >= 400) {
+      char *rejected = effective_head_host(curl);
+      if (!rejected) {
+        rejected = host;
+        host = NULL;
+      }
+      remember_head_rejection(cache, rejected);
+    }
+    if (connection.skipped)
+      res = CURLE_OK; // Start the range probe from the original URL.
+    else if (!success && res != CURLE_OK && res != CURLE_ABORTED_BY_CALLBACK)
+      LOG_WARN("HEAD request failed for %s: %s", log_url, curl_easy_strerror(res));
+    else if (!success && res == CURLE_OK)
+      LOG_WARN("HEAD request returned HTTP %ld for %s", http_status, log_url);
+  }
+  if (cache)
+    dm_mutex_unlock(&cache->mutex);
+  curl_free(host);
 
-  bool success = res == CURLE_OK && http_status >= 200 && http_status < 300;
   if (success) {
     curl_off_t content_length = -1;
     curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,
                       &content_length);
     out->total_size = (content_length > 0) ? (uint64_t)content_length : 0;
-  } else if (res != CURLE_OK && res != CURLE_ABORTED_BY_CALLBACK) {
-    LOG_WARN("HEAD request failed for %s: %s", log_url,
-             curl_easy_strerror(res));
-  } else if (res == CURLE_OK) {
-    LOG_WARN("HEAD request returned HTTP %ld for %s", http_status, log_url);
   }
 
   if (!success && res != CURLE_ABORTED_BY_CALLBACK) {

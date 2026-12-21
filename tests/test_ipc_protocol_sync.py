@@ -46,6 +46,7 @@ def main() -> int:
     for c_name, rust_name, wire in (
         ("MSG_HELLO", "Hello", b"\0\0\0\0\x29\0\0\0"),
         ("MSG_SUBSCRIBE_V2", "SubscribeV2", b"\0\0\0\0\x22\0\0\0"),
+        ("MSG_BROWSER_CONFIRM_MEDIA_V1", "BrowserConfirmMediaV1", b"\0\0\0\0\x51\0\0\0"),
     ):
         c_type = re.search(rf"\b{c_name}\s*=\s*(\d+)", header)
         rust_type = re.search(rf"\b{rust_name}\s*=\s*(\d+)", client)

@@ -144,6 +144,7 @@ typedef enum {
 #define IPC_MAX_URL_LEN 2048
 #define IPC_MAX_PATH_LEN 1024
 #define IPC_MAX_FRAME_SIZE 32768
+#define IPC_MEDIA_COVER_BASE64_MAX 10924
 #define IPC_CATEGORY_MAX 256
 
 /* Offer metadata only; the legacy IpcBrowserOffer wire layout is unchanged. */

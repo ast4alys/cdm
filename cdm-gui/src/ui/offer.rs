@@ -21,8 +21,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, Bounds, Context, Entity, PathPromptOptions, Render, Subscription, TextOverflow, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, PathPromptOptions, Pixels, Render, Size, Subscription,
+    TextOverflow, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::ipc::browser::{
@@ -34,11 +34,18 @@ use crate::model::{
     TransferControl, UNKNOWN_ETA, default_download_folder, format_bytes, format_eta,
 };
 use crate::offer::{OfferModel, OfferPhase, track_choices};
+use crate::platform::FIT_BROWSER_OFFER_WINDOW;
 
 use super::forms::{input_widget, new_input, normalize, sync_input};
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const OFFER_WIDTH: f32 = 560.;
+const INITIAL_REVIEW_HEIGHT: f32 = 332.;
+
+fn initial_review_size() -> Size<Pixels> {
+    size(px(OFFER_WIDTH), px(INITIAL_REVIEW_HEIGHT))
+}
 
 struct OfferSession {
     client: IpcClient,
@@ -111,6 +118,7 @@ pub struct OfferView {
     stop: Arc<AtomicBool>,
     selects_dirty: bool,
     cancel_pending: bool,
+    requested_size: Rc<Cell<Size<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -240,6 +248,7 @@ impl OfferView {
             stop,
             selects_dirty: false,
             cancel_pending: false,
+            requested_size: Rc::new(Cell::new(initial_review_size())),
             _subscriptions: subscriptions,
         };
         view.start_sync(cx);
@@ -831,7 +840,7 @@ impl OfferView {
                     .text_color(cx.theme().info),
                 )
             })
-            .child(Label::new(self.model.filename.clone()))
+            .child(Label::new(self.model.filename.clone()).w_full())
             .when(!canceled, |this| {
                 this.child(
                     Label::new(amount)
@@ -850,6 +859,7 @@ impl OfferView {
             .child(
                 h_flex()
                     .gap_4()
+                    .flex_wrap()
                     .when(transferring, |this| {
                         this.child(
                             Label::new(format!("Speed · {}/s", format_bytes(speed)))
@@ -916,18 +926,57 @@ impl Render for OfferView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
-        div()
+        let content = if self.model.phase == OfferPhase::Review {
+            self.render_form(window, cx).into_any_element()
+        } else {
+            self.render_transfer(cx).into_any_element()
+        };
+        let surface = div()
             .id("offer-window")
             .size_full()
-            .p_4()
             .bg(background)
             .text_color(foreground)
-            .font_family(cx.theme().font_family.clone())
-            .child(if self.model.phase == OfferPhase::Review {
-                self.render_form(window, cx).into_any_element()
-            } else {
-                self.render_transfer(cx).into_any_element()
-            })
+            .font_family(cx.theme().font_family.clone());
+        if !FIT_BROWSER_OFFER_WINDOW {
+            return surface.p_4().child(content);
+        }
+
+        let requested_size = Rc::clone(&self.requested_size);
+        let measured_content = div()
+            .w_full()
+            .child(div().w_full().p_4().child(content))
+            .on_children_prepainted(move |children, window, cx| {
+                let initial_size = initial_review_size();
+                if !crate::platform::can_fit_browser_offer(
+                    window,
+                    initial_size,
+                    requested_size.get(),
+                ) {
+                    return;
+                }
+                let mut height = children[0].size.height.ceil();
+                if let Some(display) = window.display(cx) {
+                    // Leave room for the bottom frame when content needs to scroll.
+                    let available = display.visible_bounds().bottom() - window.bounds().origin.y;
+                    height = height.min((available - px(8.)).max(px(192.)).floor());
+                }
+                // A logical pixel tolerates the round trip through Windows DPI scaling.
+                if (height - window.viewport_size().height).abs() > px(1.) {
+                    let requested_size = Rc::clone(&requested_size);
+                    window.defer(cx, move |window, _| {
+                        if crate::platform::can_fit_browser_offer(
+                            window,
+                            initial_size,
+                            requested_size.get(),
+                        ) {
+                            let size = size(window.viewport_size().width, height);
+                            requested_size.set(size);
+                            window.resize(size);
+                        }
+                    });
+                }
+            });
+        surface.overflow_y_scroll().child(measured_content)
     }
 }
 
@@ -1025,7 +1074,12 @@ pub fn run(offer_id: u32) -> Result<(), String> {
             gpui_kit::init(cx);
             cx.set_text_rendering_mode(gpui_kit::TextRenderingMode::Grayscale);
             super::load_fonts(cx);
-            let bounds = Bounds::centered(None, size(px(560.), px(680.)), cx);
+            let initial_size = if FIT_BROWSER_OFFER_WINDOW {
+                initial_review_size()
+            } else {
+                size(px(OFFER_WIDTH), px(680.))
+            };
+            let bounds = Bounds::centered(None, initial_size, cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1033,8 +1087,8 @@ pub fn run(offer_id: u32) -> Result<(), String> {
                         title: Some("Download with cdm".into()),
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(480.), px(420.))),
-                    is_resizable: true,
+                    window_min_size: (!FIT_BROWSER_OFFER_WINDOW).then(|| size(px(480.), px(420.))),
+                    is_resizable: !FIT_BROWSER_OFFER_WINDOW,
                     focus: true,
                     show: true,
                     ..Default::default()
@@ -1133,6 +1187,69 @@ mod tests {
 
     fn draw(cx: &mut VisualTestContext) {
         cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn offer_height_follows_state_and_wrapped_text(cx: &mut TestAppContext) {
+        if !FIT_BROWSER_OFFER_WINDOW {
+            return;
+        }
+        let (view, cx) = add_window(cx);
+        cx.update(|_, cx| {
+            super::super::theme_bridge::apply(crate::theme::ThemeId::Light, false, cx);
+        });
+        view.update(cx, |view, cx| {
+            view.model.media_kind = BrowserMediaKind::Video;
+            view.model.context_flags = 0;
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(OFFER_WIDTH), px(INITIAL_REVIEW_HEIGHT)));
+        let draw_fitted = |cx: &mut VisualTestContext| {
+            draw(cx);
+            // The test backend records the requested size. Simulate the OS resize event.
+            let requested = cx.update(|window, _| window.bounds().size);
+            cx.simulate_resize(requested);
+            draw(cx);
+        };
+        draw_fitted(cx);
+        let review_height = cx.update(|window, _| {
+            let height = window.viewport_size().height;
+            let button_bottom = window.find("offer-download").bounds().bottom();
+            assert!((height - button_bottom - window.rem_size()).abs() <= px(1.));
+            height
+        });
+
+        cx.update(|window, cx| window.click("offer-download", cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.model.phase,
+                OfferPhase::Progress,
+                "{:?}",
+                view.model.error
+            );
+        });
+        draw_fitted(cx);
+        let progress_height = cx.update(|window, _| {
+            let height = window.viewport_size().height;
+            let button_bottom = window.find("offer-close").bounds().bottom();
+            assert!((height - button_bottom - window.rem_size()).abs() <= px(1.));
+            height
+        });
+        eprintln!("Offer client heights: review {review_height:?}, progress {progress_height:?}");
+        assert!(progress_height < review_height);
+
+        view.update(cx, |view, cx| {
+            view.model.filename = format!("{}.mp4", "unbroken".repeat(36));
+            view.model.error = Some("The download encountered an error. ".repeat(10));
+            cx.notify();
+        });
+        draw_fitted(cx);
+        cx.update(|window, _| {
+            let height = window.viewport_size().height;
+            let button_bottom = window.find("offer-close").bounds().bottom();
+            assert!(height >= progress_height + window.rem_size() * 4.);
+            assert!((height - button_bottom - window.rem_size()).abs() <= px(1.));
+        });
     }
 
     #[gpui_kit::test]

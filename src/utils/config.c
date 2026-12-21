@@ -71,8 +71,6 @@ static char g_ui_theme[8] = "system";
 /* Config reload writes and engine workers read under g_network_mutex. */
 static char g_scanner_command[1024];
 static char g_scanner_args[2048];
-static char g_ffmpeg_path[4096];
-static bool g_ffmpeg_path_configured;
 /* Logging settings are applied to the logger after the snapshot swap. */
 static char g_log_level[16] = CDM_CONFIG_LOG_LEVEL_DEFAULT;
 static char g_log_categories[1024] = CDM_CONFIG_LOG_CATEGORIES_DEFAULT;
@@ -199,6 +197,133 @@ static void read_u64(toml_datum_t tab, const char *key, uint64_t *out) {
   toml_datum_t d = toml_get(tab, key);
   if (d.type == TOML_INT64)
     *out = (uint64_t)d.u.int64;
+}
+
+/* KB/s and MB/s follow the 1024-based speed display in the GUI.
+ * Keep the TOML and Rust input implementations in sync through the shared
+ * tests/fixtures/speed_limits.txt cases. */
+static const struct {
+  const char *name;
+  uint64_t multiplier;
+} speed_units[] = {{"b/s", 1},
+                   {"kb/s", 1024},
+                   {"mb/s", 1024 * 1024},
+                   {"gb/s", 1024 * 1024 * 1024},
+                   {"kib/s", 1024},
+                   {"mib/s", 1024 * 1024},
+                   {"mbps", 1000000 / 8}};
+
+static bool speed_token_is(const char *start, const char *end,
+                           const char *lowercase) {
+  if ((size_t)(end - start) != strlen(lowercase))
+    return false;
+  while (start < end) {
+    char ch = *start++;
+    if (ch >= 'A' && ch <= 'Z')
+      ch += 'a' - 'A';
+    if (ch != *lowercase++)
+      return false;
+  }
+  return true;
+}
+
+static bool speed_space(char ch) {
+  return ch == ' ' || (ch >= '\t' && ch <= '\r');
+}
+
+static bool speed_digit(char ch) { return ch >= '0' && ch <= '9'; }
+
+static bool parse_speed_limit(const char *start, size_t length, uint64_t *out) {
+  const char *end = start + length;
+  const uint64_t cap = CDM_CONFIG_THROTTLE_MAX_SPEED_BYTES_PER_SEC_MAX;
+  while (start < end && speed_space(*start))
+    ++start;
+  while (end > start && speed_space(end[-1]))
+    --end;
+  if (speed_token_is(start, end, "unlimited")) {
+    *out = 0;
+    return true;
+  }
+
+  const char *cursor = start;
+  uint64_t whole = 0;
+  while (cursor < end && speed_digit(*cursor)) {
+    whole = whole * 10 + (unsigned)(*cursor++ - '0');
+    if (whole > cap)
+      return false;
+  }
+  bool has_whole = cursor > start;
+  const char *fraction = cursor;
+  const char *fraction_end = cursor;
+  if (cursor < end && *cursor == '.') {
+    fraction = ++cursor;
+    while (cursor < end && speed_digit(*cursor))
+      ++cursor;
+    fraction_end = cursor;
+    if (fraction == fraction_end)
+      return false;
+  } else if (!has_whole) {
+    return false;
+  }
+
+  while (cursor < end && speed_space(*cursor))
+    ++cursor;
+  uint64_t multiplier = 1; /* A unitless integer is a legacy byte rate. */
+  if (cursor == end) {
+    if (fraction != fraction_end)
+      return false;
+  } else {
+    multiplier = 0;
+    for (size_t i = 0; i < sizeof(speed_units) / sizeof(speed_units[0]); ++i)
+      if (speed_token_is(cursor, end, speed_units[i].name)) {
+        multiplier = speed_units[i].multiplier;
+        break;
+      }
+    if (multiplier == 0)
+      return false;
+  }
+
+  /* Multiply decimal digits from right to left. The carry is the whole-byte
+   * part of the fraction, and the discarded digits flag sub-byte precision. */
+  uint64_t carry = 0;
+  bool remainder = false;
+  while (fraction_end > fraction) {
+    uint64_t product = (unsigned)(*--fraction_end - '0') * multiplier + carry;
+    remainder |= product % 10 != 0;
+    carry = product / 10;
+  }
+  uint64_t bytes = whole * multiplier + carry;
+  if (bytes > cap || (remainder && (bytes == 0 || bytes == cap)))
+    return false;
+  *out = bytes;
+  return true;
+}
+
+static void format_speed_limit(uint64_t bytes, char *out, size_t size) {
+  static const char *const names[] = {"B/s", "KB/s", "MB/s", "GB/s"};
+  uint64_t scaled = bytes * 100;
+  if (bytes == 0) {
+    snprintf(out, size, "0");
+    return;
+  }
+  size_t unit = 0;
+  uint64_t amount = scaled;
+  uint64_t multiplier = 1024;
+  for (size_t i = 1; i < sizeof(names) / sizeof(names[0]) && bytes >= multiplier;
+       ++i, multiplier *= 1024) {
+    if (scaled % multiplier == 0) {
+      unit = i;
+      amount = scaled / multiplier;
+    }
+  }
+  unsigned long long whole = amount / 100;
+  unsigned fraction = (unsigned)(amount % 100);
+  if (fraction == 0)
+    snprintf(out, size, "%llu %s", whole, names[unit]);
+  else if (fraction % 10 == 0)
+    snprintf(out, size, "%llu.%u %s", whole, fraction / 10, names[unit]);
+  else
+    snprintf(out, size, "%llu.%02u %s", whole, fraction, names[unit]);
 }
 
 static void read_bool(toml_datum_t tab, const char *key, bool *out) {
@@ -362,8 +487,6 @@ static void apply_config(const char *path,
   copy_string(g_scanner_command, sizeof(g_scanner_command),
               config->scanner_command);
   copy_string(g_scanner_args, sizeof(g_scanner_args), config->scanner_args);
-  copy_string(g_ffmpeg_path, sizeof(g_ffmpeg_path), config->ffmpeg_path);
-  g_ffmpeg_path_configured = config->ffmpeg_path_configured;
   copy_string(g_log_level, sizeof(g_log_level), config->log_level);
   copy_string(g_log_categories, sizeof(g_log_categories),
               config->log_categories);
@@ -502,8 +625,21 @@ static ConfigReadResult config_read_file(const char *path,
   read_int(retry, "max_delay_sec", &loaded->retry_max_delay_sec);
 
   toml_datum_t throttle = toml_get(root, "throttle");
-  read_u64(throttle, "max_speed_bytes_per_sec",
-           &loaded->max_speed_bytes_per_sec);
+  toml_datum_t max_speed = toml_get(throttle, "max_speed");
+  if (max_speed.type == TOML_UNKNOWN) {
+    read_u64(throttle, "max_speed_bytes_per_sec",
+             &loaded->max_speed_bytes_per_sec);
+  } else if (max_speed.type != TOML_STRING ||
+             !parse_speed_limit(max_speed.u.str.ptr, (size_t)max_speed.u.str.len,
+                                &loaded->max_speed_bytes_per_sec)) {
+    if (error && error_size)
+      snprintf(error, error_size,
+               "throttle.max_speed must be a string with a valid speed from "
+               "1 B/s to %d B/s, or \"0\" for unlimited",
+               CDM_CONFIG_THROTTLE_MAX_SPEED_BYTES_PER_SEC_MAX);
+    toml_free(result);
+    return CONFIG_READ_INVALID;
+  }
 
   toml_datum_t actions = toml_get(root, "post_actions");
   read_bool(actions, "allow_shutdown", &loaded->allow_shutdown);
@@ -524,18 +660,6 @@ static ConfigReadResult config_read_file(const char *path,
               sizeof(loaded->scanner_command));
   read_string(security, "scanner_args", loaded->scanner_args,
               sizeof(loaded->scanner_args));
-
-  toml_datum_t tools = toml_get(root, "tools");
-  if (tools.type == TOML_TABLE) {
-    toml_datum_t ffmpeg = toml_get(tools, "ffmpeg_path");
-    loaded->ffmpeg_path_configured = ffmpeg.type != TOML_UNKNOWN &&
-        (ffmpeg.type != TOML_STRING || ffmpeg.u.str.len != 0);
-    if (ffmpeg.type == TOML_STRING &&
-        (size_t)ffmpeg.u.str.len < sizeof(loaded->ffmpeg_path) &&
-        strlen(ffmpeg.u.str.ptr) == (size_t)ffmpeg.u.str.len) {
-      copy_string(loaded->ffmpeg_path, sizeof(loaded->ffmpeg_path), ffmpeg.u.str.ptr);
-    }
-  }
 
   toml_datum_t timeouts = toml_get(root, "timeouts");
   read_int(timeouts, "connect_sec", &loaded->connect_timeout_sec);
@@ -881,8 +1005,6 @@ void config_get(DownloadManagerConfig *out) {
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
-  copy_string(out->ffmpeg_path, sizeof(out->ffmpeg_path), g_ffmpeg_path);
-  out->ffmpeg_path_configured = g_ffmpeg_path_configured;
   out->proxy_mode = g_proxy_mode;
   copy_string(out->proxy_url, sizeof(out->proxy_url), g_proxy_url);
   copy_string(out->proxy_username, sizeof(out->proxy_username),
@@ -939,8 +1061,6 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
   copy_string(out->scanner_command, sizeof(out->scanner_command),
               g_scanner_command);
   copy_string(out->scanner_args, sizeof(out->scanner_args), g_scanner_args);
-  copy_string(out->ffmpeg_path, sizeof(out->ffmpeg_path), g_ffmpeg_path);
-  out->ffmpeg_path_configured = g_ffmpeg_path_configured;
   out->proxy_mode = g_proxy_mode;
   copy_string(out->proxy_url, sizeof(out->proxy_url), g_proxy_url);
   copy_string(out->proxy_username, sizeof(out->proxy_username),
@@ -1229,8 +1349,20 @@ static bool persist_proxy_password(cJSON *known, ConfigWrite *write) {
 static bool write_config_document(FILE *file, void *context) {
   ConfigWrite *write = context;
   cJSON *known = config_json_object(write->config, true);
-  bool ok = known && persist_proxy_password(known, write);
+  if (!known)
+    return false;
+
+  cJSON *throttle = cJSON_GetObjectItemCaseSensitive(known, "throttle");
+  char max_speed[32];
+  format_speed_limit(write->config->max_speed_bytes_per_sec, max_speed,
+                     sizeof(max_speed));
+  cJSON_DeleteItemFromObjectCaseSensitive(throttle, "max_speed_bytes_per_sec");
+  bool ok = cJSON_AddStringToObject(throttle, "max_speed", max_speed) &&
+            persist_proxy_password(known, write);
   if (ok) {
+    cJSON_DeleteItemFromObjectCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(write->document, "throttle"),
+        "max_speed_bytes_per_sec");
     merge_known(write->document, known);
     ok = config_json_write_toml(file, write->document);
   }

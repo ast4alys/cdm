@@ -78,8 +78,8 @@ def test_quiesce(quiesce, installed, foreign, root, env):
             assert not server.release.is_set()
 
         # Exercise the same checkpoint/reopen path after replacing cdm.exe.
-        checkpoint = {start + done for start, end, done in chunks(database, pending)
-                      if 0 < done <= end - start}
+        checkpoint = {start + done for start, _, done in chunks(database, pending)
+                      if done and start + done < len(SEGMENTED)}
         assert checkpoint
         shutil.copy2(foreign, installed)
         with server.request_lock:

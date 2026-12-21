@@ -468,6 +468,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       BUILD_DIR: build
+      CDM_PACKAGE_FROM_BUILD: '1'
       OUT_DIR: dist
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_READONLY: 'true'
@@ -514,12 +515,14 @@ jobs:
           save-if: false
 
       - name: Set up Node.js for browser tests
+        if: needs.validate.outputs.windows_mode == 'signed'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.11.1'
           package-manager-cache: false
 
       - name: Configure test build
+        if: needs.validate.outputs.windows_mode == 'signed'
         run: >
           cmake -S . -B build
           -DBUILD_TESTING=ON
@@ -530,6 +533,7 @@ jobs:
           -DDOWNLOADMGR_BUILD_RUST_GUI=OFF
 
       - name: Build and test
+        if: needs.validate.outputs.windows_mode == 'signed'
         run: |
           cmake --build build --parallel "$(nproc)"
           ctest --test-dir build --output-on-failure --parallel "$(nproc)"
@@ -540,24 +544,10 @@ jobs:
         run: |
           # BUILD_TESTING enables failure injection in the C binaries.
           cmake -S . -B build -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+            -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DDOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX="$CDM_UPDATE_PUBLIC_KEY_HEX"
           cmake --build build --parallel "$(nproc)"
-
-      - name: Build and verify DEB
-        env:
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          mkdir -p dist
-          cpack --config build/CPackConfig.cmake -G DEB
-          package_path="$(find . -maxdepth 1 -name 'cdm-*.deb' -print -quit)"
-          test -n "$package_path"
-          package="dist/cdm-${RELEASE_VERSION}-linux-$(dpkg --print-architecture).deb"
-          mv "$package_path" "$package"
-          dpkg-deb --info "$package" >/dev/null
-          contents="$(dpkg-deb --contents "$package")"
-          for binary in cdm cdm-gui cdm_native_host; do
-            grep -q " \./usr/bin/$binary$" <<< "$contents"
-          done
 
       - name: Build and verify portable tarball
         run: |
@@ -591,6 +581,20 @@ jobs:
           test -x "$image"
           "$image" --appimage-extract-and-run --version >/dev/null
 
+      - name: Package and verify the bundled DEB
+        run: |
+          deb="$(packaging/deb/build-release.sh "$BUILD_DIR/AppDir" "$OUT_DIR")"
+          dpkg-deb --info "$deb"
+          stage="$(mktemp -d)"
+          trap 'rm -rf -- "$stage"' EXIT
+          dpkg-deb --extract "$deb" "$stage"
+          "$stage/usr/bin/cdm" --version
+          "$stage/usr/bin/cdm-gui" --version
+          test -x "$stage/usr/bin/cdm_native_host"
+          for library in libavformat libavcodec libavutil; do
+            compgen -G "$stage/usr/lib/cdm/lib/$library.so.*" >/dev/null
+          done
+
       - name: Upload Ubuntu packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -603,30 +607,20 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  build-distribution-packages:
-    name: Build distribution packages
-    needs: validate
-    if: >-
-      needs.validate.outputs.publish == 'true' &&
-      (needs.validate.outputs.candidate_run != '' || needs.validate.outputs.windows_mode == 'unsigned')
-    uses: ./.github/workflows/package-checks.yml
-    with:
-      upload: true
-      update-public-key: ${{ needs.validate.outputs.update_public_key }}
-
   publish:
     name: Publish release
     needs:
       - validate
       - build-ubuntu
-      - build-distribution-packages
+      - check-linux-candidate
       - qualify-windows
       - stage-unsigned-windows
     if: >-
       !cancelled() &&
       needs.validate.outputs.publish == 'true' &&
       needs.build-ubuntu.result == 'success' &&
-      needs.build-distribution-packages.result == 'success' &&
+      (needs.validate.outputs.windows_mode == 'signed' ||
+       needs.check-linux-candidate.result == 'success') &&
       (needs.qualify-windows.result == 'success' ||
        needs.stage-unsigned-windows.result == 'success')
     runs-on: ubuntu-24.04
@@ -634,8 +628,6 @@ jobs:
     concurrency:
       group: cdm-release-publication
       cancel-in-progress: false
-    outputs:
-      github_release: ${{ steps.github-release.outcome }}
     permissions:
       contents: write
       actions: read
@@ -647,7 +639,6 @@ jobs:
       SIGN_CHECKSUMS: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
       SIGN_UPDATE_MANIFESTS: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
       PUBLISH_APT: ${{ secrets.APT_GPG_PRIVATE_KEY != '' }}
-      PUBLISH_AUR: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -664,9 +655,8 @@ jobs:
       - name: Download package artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: '{ubuntu,rpm,arch}-package'
+          name: ubuntu-package
           path: dist
-          merge-multiple: true
 
       - name: Download the qualified Windows candidate
         if: needs.validate.outputs.windows_mode == 'signed'
@@ -701,25 +691,39 @@ jobs:
       - name: Copy installer
         run: cp install.sh dist/install.sh
 
+      - name: Sign Linux packages with GPG
+        shell: bash
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
+        run: scripts/sign-linux-release.sh packages
+
       - name: Generate combined checksums
         shell: bash
         run: |
           set -euo pipefail
           cd dist
           shopt -s nullglob
-          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage cdm-*-windows-x86_64-setup.exe install.sh)
-          if [[ "${#assets[@]}" -ne 7 ]]; then
+          assets=(cdm-*.deb cdm-*.tar.gz cdm-*.AppImage cdm-*-windows-x86_64-setup.exe install.sh)
+          if [[ "${#assets[@]}" -ne 5 ]]; then
             echo "::error::Expected Linux packages, Windows setup, and install.sh, found ${#assets[@]}."
             printf '  %s\n' "${assets[@]}"
             exit 1
           fi
-          for suffix in .deb .rpm .pkg.tar.zst .tar.gz .AppImage; do
+          for suffix in .deb .tar.gz .AppImage; do
             if [[ -z "$(find . -maxdepth 1 -name "cdm-*${suffix}" -print -quit)" ]]; then
               echo "::error::missing release asset with suffix ${suffix}"
               exit 1
             fi
           done
-          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          shopt -s nullglob
+          signatures=(cdm-*.deb.sig cdm-*.tar.gz.sig cdm-*.AppImage.sig)
+          if [[ "${#signatures[@]}" -ne 3 ]]; then
+            echo "::error::Expected three Linux package signatures, found ${#signatures[@]}."
+            exit 1
+          fi
+          sha256sum "${assets[@]}" "${signatures[@]}" cdm-release-signing-key.asc > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -829,6 +833,14 @@ jobs:
           sha256sum update-*.json update-*.json.sig cdm-sbom.cdx.json >> SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
+      - name: Sign checksums with GPG
+        shell: bash
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
+        run: scripts/sign-linux-release.sh checksums
+
       - name: Generate release notes from commits
         shell: bash
         env:
@@ -889,10 +901,12 @@ jobs:
         with:
           subject-path: |
             dist/cdm-*.deb
-            dist/cdm-*.rpm
-            dist/cdm-*.pkg.tar.zst
             dist/cdm-*.tar.gz
             dist/cdm-*.AppImage
+            dist/cdm-*.sig
+            dist/cdm-release-signing-key.asc
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.asc
             dist/cdm-*-windows-x86_64-setup.exe
             dist/update-${{ needs.validate.outputs.channel }}*.json
             dist/cdm-sbom.cdx.json
@@ -912,8 +926,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           setup="cdm-$RELEASE_VERSION-windows-x86_64-setup.exe"
-          assets=(cdm-*.deb cdm-*.rpm cdm-*.pkg.tar.zst cdm-*.tar.gz cdm-*.AppImage "$setup" \
-            update-*.json update-*.json.sig cdm-sbom.cdx.json SHA256SUMS.txt install.sh)
+          assets=(cdm-*.deb cdm-*.tar.gz cdm-*.AppImage \
+            cdm-*.deb.sig cdm-*.tar.gz.sig cdm-*.AppImage.sig \
+            cdm-release-signing-key.asc "$setup" \
+            update-*.json update-*.json.sig cdm-sbom.cdx.json SHA256SUMS.txt SHA256SUMS.txt.asc install.sh)
           if [[ -f SHA256SUMS.txt.sig ]]; then
             assets+=(SHA256SUMS.txt.sig)
           fi
@@ -999,106 +1015,14 @@ jobs:
             dist/*.deb
           gpg --export "$fingerprint" \
             > public/apt/cdm-archive-keyring.gpg
+          test -s public/apt/cdm-archive-keyring.gpg
 
           git -C public config user.name "cdm release bot"
           git -C public config user.email "releases@users.noreply.github.com"
-          git -C public add -A
+          git -C public add -- apt .nojekyll
           if git -C public diff --cached --quiet; then
             echo "APT repository is unchanged."
             exit 0
           fi
           git -C public commit -m "apt: cdm ${RELEASE_VERSION} (${RELEASE_CHANNEL})"
           git -C public push origin HEAD:gh-pages
-
-      - name: Publish AUR cdm-bin
-        if: ${{ !cancelled() && steps.github-release.outcome == 'success' && steps.feeds.outputs.latest == 'true' && env.PUBLISH_AUR == 'true' }}
-        shell: bash
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          AUR_SSH_KNOWN_HOSTS: ${{ vars.AUR_SSH_KNOWN_HOSTS }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          set -euo pipefail
-          ssh_dir="$(mktemp -d "$RUNNER_TEMP/cdm-aur-ssh.XXXXXXXX")"
-          trap 'rm -rf -- "$ssh_dir"' EXIT
-          umask 077
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$ssh_dir/key"
-          printf '%s\n' "$AUR_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          ssh-keygen -F aur.archlinux.org -f "$ssh_dir/known_hosts" >/dev/null
-          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes"
-
-          rm -rf aur
-          git clone ssh://aur@aur.archlinux.org/cdm-bin.git aur
-          cp packaging/aur/cdm-bin/PKGBUILD packaging/aur/cdm-bin/cdm-bin.install \
-            packaging/aur/cdm-bin/.SRCINFO aur/
-          # Publication currently supplies only an x86_64 Arch package.
-          archive="dist/cdm-$RELEASE_VERSION-linux-x86_64.pkg.tar.zst"
-          checksum="$(sha256sum "$archive" | cut -d ' ' -f 1)"
-          sed -i -e "s/^arch=.*/arch=('x86_64')/" \
-            -e '/^source_aarch64=/d' -e '/^sha256sums_aarch64=/d' -e '/^    aarch64)/d' \
-            -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('$checksum')/" aur/PKGBUILD
-          sed -i -e '/arch = aarch64$/d' -e '/source_aarch64 = /d' -e '/sha256sums_aarch64 = /d' \
-            -e "s/sha256sums_x86_64 = .*/sha256sums_x86_64 = $checksum/" aur/.SRCINFO
-          grep -Fxq "sha256sums_x86_64=('$checksum')" aur/PKGBUILD
-          grep -Fq "sha256sums_x86_64 = $checksum" aur/.SRCINFO
-          git -C aur config user.name "cdm release bot"
-          git -C aur config user.email "releases@users.noreply.github.com"
-          git -C aur add -A
-          if git -C aur diff --cached --quiet; then
-            echo "AUR package is unchanged."
-            exit 0
-          fi
-          git -C aur commit -m "Update to cdm ${RELEASE_VERSION}"
-          git -C aur push origin HEAD:master
-
-  publish-copr:
-    name: Submit Fedora COPR build
-    needs:
-      - validate
-      - publish
-    if: ${{ !cancelled() && needs.publish.outputs.github_release == 'success' && vars.CDM_COPR_PROJECT != '' }}
-    runs-on: ubuntu-24.04
-    container: fedora:45@sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88
-    timeout-minutes: 45
-    env:
-      COPR_API_TOKEN: ${{ secrets.COPR_API_TOKEN }}
-      COPR_LOGIN: ${{ secrets.COPR_LOGIN }}
-      COPR_PROJECT: ${{ vars.CDM_COPR_PROJECT }}
-      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-    steps:
-      - name: Install tools
-        run: dnf install -y git tar gzip curl which findutils python3 copr-cli rpm-build
-
-      - name: Checkout source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Pin reproducible build timestamp
-        shell: bash
-        run: |
-          set -euo pipefail
-          epoch="$(git log -1 --format=%ct)"
-          echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
-
-      - name: Submit build
-        shell: bash
-        run: |
-          set -euo pipefail
-          : "${COPR_API_TOKEN:?Configure COPR_API_TOKEN to publish to COPR}"
-          : "${COPR_LOGIN:?Configure COPR_LOGIN to publish to COPR}"
-          export XDG_CONFIG_HOME="$(mktemp -d "$RUNNER_TEMP/cdm-copr.XXXXXXXX")"
-          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
-          umask 077
-          cat > "$XDG_CONFIG_HOME/copr" <<EOF
-          [copr-cli]
-          login = ${COPR_LOGIN}
-          username = ${COPR_LOGIN}
-          token = ${COPR_API_TOKEN}
-          copr_url = https://copr.fedorainfracloud.org
-          EOF
-          srpm="$(CDM_SRPM_COMMIT="$GITHUB_SHA" ./packaging/fedora/build-srpm.sh)"
-          copr-cli --config "$XDG_CONFIG_HOME/copr" build "$COPR_PROJECT" "$srpm"

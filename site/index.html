@@ -23,7 +23,7 @@
         <a href="#downloads">Downloads</a>
         <a href="#roadmap">Roadmap</a>
       </nav>
-      <a class="github" href="https://github.com/opu-hossain/cdm">GitHub <span aria-hidden="true">↗</span></a>
+      <a class="github" href="https://github.com/ast4alys/cdm">GitHub <span aria-hidden="true">↗</span></a>
     </div>
   </header>
 
@@ -39,7 +39,7 @@
             <a class="button secondary" id="windows-download" href="#downloads"><span class="download-icon" aria-hidden="true">↓</span><span id="windows-label">Download for Windows (.exe)</span></a>
           </div>
           <div class="hero-meta" aria-live="polite">
-            <a id="release-version" href="https://github.com/opu-hossain/cdm/releases">GitHub Releases ↗</a>
+            <a id="release-version" href="https://github.com/ast4alys/cdm/releases">GitHub Releases ↗</a>
             <a href="#downloads">All packages ↓</a>
             <span id="platform-note">Linux x86-64 · Windows 11 x64 (.exe)</span>
           </div>
@@ -71,8 +71,8 @@
       <div class="feature-grid">
         <article><span class="feature-icon" aria-hidden="true">⇩</span><h3>Resumable transfers</h3><p>Download over HTTP(S) in parallel segments when supported. Resume interrupted transfers with server validation and automatic retries.</p></article>
         <article><span class="feature-icon" aria-hidden="true">▤</span><h3>Queues on your schedule</h3><p>Name and schedule queues, set completion actions, and route files into category folders. Search your download history later.</p></article>
-        <article><span class="feature-icon" aria-hidden="true">↗</span><h3>Browser handoff</h3><p>Send supported downloads from Chromium or Firefox to CDM with filters, context menus, and optional per-site session sharing.</p><a href="https://github.com/opu-hossain/cdm/blob/main/docs/browser-integration.md">Browser setup ↗</a></article>
-        <article><span class="feature-icon" aria-hidden="true">▷</span><h3>Video and audio capture</h3><p>Discover downloadable media in the browser, choose available YouTube resolutions, and save supported HLS and DASH streams.</p><a href="https://github.com/opu-hossain/cdm/blob/main/docs/media.md">Supported media ↗</a></article>
+        <article><span class="feature-icon" aria-hidden="true">↗</span><h3>Browser handoff</h3><p>Send supported downloads from Chromium or Firefox to CDM with filters, context menus, and optional per-site session sharing.</p><a href="https://github.com/ast4alys/cdm/blob/main/docs/browser-integration.md">Browser setup ↗</a></article>
+        <article><span class="feature-icon" aria-hidden="true">▷</span><h3>Video and audio capture</h3><p>Discover downloadable media in the browser, choose available YouTube resolutions, and save supported HLS and DASH streams.</p><a href="https://github.com/ast4alys/cdm/blob/main/docs/media.md">Supported media ↗</a></article>
         <article><span class="feature-icon" aria-hidden="true">&gt;_</span><h3>Desktop and terminal</h3><p>Add URLs in batches, watch live speed and ETA, or manage downloads from the CLI. Import and export settings and history as JSON.</p></article>
         <article><span class="feature-icon" aria-hidden="true">≋</span><h3>Bandwidth and proxies</h3><p>Set speed limits and connect through HTTP or SOCKS5 proxies when your network requires them.</p></article>
         <article><span class="feature-icon" aria-hidden="true">✓</span><h3>Verification and updates</h3><p>Check downloads with SHA-256 and use an optional external antivirus scanner. Portable and AppImage installs support updates and rollback.</p></article>
@@ -87,25 +87,36 @@
         <div class="download-layout">
           <div class="packages">
             <div class="package-heading"><h3>Linux packages</h3><span id="package-arch">x86-64</span></div>
-            <div class="package-row" data-package="appimage"><div><strong>AppImage</strong><small>Standalone .AppImage · no install needed</small></div><a aria-label="Find AppImage on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="deb"><div><strong>Debian / Ubuntu</strong><small>Installer .deb</small></div><a aria-label="Find the DEB package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="rpm"><div><strong>Fedora / RHEL</strong><small>Installer .rpm</small></div><a aria-label="Find the RPM package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="arch"><div><strong>Arch Linux</strong><small>Pacman package .pkg.tar.zst</small></div><a aria-label="Find the Arch package on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
-            <div class="package-row" data-package="tar"><div><strong>Portable archive</strong><small>Compressed .tar.gz archive</small></div><a aria-label="Find the portable archive on GitHub" href="https://github.com/opu-hossain/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="appimage"><div><strong>AppImage</strong><small>Standalone .AppImage · no install needed</small></div><a aria-label="Find AppImage on GitHub" href="https://github.com/ast4alys/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row" data-package="deb"><div><strong>DEB installer</strong><small>Debian / Ubuntu · direct download</small></div><a aria-label="Find the DEB package on GitHub" href="https://github.com/ast4alys/cdm/releases">GitHub ↗</a></div>
+            <div class="package-row"><div><strong>Debian / Ubuntu</strong><small>Signed APT repository</small></div><a href="#apt-install">APT setup ↘</a></div>
+            <div class="package-row"><div><strong>Fedora</strong><small>COPR repository</small></div><a href="https://github.com/ast4alys/cdm/tree/main/packaging/fedora#fedora-copr">COPR setup ↗</a></div>
+            <div class="package-row"><div><strong>Arch Linux</strong><small>Local source package</small></div><a href="https://github.com/ast4alys/cdm#arch-linux">Arch setup ↗</a></div>
+            <div class="package-row" data-package="tar"><div><strong>Portable archive</strong><small>Compressed .tar.gz archive</small></div><a aria-label="Find the portable archive on GitHub" href="https://github.com/ast4alys/cdm/releases">GitHub ↗</a></div>
             <div class="package-heading"><h3>Windows 11</h3><span>x64</span></div>
-            <div class="package-row" id="windows-package"><div><strong>Windows installer</strong><small id="windows-detail">Installer .exe · Windows 11 x64 · unsigned</small></div><a id="windows-setup" aria-label="Download the Windows 11 x64 installer (.exe) from GitHub" href="https://github.com/opu-hossain/cdm/releases">Download .exe ↗</a></div>
+            <div class="package-row" id="windows-package"><div><strong>Windows installer</strong><small id="windows-detail">Installer .exe · Windows 11 x64 · unsigned</small></div><a id="windows-setup" aria-label="Download the Windows 11 x64 installer (.exe) from GitHub" href="https://github.com/ast4alys/cdm/releases">Download .exe ↗</a></div>
           </div>
           <aside class="download-info" aria-label="Release information">
             <div class="platforms"><h3>Platform support</h3><dl><div><dt>Linux</dt><dd class="available">Available</dd></div><div><dt>Windows</dt><dd id="windows-status" class="available">Available</dd></div><div><dt>macOS</dt><dd>Planned</dd></div></dl></div>
-            <p id="release-status" role="status">Packages are hosted on GitHub Releases.</p>
+            <p id="release-status" role="status">Direct downloads are hosted on GitHub Releases.</p>
             <p class="windows-note"><strong>Installing on Windows?</strong> Download the <strong>.exe</strong>, run it, and if SmartScreen warns choose <strong>More info → Run anyway</strong>. The installer is unsigned for now; verify its SHA-256 in the release notes.</p>
             <div class="download-resources">
-              <a id="release-notes" href="https://github.com/opu-hossain/cdm/releases">Release notes ↗</a>
-              <a id="checksums" href="https://github.com/opu-hossain/cdm/releases">Checksums on GitHub ↗</a>
-              <a href="https://github.com/opu-hossain/cdm#install-a-release">Install guide ↗</a>
-              <a href="https://github.com/opu-hossain/cdm/releases">All releases ↗</a>
+              <a id="release-notes" href="https://github.com/ast4alys/cdm/releases">Release notes ↗</a>
+              <a id="checksums" href="https://github.com/ast4alys/cdm/releases">Checksums on GitHub ↗</a>
+              <a href="https://github.com/ast4alys/cdm#install-a-release">Install guide ↗</a>
+              <a href="https://github.com/ast4alys/cdm/releases">All releases ↗</a>
             </div>
           </aside>
+        </div>
+        <div id="apt-install">
+          <h3>Install on Debian or Ubuntu</h3>
+          <p>The signed APT repository supports Debian 13 and Ubuntu 24.04 or later on amd64.</p>
+          <pre><code>curl -fsSL https://ast4alys.github.io/cdm/apt/cdm-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/cdm-archive-keyring.gpg &gt;/dev/null
+echo 'deb [signed-by=/usr/share/keyrings/cdm-archive-keyring.gpg] https://ast4alys.github.io/cdm/apt stable main' \
+  | sudo tee /etc/apt/sources.list.d/cdm.list
+sudo apt update &amp;&amp; sudo apt install cdm</code></pre>
+          <p>For release candidates, use <code>rc</code> in place of <code>stable</code>.</p>
         </div>
       </div>
     </section>
@@ -118,7 +129,7 @@
         <article><h3>Native macOS</h3><p>Adapt local IPC, daemon startup, filesystem and process utilities, and desktop integration for macOS.</p></article>
         <article><h3>Browser extension stores</h3><p>Publish the Chromium and Firefox extensions through their browser stores.</p></article>
       </div>
-      <a class="text-link" href="https://github.com/opu-hossain/cdm/blob/main/docs/platform-port.md">Read the platform port plan ↗</a>
+      <a class="text-link" href="https://github.com/ast4alys/cdm/blob/main/docs/README.md#packaging--platform-guides">Read the platform guides ↗</a>
     </section>
   </main>
 
@@ -126,7 +137,7 @@
     <div class="wrap footer-inner">
       <a class="brand" href="#main" aria-label="CDM home"><img src="assets/cdm.svg" alt="" width="28" height="28"><strong>cdm<span>.</span></strong></a>
       <span>Core Download Manager</span>
-      <nav aria-label="Footer"><a href="https://github.com/opu-hossain/cdm">Source ↗</a><a href="https://github.com/opu-hossain/cdm/issues">Issues ↗</a><a href="https://github.com/opu-hossain/cdm/blob/main/LICENSE">MIT License ↗</a></nav>
+      <nav aria-label="Footer"><a href="https://github.com/ast4alys/cdm">Source ↗</a><a href="https://github.com/ast4alys/cdm/issues">Issues ↗</a><a href="https://github.com/ast4alys/cdm/blob/main/LICENSE">MIT License ↗</a></nav>
     </div>
   </footer>
 </body>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "media_assets.h"
 #include "media_publication.h"
-#include "../platform/spawn.h"
+#include "media_remux.h"
 #include "../platform/thread.h"
 #include "../platform/paths.h"
 #include "../utils/config.h"
@@ -79,32 +79,32 @@ static FileHandle tool_file(MediaStage *stage, const char *name, bool writable,
 }
 
 int media_asset_remux(Download *d, MediaStage *stage, const char *input,
-                      const char *audio, const char *output, bool convert_audio) {
+                      const char *audio, const char *subtitle, const char *language,
+                      const char *output, MuxerFormat format,
+                      const MuxerTrackMetadata *renditions) {
   char input_path[IPC_MAX_PATH_LEN], audio_path[IPC_MAX_PATH_LEN], output_path[IPC_MAX_PATH_LEN];
+  char subtitle_path[IPC_MAX_PATH_LEN];
   FileIdentity identity, output_identity;
   if (stopped(d) || !media_asset_reset(stage, output, 0, &output_identity))
     return -1;
   FileHandle in = tool_file(stage, input, false, input_path, &identity);
   FileHandle second = audio ? tool_file(stage, audio, false, audio_path, &identity)
                            : INVALID_FILE_HANDLE;
+  FileHandle caption = subtitle ? tool_file(stage, subtitle, false, subtitle_path, &identity)
+                                : INVALID_FILE_HANDLE;
   FileHandle out = tool_file(stage, output, true, output_path, &output_identity);
   int result = -1;
   if (in != INVALID_FILE_HANDLE && (!audio || second != INVALID_FILE_HANDLE) &&
-      out != INVALID_FILE_HANDLE) {
+      (!subtitle || caption != INVALID_FILE_HANDLE) && out != INVALID_FILE_HANDLE) {
     DownloadManagerConfig config;
     config_get(&config);
-    if (audio) {
-      result = convert_audio
-          ? spawn_ffmpeg_merge_opus(input_path, audio_path, output_path,
-              &d->cancel_requested, &d->pause_requested, config.transfer_timeout_sec)
-          : spawn_ffmpeg_merge(input_path, audio_path, output_path,
-              &d->cancel_requested, &d->pause_requested, config.transfer_timeout_sec);
-    } else {
-      result = spawn_ffmpeg_remux(input_path, output_path, &d->cancel_requested,
-                                 &d->pause_requested, config.transfer_timeout_sec);
-    }
+    result = media_remux_native(input_path, audio ? audio_path : NULL,
+                                subtitle ? subtitle_path : NULL, language, output_path,
+                                format, d,
+                             config.transfer_timeout_sec, renditions);
   }
   file_close(out);
+  file_close(caption);
   file_close(second);
   file_close(in);
   if (result == 0) {
@@ -141,7 +141,7 @@ bool media_job_path_allowed(const char *destination, DownloadMediaKind kind) {
     return false;
   char companion[IPC_MAX_PATH_LEN];
   if (kind == DOWNLOAD_MEDIA_DASH)
-    return media_output_path(destination, ".mp4.audio.m4a", companion, sizeof(companion)) &&
+    return media_output_path(destination, ".webm.audio.webm", companion, sizeof(companion)) &&
            cdm_path_download_destination_allowed(companion);
   if (kind == DOWNLOAD_MEDIA_VIDEO) {
     int length = snprintf(companion, sizeof(companion), "%s.audio.webm", destination);
@@ -188,11 +188,11 @@ int media_publish_assets(Download *d, MediaStage *stage, const char *primary,
 static bool recognized_asset(const char *name) {
   if (strcmp(name, "concat") == 0 || strcmp(name, "remux.mp4") == 0 ||
       strcmp(name, "merged.mp4") == 0 || strcmp(name, "audio.m4a") == 0 ||
-      strcmp(name, "video.mp4") == 0 || strcmp(name, "yt-video.mp4") == 0 ||
+      strcmp(name, "captions") == 0 || strcmp(name, "video.mp4") == 0 || strcmp(name, "yt-video.mp4") == 0 ||
       strcmp(name, "yt-audio.m4a") == 0 || strcmp(name, "yt-audio.webm") == 0 ||
       strcmp(name, "yt-merged.mp4") == 0)
     return true;
-  const char *prefixes[] = {"hls-item-", "audio.m4a-item-", "video.mp4-item-"};
+  const char *prefixes[] = {"hls-item-", "audio.m4a-item-", "video.mp4-item-", "captions-item-"};
   for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
     size_t length = strlen(prefixes[i]);
     if (strncmp(name, prefixes[i], length) == 0) {
@@ -233,7 +233,7 @@ void media_close_assets(Download *d, MediaStage *stage, int result) {
 
 void media_discard_assets(MediaStage *stage) {
   (void)media_stage_visit(stage, discard_asset, stage);
-  const char *journals[] = {"hls.hlsstate", "audio.m4a.hlsstate", "video.mp4.hlsstate"};
+  const char *journals[] = {"hls.hlsstate", "audio.m4a.hlsstate", "video.mp4.hlsstate", "captions.hlsstate"};
   for (size_t i = 0; i < sizeof(journals) / sizeof(journals[0]); ++i) {
     FileIdentity identity;
     uint64_t size;

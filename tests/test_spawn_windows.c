@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "spawn.h"
-#include "../src/utils/config.h"
 
-#include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -19,12 +17,6 @@ static bool write_pid(const wchar_t *path) {
     return false;
   bool ok = fprintf(file, "%lu\n", GetCurrentProcessId()) > 0;
   return fclose(file) == 0 && ok;
-}
-
-static bool child_pid_is_ready(void) {
-  WIN32_FILE_ATTRIBUTE_DATA marker;
-  return GetFileAttributesExW(L"child.pid", GetFileExInfoStandard, &marker) &&
-         marker.nFileSizeLow > 0;
 }
 
 static int hold_output(const wchar_t *output) {
@@ -53,60 +45,6 @@ static int record_queue_command(int argc, wchar_t **argv) {
   fputs("queue-command-fixture-stdout\n", stdout);
   fputs("queue-command-fixture-stderr\n", stderr);
   return fclose(record) == 0 && ok ? 0 : 93;
-}
-
-static int fake_ffmpeg(int argc, wchar_t **argv) {
-  FILE *record = NULL;
-  if (_wfopen_s(&record, L"argv.txt", L"wb") != 0)
-    return 92;
-  for (int i = 0; i < argc; ++i) {
-    char arg[4096];
-    if (!utf8(argv[i], arg, sizeof(arg)) || fprintf(record, "%s\n", arg) < 0) {
-      fclose(record);
-      return 93;
-    }
-  }
-  if (fclose(record) != 0)
-    return 94;
-  wchar_t mode[16];
-  if (!GetEnvironmentVariableW(L"CDM_FIXTURE_MODE", mode, _countof(mode)))
-    return 0;
-  if (wcscmp(mode, L"partial") == 0 || wcscmp(mode, L"mux") == 0) {
-    FILE *output = NULL;
-    if (_wfopen_s(&output, argv[argc - 1], L"wb") != 0)
-      return 91;
-    const char *bytes = wcscmp(mode, L"mux") == 0 ? "fakeftyp" : "partial";
-    bool ok = fputs(bytes, output) >= 0;
-    ok = fclose(output) == 0 && ok;
-    return ok && wcscmp(mode, L"mux") == 0 ? 0 : 7;
-  }
-  if (wcscmp(mode, L"failure") == 0)
-    return 7;
-  if (wcscmp(mode, L"hold") != 0 && wcscmp(mode, L"exit") != 0)
-    return 95;
-
-  wchar_t command[4096];
-  if (!write_pid(L"parent.pid") ||
-      swprintf(command, _countof(command), L"\"%ls\" child \"%ls\"",
-               argv[0], argv[argc - 1]) < 0)
-    return 96;
-  STARTUPINFOW startup = {.cb = sizeof(startup)};
-  PROCESS_INFORMATION child;
-  if (!CreateProcessW(argv[0], command, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                      NULL, NULL, &startup, &child))
-    return 97;
-  CloseHandle(child.hThread);
-  CloseHandle(child.hProcess);
-  if (wcscmp(mode, L"exit") == 0) {
-    for (unsigned i = 0; i < 200; ++i) {
-      if (child_pid_is_ready())
-        return 0;
-      Sleep(10);
-    }
-    return 98;
-  }
-  Sleep(15000);
-  return 99;
 }
 
 static int fake_probe(void) {
@@ -159,62 +97,6 @@ static int fake_popup(wchar_t **argv) {
   return 0;
 }
 
-static unsigned __stdcall interrupt_when_ready(void *context) {
-  _Atomic bool *flag = context;
-  for (unsigned i = 0; i < 400; ++i) {
-    if (child_pid_is_ready()) {
-      atomic_store(flag, true);
-      return 0;
-    }
-    Sleep(10);
-  }
-  return 1;
-}
-
-static int run_api(int argc, wchar_t **argv) {
-  char config_path[4096], input[4096], audio[4096], output[4096];
-  if (argc != 7 || !utf8(argv[2], config_path, sizeof(config_path)) ||
-      !utf8(argv[3], input, sizeof(input)) || !utf8(argv[4], audio, sizeof(audio)) ||
-      !utf8(argv[5], output, sizeof(output)))
-    return 89;
-  config_init(config_path);
-  DownloadManagerConfig config;
-  config_get(&config);
-  spawn_media_tools_init_with_path(config.ffmpeg_path_configured
-                                      ? config.ffmpeg_path : NULL);
-  bool available = spawn_ffmpeg_available();
-  if (wcscmp(argv[1], L"cache") == 0) {
-    SetEnvironmentVariableW(L"PATH", NULL);
-    spawn_media_tools_init();
-  }
-  if (wcscmp(argv[1], L"launch-failure") == 0 &&
-      !MoveFileW(L"ffmpeg.exe", L"previous-ffmpeg.exe"))
-    return 88;
-  _Atomic bool cancel = wcscmp(argv[1], L"pre-cancel") == 0, pause = false;
-  HANDLE trigger = NULL;
-  if (wcscmp(argv[1], L"cancel") == 0)
-    trigger = (HANDLE)_beginthreadex(NULL, 0, interrupt_when_ready, &cancel, 0, NULL);
-  if (wcscmp(argv[1], L"pause") == 0)
-    trigger = (HANDLE)_beginthreadex(NULL, 0, interrupt_when_ready, &pause, 0, NULL);
-  if (!trigger &&
-      (wcscmp(argv[1], L"cancel") == 0 || wcscmp(argv[1], L"pause") == 0))
-    return 87;
-  int timeout = _wtoi(argv[6]);
-  int result;
-  if (wcscmp(argv[1], L"merge") == 0)
-    result = spawn_ffmpeg_merge(input, audio, output, &cancel, &pause, timeout);
-  else if (wcscmp(argv[1], L"opus") == 0)
-    result = spawn_ffmpeg_merge_opus(input, audio, output, &cancel, &pause, timeout);
-  else
-    result = spawn_ffmpeg_remux(input, output, &cancel, &pause, timeout);
-  if (trigger) {
-    WaitForSingleObject(trigger, INFINITE);
-    CloseHandle(trigger);
-  }
-  printf("%d %d %d\n", available, spawn_ffmpeg_available(), result);
-  return 0;
-}
-
 int wmain(int argc, wchar_t **argv) {
   if (argc == 1 && GetEnvironmentVariableW(L"CDM_FIXTURE_DESKTOP", NULL, 0)) {
     fputs("desktop fixture stdout\n", stdout);
@@ -235,11 +117,9 @@ int wmain(int argc, wchar_t **argv) {
     printf("%d\n", result);
     return 0;
   }
-  if (argc > 1 && wcscmp(argv[1], L"-nostdin") == 0)
-    return fake_ffmpeg(argc, argv);
   if (argc == 3 && wcscmp(argv[1], L"child") == 0)
     return hold_output(argv[2]);
   if (argc >= 3 && wcscmp(argv[1], L"post-action") == 0)
     return record_queue_command(argc, argv);
-  return run_api(argc, argv);
+  return 1;
 }

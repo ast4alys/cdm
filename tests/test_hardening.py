@@ -23,7 +23,7 @@ def read(name: str) -> str:
 def check_docs() -> None:
     security = read("SECURITY.md")
     for needle in ("Supported versions", "min_supported", "3 business days",
-                   "docs/security-response.md"):
+                   "Triage and severity", "Disclosure", "Dependabot"):
         assert needle in security, f"SECURITY.md missing {needle!r}"
 
     key_rotation = read("docs/key-rotation.md")
@@ -39,10 +39,6 @@ def check_docs() -> None:
     for needle in ("SOURCE_DATE_EPOCH", "scripts/gen-sbom.py",
                    "check-reproducible-build.sh", "SLSA"):
         assert needle in reproducible, f"reproducible docs missing {needle!r}"
-
-    response = read("docs/security-response.md")
-    for needle in ("Triage and severity", "Disclosure", "Dependabot"):
-        assert needle in response, f"security response missing {needle!r}"
 
 
 def check_automation() -> None:
@@ -73,8 +69,6 @@ def check_release_workflow() -> None:
         "windows-package.yml",
         "windows-unsigned-setup",
         "--allow-unsigned",
-        "RELEASE_GPG_PRIVATE_KEY",
-        "--detach-sign",
     ):
         assert needle in workflow, f"release workflow missing {needle!r}"
     assert "stage-unsigned-windows" not in workflow, (
@@ -86,6 +80,18 @@ def check_release_workflow() -> None:
     assert '--min-supported "$RELEASE_VERSION"' not in workflow, (
         "the workflow must let gen-update-manifest.py apply the support policy"
     )
+
+    for release in (workflow, read(".github/workflows/release-signed.yml")):
+        for needle in (
+            "RELEASE_GPG_PRIVATE_KEY",
+            "scripts/sign-linux-release.sh packages",
+            "scripts/sign-linux-release.sh checksums",
+            "SHA256SUMS.txt.asc",
+        ):
+            assert needle in release, f"release workflow missing {needle!r}"
+    signer = read("scripts/sign-linux-release.sh")
+    for needle in ("--detach-sign", "--verify", 'deb tar.gz AppImage'):
+        assert needle in signer, f"Linux release signer missing {needle!r}"
 
     cmake = read("CMakeLists.txt")
     assert "DOWNLOADMGR_REPRODUCIBLE_BUILD" in cmake

@@ -32,6 +32,8 @@ if(WIN32)
         src/core/scheduler.c
         src/engine/dash.c
         src/engine/engine_runner.c
+        src/engine/http_download.c
+        src/engine/http_fairness.c
         src/engine/finalize.c
         src/engine/hls.c
         src/engine/media_assets_windows.c
@@ -44,6 +46,7 @@ if(WIN32)
         src/persistence/export.c
         src/platform/bandwidth.c
         src/platform/curl_client.c
+        src/platform/curl_stream.c
         src/platform/diskspace.c
         src/platform/download_file_windows.c
         src/platform/file_io.c
@@ -73,7 +76,9 @@ if(WIN32)
         PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(cdm_windows_runtime PRIVATE cdm_vendor cdm_segmenter CURL::libcurl
         ${sqlite_target} LibXml2::LibXml2 OpenSSL::Crypto advapi32 bcrypt ntdll
-        powrprof shell32 user32)
+        powrprof shell32 user32 ws2_32)
+    target_sources(cdm_windows_runtime PRIVATE src/engine/media_remux.c)
+    target_link_libraries(cdm_windows_runtime PRIVATE cdm_native_muxer)
     downloadmgr_enable_warnings(cdm_windows_runtime)
     downloadmgr_enable_sanitizer(cdm_windows_runtime)
     target_compile_definitions(cdm_windows_runtime PRIVATE
@@ -125,7 +130,7 @@ if(WIN32)
         downloadmgr_enable_warnings(cdm_native_host)
         downloadmgr_enable_sanitizer(cdm_native_host)
 
-        if(TARGET cdm_gui AND VCPKG_TARGET_TRIPLET STREQUAL "x64-windows"
+        if(TARGET cdm_gui AND VCPKG_TARGET_TRIPLET MATCHES "^x64-windows(-release)?$"
                 AND CMAKE_BUILD_TYPE STREQUAL "Release")
             add_custom_target(cdm_desktop_stage_manifest ALL
                 COMMAND "${Python3_EXECUTABLE}" -B
@@ -141,6 +146,9 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+    if(TARGET cdm_native_muxer)
+        cdm_add_muxer_test()
+    endif()
     add_executable(test_foundation tests/test_foundation.c)
     downloadmgr_enable_warnings(test_foundation)
     target_link_libraries(test_foundation PRIVATE cdm_segmenter cdm_vendor
@@ -228,20 +236,22 @@ if(BUILD_TESTING)
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_youtube_context COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_youtube_context.py"
-                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:test_spawn_windows>"
-                "$<TARGET_FILE:windows_scanner_fixture>")
+                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")
             set_tests_properties(test_windows_youtube_context PROPERTIES TIMEOUT 60
                 RESOURCE_LOCK cdm_windows_daemon)
-            add_executable(hls_download_driver tests/hls_download_driver.c)
-            target_link_libraries(hls_download_driver PRIVATE cdm_windows_runtime)
+            add_executable(hls_download_driver tests/hls_download_driver.c tests/worker_pool_fixture.c)
+            target_link_libraries(hls_download_driver PRIVATE cdm_windows_runtime CURL::libcurl)
             target_compile_definitions(hls_download_driver PRIVATE _CRT_SECURE_NO_WARNINGS)
             downloadmgr_enable_warnings(hls_download_driver)
             foreach(media IN ITEMS hls dash)
                 add_test(NAME test_${media}_download COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/test_${media}_download.py"
-                    "$<TARGET_FILE:hls_download_driver>" "$<TARGET_FILE:test_spawn_windows>")
+                    "$<TARGET_FILE:hls_download_driver>")
                 set_tests_properties(test_${media}_download PROPERTIES TIMEOUT 120)
             endforeach()
+            add_test(NAME test_hls_transport_retry COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_hls_download.py"
+                "$<TARGET_FILE:hls_download_driver>" retry)
             add_test(NAME test_windows_scanner COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_scanner.py"
                 "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")
@@ -249,8 +259,7 @@ if(BUILD_TESTING)
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_media COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_media.py"
-                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>"
-                "$<TARGET_FILE:test_spawn_windows>")
+                "$<TARGET_FILE:cdm>" "$<TARGET_FILE:windows_scanner_fixture>")
             set_tests_properties(test_windows_media PROPERTIES TIMEOUT 120
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_post_actions COMMAND "${Python3_EXECUTABLE}" -B
@@ -262,6 +271,15 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_http.py"
                 "$<TARGET_FILE:cdm>")
             set_tests_properties(test_windows_http PROPERTIES TIMEOUT 90
+                RESOURCE_LOCK cdm_windows_daemon)
+            add_test(NAME test_http_overlap COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_http_overlap.py" "$<TARGET_FILE:cdm>")
+            set_tests_properties(test_http_overlap PROPERTIES TIMEOUT 45
+                RESOURCE_LOCK cdm_windows_daemon)
+            add_test(NAME test_http_segmented COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/test_http_segmented.py"
+                "$<TARGET_FILE:cdm>")
+            set_tests_properties(test_http_segmented PROPERTIES TIMEOUT 75
                 RESOURCE_LOCK cdm_windows_daemon)
             add_test(NAME test_windows_http_recovery COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/test_windows_http_recovery.py"
