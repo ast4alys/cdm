@@ -1,0 +1,20 @@
+Architectures: amd64
+Codename: rc
+Components: main
+Date: Mon, 21 Dec 2026 19:04:23 +0000
+Description: Core Download Manager packages
+Label: cdm
+Origin: cdm
+Suite: rc
+MD5Sum:
+ 8101b43e7edba89eff6a7c7474c7cd14              951 main/binary-amd64/Packages
+ ffcd3675740847293bc278b9a38ca492              639 main/binary-amd64/Packages.gz
+SHA1:
+ dbee57c89b8daa2fa4f30cefa4b81732cb994b09              951 main/binary-amd64/Packages
+ 89b2619bc6f577fcc39dbc2ef7574541d1cfc9b9              639 main/binary-amd64/Packages.gz
+SHA256:
+ 036ca4ebb198e6a9decd7cb382a17b175e534b0d5303160fe63ebc32ddc5c90d              951 main/binary-amd64/Packages
+ 5336675f7b50866000e5f97097faf57a5ef0cfacf24bf41aeb52850bc2720dcc              639 main/binary-amd64/Packages.gz
+SHA512:
+ 8d20fabbeef9e1dcf897cc1b57475241e486dff3bdbb23e2b122b0d0c605e7428ead13babf809b8bd903fd4afc290959ccf379954bd48a97d2444a6d72efb268              951 main/binary-amd64/Packages
+ 219ce33f1d11792ccefa6ed8ead11a8d3b9d5f1a16180c9fc905079284871cd17af92cec9492b644496d6e8aba73a16bc7b16ff6c2070ded9155ad8e46ed1efc              639 main/binary-amd64/Packages.gz
