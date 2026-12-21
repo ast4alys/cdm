@@ -10,7 +10,7 @@
   <key>CFBundleExecutable</key>
   <string>cdm-gui</string>
   <key>CFBundleIdentifier</key>
-  <string>io.github.opu_hossain.cdm</string>
+  <string>io.github.ast4alys.cdm</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>

@@ -1,4 +1,4 @@
-app-id: io.github.opu_hossain.cdm
+app-id: io.github.ast4alys.cdm
 runtime: org.freedesktop.Platform
 runtime-version: '24.08'
 sdk: org.freedesktop.Sdk
@@ -48,18 +48,18 @@ modules:
       - -DDOWNLOADMGR_BUILD_RUST_GUI=ON
       - -DDOWNLOADMGR_USE_SYSTEM_CURL=ON
     post-install:
-      - install -Dm644 io.github.opu_hossain.cdm.desktop
-        /app/share/applications/io.github.opu_hossain.cdm.desktop
-      - install -Dm644 io.github.opu_hossain.cdm.svg
-        /app/share/icons/hicolor/scalable/apps/io.github.opu_hossain.cdm.svg
+      - install -Dm644 io.github.ast4alys.cdm.desktop
+        /app/share/applications/io.github.ast4alys.cdm.desktop
+      - install -Dm644 io.github.ast4alys.cdm.svg
+        /app/share/icons/hicolor/scalable/apps/io.github.ast4alys.cdm.svg
       - mkdir -p /app/share/cdm
       - printf 'flatpak\n' > /app/share/cdm/install-source
       - chmod 0644 /app/share/cdm/install-source
     sources:
       - type: git
-        url: https://github.com/opu-hossain/cdm.git
+        url: https://github.com/ast4alys/cdm.git
         tag: v0.5.1-rc2
       - type: file
-        path: io.github.opu_hossain.cdm.desktop
+        path: io.github.ast4alys.cdm.desktop
       - type: file
-        path: io.github.opu_hossain.cdm.svg
+        path: io.github.ast4alys.cdm.svg

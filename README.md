@@ -1,12 +1,12 @@
 # Core Download Manager (cdm)
 
-[Project website](https://opu-hossain.github.io/cdm/) · [Downloads on GitHub](https://github.com/opu-hossain/cdm/releases) · [Documentation](docs/README.md)
+[Project website](https://ast4alys.github.io/cdm/) · [Downloads on GitHub](https://github.com/ast4alys/cdm/releases) · [Documentation](docs/README.md)
 
 cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optional Chromium and Firefox browser integration. The current `v0.5.1-rc2` release supports Linux. A native Windows 11 x64 port ships as an unsigned installer while code signing is pending. macOS is planned.
 
 ## Status
 
-The current release is [`v0.5.1-rc2`](https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc2) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, an unsigned Windows setup EXE, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md).
+The current release is [`v0.5.1-rc2`](https://github.com/ast4alys/cdm/releases/tag/v0.5.1-rc2) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, an unsigned Windows setup EXE, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md).
 
 When a release includes Windows, download `cdm-<version>-windows-x86_64-setup.exe`
 from that release. The installer is not Authenticode-signed yet, so Windows
@@ -38,7 +38,7 @@ To build the port from source, follow the [Windows contributor guide](packaging/
 its SHA-256 against the release's `SHA256SUMS.txt` before extracting anything:
 
 ```sh
-curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.5.1-rc2/install.sh
+curl -fsSLO https://github.com/ast4alys/cdm/releases/download/v0.5.1-rc2/install.sh
 chmod +x install.sh
 ./install.sh --prefix "$HOME/.local"
 ~/.local/bin/cdm gui
@@ -52,7 +52,7 @@ resulting `<root>/versions/<version>` + `current` layout supports
 Download the AppImage directly if you prefer a single file:
 
 ```sh
-curl -fsSLO https://github.com/opu-hossain/cdm/releases/download/v0.5.1-rc2/cdm-0.5.1-rc2-linux-x86_64.AppImage
+curl -fsSLO https://github.com/ast4alys/cdm/releases/download/v0.5.1-rc2/cdm-0.5.1-rc2-linux-x86_64.AppImage
 chmod +x cdm-0.5.1-rc2-linux-x86_64.AppImage
 ./cdm-0.5.1-rc2-linux-x86_64.AppImage
 ```
@@ -65,7 +65,7 @@ AppImage installs are replaced in place by `cdm update apply` with a
 Install the published package directly:
 
 ```sh
-sudo pacman -U https://github.com/opu-hossain/cdm/releases/download/v0.5.1-rc2/cdm-0.5.1-rc2-linux-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/ast4alys/cdm/releases/download/v0.5.1-rc2/cdm-0.5.1-rc2-linux-x86_64.pkg.tar.zst
 ```
 
 The binary AUR package (`cdm-bin`) and the in-repo `packaging/arch/PKGBUILD`
@@ -137,7 +137,7 @@ from that install path and waits for it to exit. The next normal launch starts
 the updated daemon.
 
 ```sh
-git clone https://github.com/opu-hossain/cdm.git
+git clone https://github.com/ast4alys/cdm.git
 cd cdm
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build -j

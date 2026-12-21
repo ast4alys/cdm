@@ -17,7 +17,7 @@ if [[ -n "${CDM_SRPM_COMMIT:-}" ]]; then
         gzip -n > "$source_tarball"
 else
     curl -fL --retry 3 -o "$source_tarball" \
-        "https://github.com/opu-hossain/cdm/archive/refs/tags/v${VERSION}.tar.gz"
+        "https://github.com/ast4alys/cdm/archive/refs/tags/v${VERSION}.tar.gz"
 fi
 
 rpmbuild --define "_topdir $TOPDIR" -bs "$TOPDIR/SPECS/cdm.spec"

@@ -64,7 +64,7 @@ def main(cdm, openssl):
         marker.write_bytes(b"msi")
         status = run(executable, env, "status")
         assert "install source: msi" in status and "installed version:" in status
-        assert "https://github.com/opu-hossain/cdm/releases" in status
+        assert "https://github.com/ast4alys/cdm/releases" in status
         assert "setup.exe" in run(executable, env, "apply", success=False)
         assert not Path(env["CDM_STATE_HOME"]).exists()
 

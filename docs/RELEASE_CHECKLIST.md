@@ -63,7 +63,7 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 
 - [ ] Confirm the release tag is annotated. For a stable release, follow the [tag signing runbook](key-rotation.md) and run `python3 scripts/verify-release-tag.py <tag> --require-signed`.
 - [ ] Generate `cdm-sbom.cdx.json` with `scripts/gen-sbom.py` and confirm it lists every published asset with a matching SHA-256.
-- [ ] Confirm GitHub provenance was created for the release assets and `gh attestation verify <file> --repo opu-hossain/cdm` succeeds.
+- [ ] Confirm GitHub provenance was created for the release assets and `gh attestation verify <file> --repo ast4alys/cdm` succeeds.
 - [ ] Run `scripts/check-reproducible-build.sh` with a fixed `SOURCE_DATE_EPOCH` (matching `cdm` and `cdm_native_host` binaries, 2026-12-12).
 - [ ] Confirm the manifest `min_supported` follows the [deprecation policy](deprecation-policy.md), and review the release’s `rollout` and `kill_switch` values.
 - [ ] Review open Dependabot pull requests and confirm no unpatched security advisory affects the release.

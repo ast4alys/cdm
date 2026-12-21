@@ -153,10 +153,10 @@ _No changes recorded._
 - Scanner command and arguments are included in JSON only with `--include-secrets`.
 - Captured browser context stays in memory and is not persisted beyond the `requires_browser_context` flag.
 
-[Unreleased]: https://github.com/opu-hossain/cdm/compare/v0.5.1-rc2...HEAD
-[0.5.1-rc2]: https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc2
-[0.5.1-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc1
-[0.4.2-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.2-rc1
-[0.4.1-rc2]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.1-rc2
-[0.4.0-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.4.0-rc1
-[0.3.1-rc1]: https://github.com/opu-hossain/cdm/releases/tag/v0.3.1-rc1
+[Unreleased]: https://github.com/ast4alys/cdm/compare/v0.5.1-rc2...HEAD
+[0.5.1-rc2]: https://github.com/ast4alys/cdm/releases/tag/v0.5.1-rc2
+[0.5.1-rc1]: https://github.com/ast4alys/cdm/releases/tag/v0.5.1-rc1
+[0.4.2-rc1]: https://github.com/ast4alys/cdm/releases/tag/v0.4.2-rc1
+[0.4.1-rc2]: https://github.com/ast4alys/cdm/releases/tag/v0.4.1-rc2
+[0.4.0-rc1]: https://github.com/ast4alys/cdm/releases/tag/v0.4.0-rc1
+[0.3.1-rc1]: https://github.com/ast4alys/cdm/releases/tag/v0.3.1-rc1

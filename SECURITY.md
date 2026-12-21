@@ -20,7 +20,7 @@ installation instructions. See the [deprecation policy](docs/deprecation-policy.
 ## Report a vulnerability
 
 Email the maintainer privately at [opuhossain@tutamail.com](mailto:opuhossain@tutamail.com)
-or use **Report a vulnerability** on the [GitHub Security page](https://github.com/opu-hossain/cdm/security)
+or use **Report a vulnerability** on the [GitHub Security page](https://github.com/ast4alys/cdm/security)
 when the form is available. Include the affected version or commit, operating
 system, installation method, reproduction steps, impact, and any requested
 credit. Keep report details private until coordinated disclosure.

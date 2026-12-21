@@ -1,4 +1,4 @@
-const repository = 'opu-hossain/cdm';
+const repository = 'ast4alys/cdm';
 const releasesUrl = `https://github.com/${repository}/releases`;
 const apiUrl = `https://api.github.com/repos/${repository}/releases`;
 

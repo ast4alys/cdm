@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CHANGELOG = "CHANGELOG.md"
-REPO_URL = "https://github.com/opu-hossain/cdm"
+REPO_URL = "https://github.com/ast4alys/cdm"
 PLACEHOLDER = "_No changes recorded._"
 
 _SECTION_RE = re.compile(

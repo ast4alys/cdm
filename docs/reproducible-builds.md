@@ -61,5 +61,5 @@ source commit. It is attached to the release and included in `SHA256SUMS.txt`.
 The publish job uses GitHub's build-provenance attestation action for the
 assembled release files. Consumers can verify an asset against the workflow
 identity with `gh attestation verify <file> --repo
-opu-hossain/cdm`. Provenance is produced by the workflow, not by a maintainer
+ast4alys/cdm`. Provenance is produced by the workflow, not by a maintainer
 workstation.

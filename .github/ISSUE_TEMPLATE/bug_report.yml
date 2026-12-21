@@ -4,7 +4,7 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: Report vulnerabilities privately using the [security policy](https://github.com/opu-hossain/cdm/blob/main/SECURITY.md).
+      value: Report vulnerabilities privately using the [security policy](https://github.com/ast4alys/cdm/blob/main/SECURITY.md).
   - type: input
     id: version
     attributes:

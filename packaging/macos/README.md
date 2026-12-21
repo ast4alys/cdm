@@ -60,5 +60,5 @@ manifest's SHA-256 and optional Ed25519 signature.
 3. Install the `.pkg`; confirm the marker makes `cdm update apply` refuse and
    print the pkg guidance.
 4. Install through the cask; confirm `brew upgrade --cask cdm` is reported.
-5. Uninstall the pkg with `pkgutil --forget io.github.opu_hossain.cdm` and
+5. Uninstall the pkg with `pkgutil --forget io.github.ast4alys.cdm` and
    remove `/Applications/cdm.app`; confirm no marker or launch agent remains.

@@ -24,7 +24,7 @@ COPR can also build directly from the repository:
 
 ```sh
 copr-cli buildscm cdm \
-  --clone-url https://github.com/opu-hossain/cdm.git \
+  --clone-url https://github.com/ast4alys/cdm.git \
   --commit v0.3.1-rc1 \
   --spec packaging/fedora/cdm.spec
 ```

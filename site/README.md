@@ -1,6 +1,6 @@
 # CDM landing page
 
-The site is served from GitHub Pages at <https://opu-hossain.github.io/cdm/>. It uses static HTML, CSS, and JavaScript. The staging script copies the desktop app's logo and fonts into the output directory so GitHub Pages serves them locally.
+The site is served from GitHub Pages at <https://ast4alys.github.io/cdm/>. It uses static HTML, CSS, and JavaScript. The staging script copies the desktop app's logo and fonts into the output directory so GitHub Pages serves them locally.
 
 ## Preview locally
 

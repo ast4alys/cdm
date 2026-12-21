@@ -8,7 +8,7 @@ If you are starting from a fresh checkout, clone the repository after
 installing Git for Windows.
 
 ```powershell
-git clone https://github.com/opu-hossain/cdm.git
+git clone https://github.com/ast4alys/cdm.git
 Set-Location cdm
 ```
 

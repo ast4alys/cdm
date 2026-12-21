@@ -439,7 +439,7 @@ set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Core Download Manager")
 set(CPACK_PACKAGE_DESCRIPTION
     "Core Download Manager (cdm) is a segmented download manager with a Rust/GPUI desktop client, a CLI, a resident daemon, and optional Chromium/Firefox browser integration.")
 set(CPACK_PACKAGE_CONTACT "Core Download Manager maintainers")
-set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/opu-hossain/cdm")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/ast4alys/cdm")
 
 # Version service: scripts/version.py is the only reader of .release.toml.
 # It generates the C header used by `cdm --version` and `cdm doctor`.
@@ -535,7 +535,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i[3-6]86|x86)$")
 else()
     set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${CMAKE_SYSTEM_PROCESSOR}")
 endif()
-set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/opu-hossain/cdm")
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/ast4alys/cdm")
 set(CPACK_DEBIAN_PACKAGE_DESCRIPTION "${CPACK_PACKAGE_DESCRIPTION}")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
     "${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/conffiles"

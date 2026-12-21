@@ -499,9 +499,9 @@ def check_tree(root: Path = ROOT) -> list[str]:
         f"tag v{release.product}",
     )
 
-    flatpak = _read(root, "packaging/flatpak/io.github.opu_hossain.cdm.yml", errors)
+    flatpak = _read(root, "packaging/flatpak/io.github.ast4alys.cdm.yml", errors)
     _expect(
-        "packaging/flatpak/io.github.opu_hossain.cdm.yml",
+        "packaging/flatpak/io.github.ast4alys.cdm.yml",
         f"tag: v{release.product}",
         flatpak,
         errors,

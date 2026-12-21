@@ -20,7 +20,7 @@ The distro dependency scripts show the package names for [Debian and Ubuntu](pac
 ## Clone, build, and test on Linux
 
 ```sh
-git clone https://github.com/opu-hossain/cdm.git
+git clone https://github.com/ast4alys/cdm.git
 cd cdm
 cmake --preset dev
 cmake --build --preset dev

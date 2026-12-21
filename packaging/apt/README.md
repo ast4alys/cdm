@@ -8,9 +8,9 @@ that signed repository alongside the landing page. Users can install and
 upgrade with `apt`:
 
 ```sh
-curl -fsSL https://opu-hossain.github.io/cdm/apt/cdm-archive-keyring.gpg \
+curl -fsSL https://ast4alys.github.io/cdm/apt/cdm-archive-keyring.gpg \
   | sudo tee /usr/share/keyrings/cdm-archive-keyring.gpg >/dev/null
-echo 'deb [signed-by=/usr/share/keyrings/cdm-archive-keyring.gpg] https://opu-hossain.github.io/cdm/apt stable main' \
+echo 'deb [signed-by=/usr/share/keyrings/cdm-archive-keyring.gpg] https://ast4alys.github.io/cdm/apt stable main' \
   | sudo tee /etc/apt/sources.list.d/cdm.list
 sudo apt update
 sudo apt install cdm

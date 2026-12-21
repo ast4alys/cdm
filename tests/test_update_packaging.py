@@ -24,7 +24,7 @@ def check_macos() -> None:
         .replace("@CDM_MINIMUM_SYSTEM_VERSION@", "11.0")
     )
     plist = plistlib.loads(rendered.encode("utf-8"))
-    assert plist["CFBundleIdentifier"] == "io.github.opu_hossain.cdm"
+    assert plist["CFBundleIdentifier"] == "io.github.ast4alys.cdm"
     assert plist["CFBundleExecutable"] == "cdm-gui"
     assert plist["CFBundleShortVersionString"] == "0.4.0"
     assert plist["CFBundleVersion"] == "40501"

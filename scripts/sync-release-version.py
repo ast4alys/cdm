@@ -27,7 +27,7 @@ FILES = (
     "packaging/aur/cdm-bin/PKGBUILD",
     "packaging/aur/cdm-bin/.SRCINFO",
     "packaging/fedora/cdm.spec",
-    "packaging/flatpak/io.github.opu_hossain.cdm.yml",
+    "packaging/flatpak/io.github.ast4alys.cdm.yml",
     "install.sh",
     "browser/chromium/manifest.json",
     "browser/firefox/manifest.json",
@@ -157,12 +157,12 @@ def bump(kind, requested=None):
                          "packaging/fedora/cdm.spec")
     updated["packaging/fedora/cdm.spec"] = spec
 
-    flatpak = original["packaging/flatpak/io.github.opu_hossain.cdm.yml"]
-    updated["packaging/flatpak/io.github.opu_hossain.cdm.yml"] = replace_value(
+    flatpak = original["packaging/flatpak/io.github.ast4alys.cdm.yml"]
+    updated["packaging/flatpak/io.github.ast4alys.cdm.yml"] = replace_value(
         flatpak,
         f"tag: v{current.product}",
         f"tag: v{new.product}",
-        "packaging/flatpak/io.github.opu_hossain.cdm.yml",
+        "packaging/flatpak/io.github.ast4alys.cdm.yml",
     )
 
     install_script = original["install.sh"]

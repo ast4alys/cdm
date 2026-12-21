@@ -82,8 +82,8 @@ encrypted, its passphrase as `RELEASE_GPG_PASSPHRASE`:
 
 ```sh
 gpg --armor --export-secret-keys <FINGERPRINT> \
-  | gh secret set RELEASE_GPG_PRIVATE_KEY -R opu-hossain/cdm
-gh secret set RELEASE_GPG_PASSPHRASE -R opu-hossain/cdm --body '<passphrase>'
+  | gh secret set RELEASE_GPG_PRIVATE_KEY -R ast4alys/cdm
+gh secret set RELEASE_GPG_PASSPHRASE -R ast4alys/cdm --body '<passphrase>'
 ```
 
 The public key in `RELEASE_GPG_PUBLIC_KEY` can be the same key used for tag

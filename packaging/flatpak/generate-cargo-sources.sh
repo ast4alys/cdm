@@ -20,7 +20,7 @@ fi
 "$GENERATOR" -d "$ROOT/cdm-gui" "$OUT"
 echo "wrote $OUT"
 echo
-echo "Add this to the cdm module sources in io.github.opu_hossain.cdm.yml:"
+echo "Add this to the cdm module sources in io.github.ast4alys.cdm.yml:"
 echo "  - type: file"
 echo "    path: cargo-sources.json"
 echo

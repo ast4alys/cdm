@@ -4,7 +4,7 @@ pkgver=0.5.1rc2
 pkgrel=1
 pkgdesc="Core Download Manager with optional browser integration"
 arch=('x86_64' 'aarch64')
-url="https://github.com/opu-hossain/cdm"
+url="https://github.com/ast4alys/cdm"
 license=('MIT')
 depends=(
   'libnotify'
@@ -39,7 +39,7 @@ makedepends=(
 backup=('etc/xdg/autostart/cdm-daemon.desktop')
 install='cdm.install'
 _upstream_version="${pkgver/rc/-rc}"
-source=("$pkgname-$pkgver.tar.gz::https://github.com/opu-hossain/cdm/archive/refs/tags/v$_upstream_version.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::https://github.com/ast4alys/cdm/archive/refs/tags/v$_upstream_version.tar.gz")
 sha256sums=('SKIP')
 
 build() {

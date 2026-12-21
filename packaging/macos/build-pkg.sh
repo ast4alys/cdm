@@ -13,7 +13,7 @@ BUNDLE=""
 VERSION=""
 OUT_DIR="."
 MARKER="pkg"
-IDENTIFIER="io.github.opu_hossain.cdm"
+IDENTIFIER="io.github.ast4alys.cdm"
 
 while (($#)); do
   case "$1" in

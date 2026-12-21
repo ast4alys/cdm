@@ -1,15 +1,15 @@
 # Flatpak
 
-`io.github.opu_hossain.cdm.yml` builds cdm, `cdm-gui`, and the browser native
-host as the Flatpak `io.github.opu_hossain.cdm`.
+`io.github.ast4alys.cdm.yml` builds cdm, `cdm-gui`, and the browser native
+host as the Flatpak `io.github.ast4alys.cdm`.
 
 ## Local build
 
 ```sh
 flatpak install flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08 \
   org.freedesktop.Sdk.Extension.rust-stable//24.08
-flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.opu_hossain.cdm.yml
-flatpak run io.github.opu_hossain.cdm
+flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.ast4alys.cdm.yml
+flatpak run io.github.ast4alys.cdm
 ```
 
 The manifest builds the Rust GUI with `--share=network` because GPUI is consumed
