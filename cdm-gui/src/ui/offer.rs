@@ -21,8 +21,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, Bounds, Context, Entity, PathPromptOptions, Render, Subscription, TextOverflow, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, PathPromptOptions, Pixels, Render, Size, Subscription,
+    TextOverflow, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::ipc::browser::{
@@ -42,6 +42,10 @@ const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const OFFER_WIDTH: f32 = 560.;
 const INITIAL_REVIEW_HEIGHT: f32 = 332.;
+
+fn initial_review_size() -> Size<Pixels> {
+    size(px(OFFER_WIDTH), px(INITIAL_REVIEW_HEIGHT))
+}
 
 struct OfferSession {
     client: IpcClient,
@@ -114,6 +118,7 @@ pub struct OfferView {
     stop: Arc<AtomicBool>,
     selects_dirty: bool,
     cancel_pending: bool,
+    requested_size: Rc<Cell<Size<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -243,6 +248,7 @@ impl OfferView {
             stop,
             selects_dirty: false,
             cancel_pending: false,
+            requested_size: Rc::new(Cell::new(initial_review_size())),
             _subscriptions: subscriptions,
         };
         view.start_sync(cx);
@@ -935,10 +941,19 @@ impl Render for OfferView {
             return surface.p_4().child(content);
         }
 
+        let requested_size = Rc::clone(&self.requested_size);
         let measured_content = div()
             .w_full()
             .child(div().w_full().p_4().child(content))
-            .on_children_prepainted(|children, window, cx| {
+            .on_children_prepainted(move |children, window, cx| {
+                let initial_size = initial_review_size();
+                if !crate::platform::can_fit_browser_offer(
+                    window,
+                    initial_size,
+                    requested_size.get(),
+                ) {
+                    return;
+                }
                 let mut height = children[0].size.height.ceil();
                 if let Some(display) = window.display(cx) {
                     // Leave room for the bottom frame when content needs to scroll.
@@ -947,8 +962,17 @@ impl Render for OfferView {
                 }
                 // A logical pixel tolerates the round trip through Windows DPI scaling.
                 if (height - window.viewport_size().height).abs() > px(1.) {
+                    let requested_size = Rc::clone(&requested_size);
                     window.defer(cx, move |window, _| {
-                        window.resize(size(window.viewport_size().width, height));
+                        if crate::platform::can_fit_browser_offer(
+                            window,
+                            initial_size,
+                            requested_size.get(),
+                        ) {
+                            let size = size(window.viewport_size().width, height);
+                            requested_size.set(size);
+                            window.resize(size);
+                        }
                     });
                 }
             });
@@ -1050,12 +1074,12 @@ pub fn run(offer_id: u32) -> Result<(), String> {
             gpui_kit::init(cx);
             cx.set_text_rendering_mode(gpui_kit::TextRenderingMode::Grayscale);
             super::load_fonts(cx);
-            let initial_height = if FIT_BROWSER_OFFER_WINDOW {
-                INITIAL_REVIEW_HEIGHT
+            let initial_size = if FIT_BROWSER_OFFER_WINDOW {
+                initial_review_size()
             } else {
-                680.
+                size(px(OFFER_WIDTH), px(680.))
             };
-            let bounds = Bounds::centered(None, size(px(OFFER_WIDTH), px(initial_height)), cx);
+            let bounds = Bounds::centered(None, initial_size, cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -354,7 +354,33 @@ fn spawn(opener: &str, target: &str) -> bool {
         .is_ok()
 }
 
-pub(crate) const FIT_BROWSER_OFFER_WINDOW: bool = cfg!(windows);
+// GPUI Fast disables client-side resize gestures on Linux. The window manager
+// still controls native resize, maximize, and tiling.
+pub(crate) const FIT_BROWSER_OFFER_WINDOW: bool = cfg!(any(windows, target_os = "linux"));
+
+pub(crate) fn can_fit_browser_offer(
+    window: &gpui_kit::Window,
+    initial: Size<Pixels>,
+    requested: Size<Pixels>,
+) -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    if window.is_maximized()
+        || window.is_fullscreen()
+        || matches!(window.window_decorations(), gpui_kit::Decorations::Client { tiling } if tiling.is_tiled())
+    {
+        return false;
+    }
+
+    // With server-side decorations GPUI Fast does not expose tiled edges.
+    // Keep the compositor's viewport when it differs from our size requests.
+    let viewport = window.viewport_size();
+    [initial, requested].into_iter().any(|size| {
+        (viewport.width - size.width).abs() <= gpui_kit::px(1.)
+            && (viewport.height - size.height).abs() <= gpui_kit::px(1.)
+    })
+}
 
 /// Tell the native host that the GPUI native window exists. The descriptor is
 /// intentionally inherited only for this one-byte handshake.

@@ -241,6 +241,13 @@ Hello-capable clients use one persistent v2 progress socket and a v20
 offer-event subscription with reconnect reconciliation. Legacy clients retain
 their polling behavior.
 
+On Windows and stacking Linux desktops such as GNOME, KDE Plasma, and XFCE,
+the download offer uses a compact, content-fitting layout with client-side
+resizing disabled. Tiling window managers such as Hyprland, Sway, and i3
+manage the offer as a normal tiled window. On Linux, GPUI Fast 0.1.20 does
+not advertise fixed-size hints on Wayland or X11, so the compositor or
+window manager controls the outer window bounds.
+
 ## Detect and download media
 
 Media detection is active by default on permitted HTTP(S) pages, including
@@ -326,10 +333,8 @@ installation never edits a browser profile automatically.
 - **Host not found or access denied:** rerun `cdm browser install` with the
   correct browser flag and ID. Restart the browser after registering the host.
 - **Popup cannot open:** cdm needs a graphical desktop session and a matching
-  `cdm-gui` beside `cdm_native_host`, on `PATH`, or set through `CDM_GUI_BINARY`. Wayland/Hyprland
-  should treat the offer as a normal resizable utility window; float it with a
-  window rule if desired. Run the daemon
-  and browser as the same user and check
+  `cdm-gui` beside `cdm_native_host`, on `PATH`, or set through
+  `CDM_GUI_BINARY`. Run the daemon and browser as the same user and check
   `~/.local/state/cdm/daemon.log`, `native-host.log`, and
   `gui.log` for IPC or download errors.
 - **Browser still has a partial file:** the browser may start writing before
