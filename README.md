@@ -1,12 +1,12 @@
 # Core Download Manager (cdm)
 
-[Project website](https://opu-hossain.github.io/cdm/) · [Downloads on GitHub](https://github.com/opu-hossain/cdm/releases)
+[Project website](https://opu-hossain.github.io/cdm/) · [Downloads on GitHub](https://github.com/opu-hossain/cdm/releases) · [Documentation](docs/README.md)
 
 cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optional Chromium and Firefox browser integration. The current `v0.5.1-rc2` release supports Linux. A native Windows 11 x64 port ships as an unsigned installer while code signing is pending. macOS is planned.
 
 ## Status
 
-The current release is [`v0.5.1-rc2`](https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc2) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, an unsigned Windows setup EXE, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md), [key rotation](docs/key-rotation.md), and [reproducible builds](docs/reproducible-builds.md).
+The current release is [`v0.5.1-rc2`](https://github.com/opu-hossain/cdm/releases/tag/v0.5.1-rc2) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, an unsigned Windows setup EXE, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md).
 
 When a release includes Windows, download `cdm-<version>-windows-x86_64-setup.exe`
 from that release. The installer is not Authenticode-signed yet, so Windows
@@ -19,9 +19,6 @@ CLI from a new terminal. Choose **Browser setup** after installation to load
 the bundled extensions in Chrome, Edge, or Firefox.
 
 To build the port from source, follow the [Windows contributor guide](packaging/windows/README.md).
-For extension activation, see the [Windows browser setup guide](docs/browser-integration.md#register-on-windows).
-
-The download engine, SQLite persistence, and IPC contracts are platform-neutral, with OS-specific code isolated behind the `src/platform/*` interfaces. The [platform port plan](docs/platform-port.md) tracks remaining work and acceptance gates. Supported browser extensions are loaded as unpacked or temporary extensions.
 
 ## Features
 
@@ -30,7 +27,7 @@ The download engine, SQLite persistence, and IPC contracts are platform-neutral,
 - **Desktop GUI:** A Rust/GPUI client (`cdm-gui`) for adding single or multiple URLs, managing downloads and queues, viewing speed and ETA, searching history, and choosing Light/Dark/System theme. `cdm gui` launches the matching `cdm-gui` (same IPC protocol) from `$CDM_GUI_BINARY`, the directory containing `cdm`, or `PATH`.
 - **CLI:** Add, pause, resume, cancel, list, and export/import settings and history as JSON.
 - **Browser handoff:** Optional Chrome/Chromium and Firefox extensions offer supported downloads for confirmation; filters, context menus, and optional site-specific browser-session sharing are available.
-- **Video:** Download detected videos from the extension toolbar popup, including available YouTube resolutions and supported streaming video. See [video downloads](#video-downloads).
+- **Video:** Download detected videos from the extension toolbar popup, including available YouTube resolutions and supported streaming video. See [media downloads](#media-downloads).
 - **Desktop extras:** On-demand or login-started daemon, notifications, optional tray and clipboard review, and an optional external antivirus scanner.
 
 ## Install a release
@@ -132,7 +129,7 @@ libraries. Portable tarballs require the matching shared-library ABI on the
 target system.
 
 Install the build dependencies for your Linux distribution first. The package
-lists and helper scripts are in [CONTRIBUTING.md](CONTRIBUTING.md#development-dependencies).
+lists and helper scripts are in [CONTRIBUTING.md](CONTRIBUTING.md#linux-development-dependencies).
 These commands install cdm system-wide under `/usr/local`; the install also
 writes `/etc/xdg/autostart/cdm-daemon.desktop`, so it needs administrator access.
 Before replacing an existing installation, CMake stops any CDM daemon running
@@ -152,9 +149,9 @@ sudo cmake --install build
 Run the daemon and GUI as your normal user, without `sudo`. A graphical session
 with XDG autostart starts the daemon at the next login; the CLI and GUI can also
 start it on demand. Browser integration needs a separate extension install and
-per-user native-host registration; see [browser integration](docs/browser-integration.md).
+per-user native-host registration.
 To build and run the test suite before installing, follow
-[CONTRIBUTING.md](CONTRIBUTING.md#clone-build-and-test).
+[CONTRIBUTING.md](CONTRIBUTING.md#clone-build-and-test-on-linux).
 
 ## Quick start
 
@@ -170,29 +167,27 @@ cdm daemon status
 cdm log tail -n 50
 ```
 
-Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. `cdm log path` lists each process log destination and `cdm log tail` reads the daemon log without requiring a running daemon; `cdm doctor` prints version, platform, paths, daemon status, config health, and recent log lines for support; `CDM_LOG_LEVEL=debug cdm daemon` enables one-off verbose logging and `CDM_LOG_NATIVE=1` also sends records to the platform log (`syslog`/`os_log`/`OutputDebugString`). `cdm config` reads and writes the daemon's live settings; the daemon validates and persists them atomically, while the GUI's Settings dialog uses the same path. Configuration lives in `~/.config/cdm/config.toml` (or the platform equivalent), the database in `~/.local/share/cdm/`, and logs in `~/.local/state/cdm/`. A `cdm.portable` marker next to the executable keeps all of them under a sibling `cdm-portable/` tree; `CDM_CONFIG_HOME`, `CDM_DATA_HOME`, `CDM_CACHE_HOME`, `CDM_STATE_HOME`, and `CDM_RUNTIME_DIR` override individual locations. See [`docs/config.md`](docs/config.md) for every key, default, and range.
+Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. Run `cdm doctor` for the installed version, paths, daemon status, and recent log lines. Use `cdm log path` to find logs and `cdm config` to manage daemon settings.
 
 ## Browser integration
 
-The optional extensions hand supported GET downloads to cdm. Per-origin consent can include bounded Cookie, User-Agent and Referer context; Authorization headers, POST bodies, Blob/data URLs, and browser-internal URLs are unsupported. Browser cancellation is best effort and can leave a partial browser file. See [browser integration](docs/browser-integration.md) for setup and limits.
+The optional extensions hand supported GET downloads to cdm. Sites can share bounded session context with per-origin consent. Authorization headers require a separate opt-in. POST bodies, Blob/data URLs, and browser-internal URLs are unsupported. Browser cancellation is best effort and can leave a partial browser file.
 
 ## Media downloads
 
-Chromium and Firefox detect downloadable audio, video, and supported HLS and DASH streams by default on sites the extensions can access. Start playback and open the extension toolbar popup to choose a file, stream, or available YouTube quality. The selection opens a confirmation in cdm. See [media downloads](docs/media.md) for supported formats.
+Chromium and Firefox detect downloadable audio, video, and supported HLS and DASH streams by default on sites the extensions can access. Start playback and open the extension toolbar popup to choose a file, stream, or available YouTube quality. The selection opens a confirmation in cdm.
 
 Browser-captured session values stay in memory. The proxy password uses the OS keyring when one is available (`password = "@keyring"` in `config.toml`), then `CDM_PROXY_PASSWORD`, and only falls back to a plaintext `0600` file on headless systems without a keyring. Cookies and per-download credentials remain plaintext local storage; ordinary JSON exports omit secrets.
 
 ## Daemon lifecycle
 
-Graphical sessions with XDG autostart start the packaged daemon at login. `cdm daemon status`, `cdm daemon disable`, and `cdm daemon enable` control the current user's autostart setting. See [daemon startup at login](docs/daemon-autostart.md) for behavior and exit codes.
+Graphical sessions with XDG autostart start the packaged daemon at login. `cdm daemon status`, `cdm daemon disable`, and `cdm daemon enable` control the current user's autostart setting.
 
 ## Roadmap
 
 - **macOS native port:** add adapters for IPC, daemon lifecycle, filesystem and process primitives, and desktop integration while keeping the download, database, and browser JSON contracts unchanged.
 - **Windows release qualification:** verify the signed setup on clean Windows 11 x64 accounts, including upgrades, browser offers and retained download state.
 - **Browser extension store packaging:** publish the Chrome/Chromium and Firefox extensions through their stores instead of manual unpacked or temporary installs.
-
-The [platform port plan](docs/platform-port.md) describes the portability boundaries and native acceptance gates.
 
 ## License
 

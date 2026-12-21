@@ -156,4 +156,4 @@ The `publish-apt` job imports `APT_GPG_PRIVATE_KEY`. To rotate:
 - [ ] Rotate the affected CI secret; audit workflow runs and release assets.
 - [ ] Rebuild or re-sign any release that used the compromised key.
 - [ ] Publish a replacement version; do not mutate existing release tags.
-- [ ] Record the incident in `docs/security-response.md` follow-up notes.
+- [ ] Record the incident in the private advisory or post-mortem. See the [security policy](../SECURITY.md#disclosure).

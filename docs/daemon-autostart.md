@@ -22,7 +22,7 @@ commands to 260 characters. [Windows Run registry keys](https://learn.microsoft.
 entry state and the serving daemon's PID when reachable. The daemon's
 per-user singleton remains in effect across Windows login sessions.
 
-## Linux packages and source installs
+## Linux
 
 The DEB, RPM, Arch, and system-wide source install put
 `cdm-daemon.desktop` in `/etc/xdg/autostart`. A graphical session that
@@ -35,7 +35,7 @@ for `/usr` uses `/usr/bin/cdm`; a source build configured for `/usr/local`
 uses `/usr/local/bin/cdm`. A source install needs permission to install the
 system-wide entry in `/etc/xdg/autostart`.
 
-## Control it for your account
+### Control login startup
 
 Run these as your normal user, without `sudo`:
 
@@ -66,10 +66,8 @@ an already running daemon or other operational failure, and 2 for an invalid
 `cdm daemon` argument. Errors and usage go to stderr; status and autostart
 confirmations go to stdout.
 
-Disabling autostart does not stop a daemon that is already running or cancel
-downloads. It also does not disable on-demand startup: opening the GUI or
-CLI, or sending a download from the browser native host, can start the
-daemon when needed. `cdm daemon` continues to work manually.
+Disabling autostart affects future logins. The running daemon keeps serving
+downloads, and the GUI, CLI, and browser native host can still start it on demand.
 
 The package owns only the system-wide entry. On upgrade, a per-user
 disable override stays in effect. Uninstall leaves user settings and
@@ -117,12 +115,8 @@ The daemon takes a per-user advisory lock before opening its database or
 IPC listener. If two login sessions or an on-demand request start it at the
 same time, only one process becomes the serving daemon.
 
-The IPC listener is `$XDG_RUNTIME_DIR/cdm.sock` when that variable names an
-absolute path. Without it, the listener uses
-`~/.local/share/cdm/ipc.sock`; without a usable home directory, it falls
-back to `/tmp/cdm_UID.sock` for the numeric user ID. The lock follows the
-same location choice, using `cdm.lock` beside the runtime socket or in
-`~/.local/share/`, and `/tmp/cdm_UID.lock` for the final fallback.
+The lock path follows the [IPC endpoint](ipc.md). Run `cdm doctor` to see
+the resolved paths.
 
 ## Upgrading a source installation
 

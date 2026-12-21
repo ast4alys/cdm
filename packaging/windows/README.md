@@ -2,8 +2,7 @@
 
 The Windows port targets Windows 11 x64 on local NTFS. The release candidate
 uses one offline per-user setup EXE. Run the commands below from the
-repository root in x64 PowerShell. Use the [VM test guide](../../docs/windows-testing.md)
-for interactive smoke tests and release acceptance.
+repository root in x64 PowerShell. Use the [VM smoke tests](#vm-smoke-tests) for an interactive check.
 
 If you are starting from a fresh checkout, clone the repository after
 installing Git for Windows.
@@ -145,7 +144,7 @@ existing stage from the same build.
 
 Use `cdm-<version>-windows-x86_64-setup.exe` for installer testing. The setup
 includes its MSI and cabinet. Build intermediates are under `setup\internal`.
-Use the [VM test guide](../../docs/windows-testing.md) to verify the installed
+Use the [VM smoke tests](#vm-smoke-tests) to verify the installed
 app, CLI, and browser handoff. Generated `build-windows-*` directories and
 `cdm-gui\target` are ignored by Git. Remove individual build directories once
 you have saved the setup EXE and any logs you need.
@@ -246,17 +245,17 @@ reviewers for `windows-signing` and `windows-qualification`. The existing
 `UPDATE_SIGNING_KEY` supplies the Ed25519 release feed key.
 
 1. Push the matching release tag from a commit on `main`, or dispatch
-   **Release** at that revision with both candidate inputs empty.
+   **Release (signed Windows)** at that revision with both candidate inputs empty.
 2. Download `windows-signed-candidate` from the successful run. It also runs
    the Linux regression workflow. Keep
    `candidate.json` and `build.json` with the evidence. The signing job
    timestamps and verifies the three first-party programs, the lifecycle DLL,
    the MSI, the detached Burn engine, and the final setup before recording the
    SHA-256. The MSI stays in the bundle.
-3. Run the [qualification matrix](../../docs/windows-testing.md#qualify-the-signed-candidate).
+3. Run the [qualification matrix](#qualify-the-signed-candidate).
    Retain installer logs, platform and browser details, and Linux test logs
    with the completed qualification JSON.
-4. Dispatch **Release** again at the same tag or its exact commit. Supply that
+4. Dispatch **Release (signed Windows)** again at the same tag or its exact commit. Supply that
    run ID as `candidate_run` and the completed JSON as `qualification`.
    Approve the qualification environment after reviewing the record and logs.
    Publication verifies the candidate SHA-256 again, adds it to the Linux
@@ -287,3 +286,121 @@ walks the PE import graph and copies its transitive runtime DLLs and vcpkg
 notices. The manifest requests the FFmpeg libraries without the CLI or
 GPL/nonfree features. The pinned port may include built-in codecs. The
 runtime backend copies packets without opening an encoder.
+
+## VM smoke tests
+
+Use a Windows 11 x64 VM with a standard user account. Test the staged desktop
+in a directory with spaces and repeat the smoke test after installing setup.
+Run from the staged or installed directory in PowerShell.
+
+```powershell
+.\cdm.exe doctor
+.\cdm-gui.exe --ipc-version | Write-Output
+.\cdm.exe gui
+.\cdm.exe daemon status
+.\cdm.exe cli list
+.\cdm.exe update status
+```
+
+Compare the IPC version to [the daemon protocol](../../docs/ipc.md). The GUI
+should start one daemon. An installed setup should report `msi` as the
+installation source, and `update apply` should give manual upgrade instructions.
+
+Serve a test file from a separate PowerShell with Python installed.
+
+```powershell
+$origin = New-Item -ItemType Directory (Join-Path $env:TEMP "cdm-origin-$([guid]::NewGuid())")
+[IO.File]::WriteAllBytes((Join-Path $origin.FullName 'hello.bin'), [byte[]](0..255))
+python -m http.server 8765 --bind 127.0.0.1 --directory $origin.FullName
+```
+
+Download `http://127.0.0.1:8765/hello.bin` and compare its hash to the source
+with `Get-FileHash`. Check Reveal in file manager, tray actions with the GUI
+closed, tray recovery after Explorer restarts, and notification suppression.
+Enable and disable login startup with `cdm.exe daemon enable` and
+`cdm.exe daemon disable`, signing out and back in after each change.
+Check the installer and dashboard at normal and high DPI.
+
+### Browser matrix
+
+In clean Chrome, Chromium, Edge, and Firefox profiles, follow the
+[staged browser registration instructions](../../docs/browser-integration.md#register-a-staged-build-or-a-separate-extension-copy).
+For Chrome, Edge, and Firefox, repeat with the installed extension and host
+registration from setup. Record the browser and extension versions, extension
+ID, native host manifest and executable, and registry view. Use
+`reg query <key> /ve /reg:32` and `/reg:64` to inspect the registrations.
+
+Use loopback fixtures to check capture, confirmation, dismissal, and progress
+for direct files and supported [media](../../docs/media.md). Confirm that
+acceptance creates one daemon job and dismissal returns control to the browser.
+Check offer expiry, host disconnect, readiness timeout, and missing or
+mismatched GUI in a copied stage. Verify installed host registrations are
+removed on uninstall.
+
+### Qualify the signed candidate
+
+Use a clean Windows 11 x64 VM snapshot with two standard accounts and no
+developer tools or extra runtime dependencies. Match the setup SHA-256,
+publisher, and timestamp to the candidate record before disconnecting the
+external network. Keep the verified setup intact. Use distinct Burn and MSI
+logs for each install attempt.
+
+```powershell
+$setup = (Resolve-Path .\cdm-*-windows-x86_64-setup.exe).Path
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
+    Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, UBR
+Get-FileHash -LiteralPath $setup -Algorithm SHA256
+Get-AuthenticodeSignature -LiteralPath $setup |
+    Format-List Status, SignerCertificate, TimeStamperCertificate
+Start-Process -FilePath $setup -ArgumentList '/log', "`"$env:TEMP\cdm-clean-install.log`"" -Wait
+```
+
+| Case | Evidence |
+| --- | --- |
+| Offline install | Install without elevation. Check one Installed Apps entry, CLI/GUI startup, login opt-in off, and a recoverable offline `update check` error. |
+| Running upgrade and resume | Leave a ranged transfer active on the older version. Exercise Retry and Cancel with a busy GUI or native host. After upgrading, compare queue IDs, completed hashes, HTTP ranges, login, settings, and browser registrations. |
+| RC ordering and downgrade | Verify RC-to-stable ordering and that an older setup cannot replace the newer version in place. Record package versions and fixture hashes. |
+| Rollback | Check cancellation with a busy GUI. On a disposable snapshot, deny writes to the older install's `browser` directory to attempt a later failure with the exact candidate. Restore the ACL and verify files and integrations against the pre-upgrade record. Use the separate rollback fixture for deterministic failure after file writes. |
+| Uninstall and second account | Check cancellation, default state retention, optional state removal, and preservation of completed downloads. Verify unrelated Run/native messaging values and the other user's installation survive. |
+| Missing and modified payload | On a clean snapshot, verify separate truncated and modified setup copies fail without installing anything. Record their hashes and recheck the original. |
+| PATH opt-in and cleanup | Check unchecked and checked installs, persistence during upgrade, and cleanup on clearing the choice or uninstalling. |
+| Staged and installed desktop | Run the smoke tests and browser matrix. Verify repair or upgrade leaves the daemon from a separate staged installation running. |
+| Windows power actions | In a disposable VM, use `powercfg /a` and verify Sleep and Shutdown after the queue drains. Record power events, daemon logs, and queue/file state after waking or restarting. |
+
+Build the deterministic rollback fixture from the newer staged desktop in the
+x64 developer shell with the pinned WiX tools.
+
+```powershell
+$version = python -B scripts/version.py get product
+$msiVersion = python -B scripts/version.py windows-msi
+python -B tests/build_windows_rollback_fixture.py "$packageBuild\stage" "$packageBuild\rollback" --product-version $version --numeric-version $msiVersion
+```
+
+Archive the [Windows desktop tests](#clean-desktop-build-and-tests) and Linux
+CTest and Rust results from the candidate workflow or its exact commit.
+Record evidence for each passed check in the unpacked candidate directory.
+
+```powershell
+$candidate = Get-Content .\candidate.json -Raw | ConvertFrom-Json
+$checks = [ordered]@{}
+@(
+    'offline_install', 'running_upgrade_resume', 'rc_to_stable_and_downgrade',
+    'rollback', 'uninstall_and_second_account', 'missing_and_modified_payload',
+    'path_opt_in_and_cleanup',
+    'windows_ctest_rust_protocol', 'staged_desktop', 'installed_desktop_login_tray',
+    'browser_staged_and_installed', 'linux_full_ctest_and_rust', 'windows_sleep_and_shutdown'
+) | ForEach-Object { $checks[$_] = @{ result = 'pending'; evidence = '' } }
+[ordered]@{
+    version = $candidate.version
+    msi_version = $candidate.msi_version
+    commit = $candidate.commit
+    sha256 = $candidate.sha256
+    tester = ''
+    windows_build = ''
+    linux_environment = ''
+    checks = $checks
+} | ConvertTo-Json -Depth 5 | Set-Content .\qualification.json
+```
+
+Keep the completed record alongside the logs and supply it with the candidate
+run ID during [publication](#release-signing-and-publication).

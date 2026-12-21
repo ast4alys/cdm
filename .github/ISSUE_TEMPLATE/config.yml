@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/opu-hossain/cdm/blob/main/SECURITY.md
+    about: Follow the private reporting instructions in the security policy.
+  - name: Ask a question
+    url: https://github.com/opu-hossain/cdm/discussions
+    about: Ask for help or discuss an idea with other users.
+  - name: Read the documentation
+    url: https://github.com/opu-hossain/cdm/blob/main/docs/README.md
+    about: Find setup, troubleshooting, and contributor guides.

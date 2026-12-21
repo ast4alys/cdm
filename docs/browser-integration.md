@@ -96,7 +96,7 @@ that browser's cdm registration. Run removal with the same config directory
 used for installation. If the registry value points elsewhere, cdm leaves it
 in place and reports a conflict.
 
-See the [Windows browser matrix](windows-testing.md#browser-matrix) for the
+See the [Windows browser matrix](../packaging/windows/README.md#browser-matrix) for the
 remaining real-browser qualification. The Brave, Opera, and Vivaldi flags
 are available on Linux.
 
@@ -351,17 +351,3 @@ Required permissions are `downloads`, `nativeMessaging`, `activeTab`,
 HTTP(S) host access.
 Optional `cookies` is requested by the site-specific user gesture. Extension
 context enablement and correlated headers are held in memory.
-
-## Phase 3 verification status
-
-On 2026-12-03, the Debug suite passes 51/51 targets, including Node
-extension/options tests, native-host JSON/context tests, local HTTP/IPC refresh
-tests, and isolated registration tests for all seven flags. The staged
-native-host binary also passes its protocol smoke. Chrome/Chromium and Firefox
-are the release browser targets; Edge, Brave, Opera, and Vivaldi registration
-flags are shipped but their extension smoke is deferred by user decision.
-Installed-browser visual/handshake smoke for Chromium and Firefox
-remains a manual release acceptance check: load each extension, register its
-host, verify confirmation and progress, test consent on/off,
-filters/exclusions and explicit menu bypass, and verify refresh success/failure
-against a local HTTP fixture.

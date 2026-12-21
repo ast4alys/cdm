@@ -23,7 +23,7 @@ def read(name: str) -> str:
 def check_docs() -> None:
     security = read("SECURITY.md")
     for needle in ("Supported versions", "min_supported", "3 business days",
-                   "docs/security-response.md"):
+                   "Triage and severity", "Disclosure", "Dependabot"):
         assert needle in security, f"SECURITY.md missing {needle!r}"
 
     key_rotation = read("docs/key-rotation.md")
@@ -39,10 +39,6 @@ def check_docs() -> None:
     for needle in ("SOURCE_DATE_EPOCH", "scripts/gen-sbom.py",
                    "check-reproducible-build.sh", "SLSA"):
         assert needle in reproducible, f"reproducible docs missing {needle!r}"
-
-    response = read("docs/security-response.md")
-    for needle in ("Triage and severity", "Disclosure", "Dependabot"):
-        assert needle in response, f"security response missing {needle!r}"
 
 
 def check_automation() -> None:

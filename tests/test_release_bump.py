@@ -40,7 +40,7 @@ FILES = (
     "cdm-gui/build.rs",
     "README.md",
     "CONTRIBUTING.md",
-    "docs/RELEASE_NOTES.md",
+    "SECURITY.md",
     "docs/RELEASE_CHECKLIST.md",
     ".github/workflows/release.yml",
 )
@@ -116,6 +116,7 @@ def check_versions(root, product, package, arch, extension):
     assert changelog_section(changelog, product)
     assert package in read("docs/RELEASE_CHECKLIST.md")
     assert f"v{product}" in read("docs/RELEASE_CHECKLIST.md")
+    assert_security_versions(read("SECURITY.md"), product)
     assert version(root, "tag") == f"v{product}"
     base, _, rc = product.partition("-rc")
     major, minor, patch = map(int, base.split("."))
@@ -200,6 +201,16 @@ def next_free_rc(root, base):
     return (max(used) if used else 1) + 1
 
 
+def assert_security_versions(security, product):
+    major, minor, _ = map(int, product.split("-", 1)[0].split("."))
+    rows = re.findall(r"^\| .* \| (?:Yes|No) \| (?:Yes|No) \|$", security, re.M)
+    assert rows[0] == f"| `{major}.{minor}.x` (current) | Yes | Yes |"
+    if minor:
+        assert rows[1] == f"| `{major}.{minor - 1}.x` (previous) | Yes | No |"
+    older = f"`{major}.{minor - 2}.x` and older" if minor > 1 else "All earlier versions"
+    assert rows[1 + bool(minor):] == [f"| {older} | No | No |"]
+
+
 def expect_failure(root, name, old, new):
     path = root / name
     original = path.read_text(encoding="utf-8")
@@ -208,6 +219,8 @@ def expect_failure(root, name, old, new):
     try:
         result = check(root)
         assert result.returncode != 0, f"{name}: a {old!r} mismatch passed"
+        if name == "SECURITY.md":
+            assert "SECURITY.md: supported versions table" in result.stderr
     finally:
         path.write_text(original, encoding="utf-8")
 
@@ -240,6 +253,11 @@ def check_mismatches(root, current):
                        '"version": "9.9.9.9"')
     for name in ("README.md", "CONTRIBUTING.md", "docs/RELEASE_CHECKLIST.md"):
         expect_failure(root, name, current["product"], "9.9.9-rc1")
+    major, minor, _ = current["base"].split(".")
+    expect_failure(root, "SECURITY.md",
+                   f"`{major}.{minor}.x` (current)", "`9.9.x` (current)")
+    expect_failure(root, "SECURITY.md",
+                   "(current) | Yes | Yes |", "(current) | No | No |")
     expect_failure(root, "CHANGELOG.md",
                    f"## [{current['product']}]", "## [9.9.9-rc1]")
     expect_failure(root, "CMakeLists.txt", "emit-c", "emit-nope")
@@ -324,7 +342,7 @@ def check_manifests(root, current):
     assert "channel" in result.stderr
 
 
-def main():
+def test_release_bump():
     with tempfile.TemporaryDirectory(prefix="cdm-release-bump-") as temp:
         root = pathlib.Path(temp)
         fixture(root)
@@ -349,7 +367,8 @@ def main():
         )
         before_changelog = changelog_path.read_text(encoding="utf-8")
         before_release = changelog_section(before_changelog, current["product"])
-        before_notes = (root / "docs/RELEASE_NOTES.md").read_text(encoding="utf-8")
+        security_path = root / "SECURITY.md"
+        before_security = security_path.read_bytes()
 
         first_rc = next_free_rc(root, base)
         second_rc = first_rc + 1
@@ -368,7 +387,7 @@ def main():
         assert "Snapshot this unreleased entry." not in changelog_section(
             after_changelog, "Unreleased"
         )
-        assert (root / "docs/RELEASE_NOTES.md").read_text(encoding="utf-8") == before_notes
+        assert security_path.read_bytes() == before_security
         assert "- [x]" not in (root / "docs/RELEASE_CHECKLIST.md").read_text()
         bump(root, "rc")
         check_versions(root, f"{base}-rc{second_rc}", f"{base}~rc{second_rc}",
@@ -402,11 +421,13 @@ def main():
         (root / "CHANGELOG.md").unlink()
         bump(root, "patch", success=False)
         assert (root / ".release.toml").read_bytes() == before
+        assert_security_versions(security_path.read_text(encoding="utf-8"),
+                                 f"{major_base}-rc1")
 
 
 if __name__ == "__main__":
     try:
-        main()
+        test_release_bump()
     except AssertionError as error:
         print(error, file=sys.stderr)
         raise

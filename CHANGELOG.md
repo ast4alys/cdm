@@ -73,7 +73,7 @@ _No changes recorded._
 - Phase 7 release hardening: `scripts/verify-release-tag.py` verifies annotated release tags and requires a verifiable signature for stable releases; `scripts/cdm-release tag` signs when a key is configured and refuses an unsigned stable tag; `docs/key-rotation.md` documents rotation and revocation.
 - Deterministic CycloneDX SBOM generation (`scripts/gen-sbom.py`), GitHub build-provenance attestations for release files, optional cosign checksum signatures, and `DOWNLOADMGR_REPRODUCIBLE_BUILD` with `SOURCE_DATE_EPOCH` plus `scripts/check-reproducible-build.sh` for two-pass binary comparison.
 - Manifest `kill_switch` support in the parser, persisted state, policy decision, CLI status/check output, and apply refusal, alongside staged `rollout` controls exposed as workflow-dispatch inputs.
-- Dependabot configuration for GitHub Actions and the `cdm-gui` Cargo workspace, a supported-versions table and response timelines in `SECURITY.md`, and the detailed process in `docs/security-response.md`.
+- Dependabot configuration for GitHub Actions and the `cdm-gui` Cargo workspace, a supported-versions table and response timelines and triage procedures in [SECURITY.md](SECURITY.md).
 - A two-minor-line deprecation and compatibility policy (`docs/deprecation-policy.md`); `scripts/version.py` computes `min_supported`, and generated update manifests publish it automatically instead of pinning it to the release version.
 
 ### Changed

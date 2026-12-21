@@ -17,7 +17,7 @@
 
 Use the build commands below on Linux. On Windows, follow the
 [Windows contributor guide](packaging/windows/README.md) for native toolchain
-setup, clean builds and packaging. Use the [Windows VM test guide](docs/windows-testing.md)
+setup, clean builds and packaging. Use the [Windows VM test guide](packaging/windows/README.md#vm-smoke-tests)
 for installer and browser qualification.
 
 ```sh
@@ -104,7 +104,7 @@ and Claude Code.
 
 ## Docs
 
-- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform ports: `docs/platform-port.md`; release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `docs/security-response.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
+- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform guides: [documentation index](docs/README.md#packaging--platform-guides); release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `SECURITY.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
 - Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec), `packaging/flatpak/`.
 - `.release.toml` is parsed only by `scripts/version.py`; update manifests come from `scripts/gen-update-manifest.py` and `packaging/update-manifest.schema.json`.
 - `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.
@@ -125,5 +125,5 @@ and Claude Code.
 - Always load and follow the `gpui-kit` and `gpui-kit-design-guides` skills before modifying `cdm-gui/src/`.
 - Import GPUI primitives from `gpui_kit::*` and styled controls from `gpui_kit::component::*` (`Button`, `Progress`, `Input`, `Table`, `Dialog`, `Label`, `IconName`).
 - Initialize windows exclusively via `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets)`, `gpui_kit::init(cx)`, and `gpui_kit::open_window(...)`. Use `AllAssets` because the row/category icons come from the full Lucide catalog, not the default component subset.
-- Keep platform branches out of `src/ui/` and `src/model.rs`: desktop opening belongs in `src/platform.rs`, and socket/transport details belong in `src/ipc/transport.rs` (see `docs/ui/cross-platform.md`).
+- Keep platform branches out of `src/ui/` and `src/model.rs`: desktop opening belongs in `src/platform.rs`, and socket/transport details belong in `src/ipc/transport.rs` (see [desktop platform boundaries](CONTRIBUTING.md#desktop-platform-boundaries)).
 - For UI tests, use `gpui-kit` headless UI integration testing (`#[gpui_kit::test]` / `TestAppContext`) and keep `cargo test -p cdm-gui` passing offline.

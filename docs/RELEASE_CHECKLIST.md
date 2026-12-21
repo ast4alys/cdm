@@ -3,11 +3,7 @@
 This checklist covers the Linux packages and the Windows 11 x64 release gate. Check an item after its verification run passes.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
 
-## GitHub Actions
-
-Pull requests to `main` and `dev` run the Linux **Verify** job and **Windows CI**. The shared **Check for build inputs** job skips heavy checks for documentation-only changes, with browser integration and daemon autostart documentation treated as test inputs. **Windows CI** runs the desktop, Rust, and protocol checks from one test build. **Windows package** builds and inspects the offline setup; run it manually to download an unsigned installer. Publication uses the Linux distro build jobs and runs the optimized C and browser tests before producing the Ubuntu packages.
-
-When enabling required checks on `main`, use the Linux and Windows check names shown on a passing pull request. The Windows check runs on GitHub-hosted infrastructure and requires no signing secrets.
+## Release workflows
 
 Preview the GitHub release notes with `python3 -B scripts/release-commits.py <tag>` from a full checkout. Confirm the commit range starts after the previous release tag, including RC tags, and ends at the new tag.
 
@@ -19,7 +15,7 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 
 ## Scope
 
-- [ ] Confirm the release version in `.release.toml`, CMake, and the PKGBUILD agrees (2026-12-12).
+- [ ] Run `python3 -B scripts/version.py check` to verify the synchronized release references and security support table.
 - [ ] Confirm the README, download site and release notes reflect verified Windows and Linux support and the macOS roadmap.
 - [ ] Confirm browser integration is described as manual unpacked/temporary extension installation with per-user native-host registration (2026-12-03 source review).
 
@@ -59,17 +55,17 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 - [ ] Confirm the signed `update-<channel>.json` lists the Linux packages and the sole Windows setup EXE with matching SHA-256 values.
 - [ ] Confirm `SHA256SUMS.txt`, `install.sh`, and the update manifests are attached to the matching release.
 - [ ] Check `releases/latest/download/update-stable.json` and `update-rc.json` for each channel already published. Check that their asset URLs point to the matching version tags. On an existing RC install, select the RC channel before checking for its update notification.
-- [ ] Verify Authenticode on the signed Windows build. Run the [Windows VM qualification matrix](windows-testing.md#qualify-the-signed-candidate) against the exact setup SHA-256 and archive the logs.
+- [ ] For signed Windows releases, verify Authenticode and run the [Windows VM qualification matrix](../packaging/windows/README.md#qualify-the-signed-candidate) against the exact setup SHA-256. Archive the logs.
 - [ ] Check the public Windows asset list contains one `cdm-<version>-windows-x86_64-setup.exe` and the download page points to it.
 - [ ] On a native macOS runner, build the app bundle and pkg with `packaging/macos/`, sign and notarize both, verify the `app-bundle`/`pkg` markers and bundle rollback, and generate `appcast.xml` with `scripts/gen-appcast.py`.
 
-## Release hardening (Phase 7)
+## Release integrity
 
-- [ ] Confirm the release tag is annotated and, for a stable release, signed by a key in `docs/key-rotation.md`; run `python3 scripts/verify-release-tag.py <tag> --require-signed`.
+- [ ] Confirm the release tag is annotated. For a stable release, follow the [tag signing runbook](key-rotation.md) and run `python3 scripts/verify-release-tag.py <tag> --require-signed`.
 - [ ] Generate `cdm-sbom.cdx.json` with `scripts/gen-sbom.py` and confirm it lists every published asset with a matching SHA-256.
 - [ ] Confirm GitHub provenance was created for the release assets and `gh attestation verify <file> --repo opu-hossain/cdm` succeeds.
 - [ ] Run `scripts/check-reproducible-build.sh` with a fixed `SOURCE_DATE_EPOCH` (matching `cdm` and `cdm_native_host` binaries, 2026-12-12).
-- [ ] Confirm the manifest `min_supported` follows `docs/deprecation-policy.md`, and set `rollout`/`kill_switch` deliberately for the release.
+- [ ] Confirm the manifest `min_supported` follows the [deprecation policy](deprecation-policy.md), and review the release’s `rollout` and `kill_switch` values.
 - [ ] Review open Dependabot pull requests and confirm no unpatched security advisory affects the release.
 
 ## Publish only after acceptance

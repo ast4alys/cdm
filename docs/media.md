@@ -26,9 +26,8 @@ On Windows, the daemon can run adaptive YouTube jobs from IPC offers. After a
 daemon restart, unfinished transfers that require browser context stay paused until
 a fresh offer supplies it. The daemon starts the tracks over and scans the
 published output, including any separate audio file, before reporting completion.
-Live browser handoff on Windows is a Phase 6 verification item.
 
-### Direct files and segmented streams
+## Direct files and segmented streams
 
 Direct audio and video are offered as observed files, including MP4 or WebM
 delivered in byte ranges. HLS and DASH keep **Automatic quality** as the
@@ -48,12 +47,6 @@ The popup shows **Transfer finished / Finishing file…** during local merging,
 verification or scanning, instead of presenting that interval as a stalled
 network download. Completion is still reported only after that work succeeds.
 
-The former external
-site downloader has been removed. Existing
-site-tool records remain readable in SQLite, but attempting to resume one
-fails with **External site downloads are no longer supported**. Historical IPC
-message numbers and database columns remain reserved for upgrade compatibility.
-
 | Format | Implemented path | Limits |
 |---|---|---|
 | Direct video and combined YouTube MP4 | `src/engine/engine_runner.c` ordinary HTTP engine | Requires a usable direct media URL; protected and blob URLs are unsupported by the ordinary HTTP engine. |
@@ -71,9 +64,7 @@ a private NTFS stage tied to the job and reservation. DASH shares the HLS asset
 downloader across platforms and keeps separate resume state for each track.
 The resume journal tracks manifest layout, validators and SHA-256 digests.
 Missing or changed validators and damaged assets trigger another download.
-Browser context lives in memory and is lost on daemon restart. Existing
-schema v19 rows with a verified stream layout still use their saved manifest
-checks and require a successful remux.
+Browser context lives in memory and is lost on daemon restart.
 
 After a complete HLS transfer, CDM tries to remux the staged output
 in process. Plain HLS downloads can retain their original container if remuxing
@@ -91,7 +82,7 @@ Run `cmake --build build -j` and
 HTTP fixtures bind to `127.0.0.1`. Installed-browser checks with real HLS and
 DASH streams remain part of [release qualification](RELEASE_CHECKLIST.md).
 
-### Capture and acquisition
+## Capture and acquisition
 
 The browser combines passive MIME observation with DOM and YouTube player
 probes. It records the tab and frame generation at request start and drops
@@ -110,7 +101,7 @@ require a matching HTTP 206 and exact Content-Range. A self-contained DASH
 SegmentBase downloads the complete asset, preserving embedded index offsets.
 Authenticated segmented transfers remain scoped to the manifest origin.
 
-### Native remux dependencies
+## Native remux dependencies
 
 The Linux and Windows media runtimes link libavformat, libavcodec and
 libavutil. Linux discovers the libraries using pkg-config. The Windows

@@ -34,6 +34,7 @@ FILES = (
     "cdm-gui/Cargo.toml",
     "cdm-gui/Cargo.lock",
     changelog.CHANGELOG,
+    version_service.SECURITY_POLICY,
     *DOCS,
 )
 
@@ -101,6 +102,8 @@ def bump(kind, requested=None):
     updated[".release.toml"] = version_service.update_release_text(
         original[".release.toml"], new, ".release.toml"
     )
+    security = version_service.SECURITY_POLICY
+    updated[security] = version_service.update_security_policy(original[security], new)
 
     pkgbuild = original["packaging/arch/PKGBUILD"]
     updated["packaging/arch/PKGBUILD"] = one(

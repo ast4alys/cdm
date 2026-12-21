@@ -1,7 +1,5 @@
 # Reproducible builds and provenance
 
-Phase 7 makes the release build inputs explicit and adds a deterministic SBOM.
-
 ## Compiler settings
 
 Configure with `-DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON` and a fixed
