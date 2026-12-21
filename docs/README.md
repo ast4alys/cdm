@@ -21,7 +21,6 @@
 
 - [Packaging overview](../packaging/README.md)
 - [Windows build, packaging, and qualification](../packaging/windows/README.md)
-- [macOS packaging](../packaging/macos/README.md)
 - [Chromium extension](../browser/chromium/README.md)
 - [Firefox extension](../browser/firefox/README.md)
 - [Project website](../site/README.md)

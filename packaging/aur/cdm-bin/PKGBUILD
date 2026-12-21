@@ -1,50 +1,42 @@
 # Maintainer: Opu Hossain <opuhossain@tutamail.com>
-# Binary AUR package built from the published Arch release asset.
 pkgname=cdm-bin
 pkgver=0.5.1rc2
 pkgrel=1
 pkgdesc="Core Download Manager with optional browser integration (binary release)"
-arch=('x86_64' 'aarch64')
+arch=('x86_64')
 url="https://github.com/ast4alys/cdm"
 license=('MIT')
-depends=(
-  'libnotify'
-  'mesa'
-  'curl'
-  'sqlite'
-  'openssl'
-  'libxml2'
-  'ffmpeg'
-  'glib2'
-  'libxkbcommon'
-  'libxkbcommon-x11'
-  'libxcb'
-  'libxau'
-  'libxdmcp'
-  'wayland'
-  'fontconfig'
-  'freetype2'
-  'glibc'
-  'gcc-libs'
-)
+depends=('ca-certificates' 'expat' 'fontconfig' 'freetype2' 'glibc' 'libgcc'
+         'libpng' 'libstdc++' 'libxau' 'libxcb' 'libxdmcp' 'zlib' 'bzip2'
+         'libgpg-error' 'e2fsprogs')
+optdepends=('mesa: graphics drivers' 'vulkan-icd-loader: Vulkan support'
+            'glib2: desktop settings tools')
 provides=('cdm' 'cdm-gui')
 conflicts=('cdm')
 backup=('etc/xdg/autostart/cdm-daemon.desktop')
 install='cdm-bin.install'
-_upstream_version="${pkgver/rc/-rc}"
-_release_url="https://github.com/ast4alys/cdm/releases/download/v${_upstream_version}"
+options=('!strip' '!debug')
 
-source_x86_64=("cdm-${_upstream_version}-linux-x86_64.pkg.tar.zst::${_release_url}/cdm-${_upstream_version}-linux-x86_64.pkg.tar.zst")
-source_aarch64=("cdm-${_upstream_version}-linux-aarch64.pkg.tar.zst::${_release_url}/cdm-${_upstream_version}-linux-aarch64.pkg.tar.zst")
+_upstream_version="${pkgver/rc/-rc}"
+_image="cdm-${_upstream_version}-linux-x86_64.AppImage"
+source_x86_64=("$url/releases/download/v${_upstream_version}/$_image")
+noextract=("$_image")
+# Release publication replaces the placeholder with the signed SHA256SUMS entry.
 sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
 
 package() {
-  local archive
-  case "$CARCH" in
-    x86_64) archive="cdm-${_upstream_version}-linux-x86_64.pkg.tar.zst" ;;
-    aarch64) archive="cdm-${_upstream_version}-linux-aarch64.pkg.tar.zst" ;;
-    *) error "unsupported architecture: $CARCH" ;;
-  esac
-  bsdtar -xf "$srcdir/$archive" -C "$pkgdir" usr etc
+  local image="$srcdir/$_image"
+  cd "$srcdir"
+  chmod +x "$image"
+  rm -rf -- squashfs-root
+  "$image" --appimage-extract >/dev/null
+
+  install -d "$pkgdir/usr/bin" "$pkgdir/usr/lib/cdm"
+  cp -a squashfs-root/usr/{bin,lib} "$pkgdir/usr/lib/cdm/"
+  cp -a squashfs-root/usr/share "$pkgdir/usr/"
+  cp -a squashfs-root/etc "$pkgdir/"
+  ln -s ../../share "$pkgdir/usr/lib/cdm/share"
+  for binary in cdm cdm-gui cdm_native_host; do
+    ln -s "../lib/cdm/bin/$binary" "$pkgdir/usr/bin/$binary"
+  done
 }

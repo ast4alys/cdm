@@ -25,7 +25,6 @@ FILES = (
     "packaging/aur/cdm-bin/PKGBUILD",
     "packaging/aur/cdm-bin/.SRCINFO",
     "packaging/fedora/cdm.spec",
-    "packaging/flatpak/io.github.ast4alys.cdm.yml",
     "packaging/update-manifest.schema.json",
     "packaging/windows/prepare-msi.py",
     "packaging/windows/browser-setup.html",
@@ -96,11 +95,10 @@ def check_versions(root, product, package, arch, extension):
     assert "_upstream_version=\"${pkgver/rc/-rc}\"" in read("packaging/arch/PKGBUILD")
     assert f"pkgver={arch}" in read("packaging/aur/cdm-bin/PKGBUILD")
     assert f"pkgver = {arch}" in read("packaging/aur/cdm-bin/.SRCINFO")
-    assert f"v{product}" in read("packaging/aur/cdm-bin/.SRCINFO")
+    srcinfo = read("packaging/aur/cdm-bin/.SRCINFO")
+    assert f"noextract = cdm-{product}-linux-x86_64.AppImage" in srcinfo
+    assert f"/v{product}/cdm-{product}-linux-x86_64.AppImage" in srcinfo
     assert f"CDM_VERSION_DEFAULT=\"{product}\"" in read("install.sh")
-    assert f"tag: v{product}" in read(
-        "packaging/flatpak/io.github.ast4alys.cdm.yml"
-    )
     spec = read("packaging/fedora/cdm.spec")
     assert f"Version:        {product.split('-rc')[0]}" in spec
     assert f"v{product}.tar.gz" in spec
@@ -240,8 +238,6 @@ def check_mismatches(root, current):
                    'CDM_VERSION_DEFAULT="9.9.9-rc1"')
     expect_failure(root, "packaging/fedora/cdm.spec",
                    f"v{current['product']}.tar.gz", "v9.9.9-rc1.tar.gz")
-    expect_failure(root, "packaging/flatpak/io.github.ast4alys.cdm.yml",
-                   f"tag: v{current['product']}", "tag: v9.9.9-rc1")
     expect_failure(root, "cdm-gui/Cargo.toml",
                    f'version = "{current["product"]}"', 'version = "9.9.9"')
     expect_failure(root, "cdm-gui/Cargo.lock",

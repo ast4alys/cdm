@@ -6,7 +6,7 @@ cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optio
 
 ## Status
 
-The current release is [`v0.5.1-rc2`](https://github.com/ast4alys/cdm/releases/tag/v0.5.1-rc2) on GitHub Releases. It provides Linux DEB, RPM, Arch, AppImage, and portable tarball assets, an unsigned Windows setup EXE, a checksum-verified `install.sh`, update manifests, a CycloneDX SBOM, and GitHub build provenance. Signed APT and Fedora COPR channels are published when their repository credentials are configured. Stable tags require a verified signature. See the [changelog](CHANGELOG.md).
+The current release is [`v0.5.1-rc2`](https://github.com/ast4alys/cdm/releases/tag/v0.5.1-rc2). Linux releases publish a GPG-signed DEB, AppImage, and portable tarball on GitHub and distribute packages through APT and Fedora COPR. Arch users can build from the included PKGBUILD. Releases also include an unsigned Windows setup EXE, `install.sh`, update manifests, a CycloneDX SBOM, checksums, and GitHub build provenance. Stable tags require a verified signature. See the [changelog](CHANGELOG.md).
 
 When a release includes Windows, download `cdm-<version>-windows-x86_64-setup.exe`
 from that release. The installer is not Authenticode-signed yet, so Windows
@@ -60,22 +60,46 @@ chmod +x cdm-0.5.1-rc2-linux-x86_64.AppImage
 AppImage installs are replaced in place by `cdm update apply` with a
 `.previous` copy retained for rollback.
 
-### Arch Linux
+### Debian and Ubuntu
 
-Install the published package directly:
+Use the same signed amd64 repository on Debian 13 and Ubuntu 24.04 or later.
 
 ```sh
-sudo pacman -U https://github.com/ast4alys/cdm/releases/download/v0.5.1-rc2/cdm-0.5.1-rc2-linux-x86_64.pkg.tar.zst
+curl -fsSL https://ast4alys.github.io/cdm/apt/cdm-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/cdm-archive-keyring.gpg >/dev/null
+echo 'deb [signed-by=/usr/share/keyrings/cdm-archive-keyring.gpg] https://ast4alys.github.io/cdm/apt stable main' \
+  | sudo tee /etc/apt/sources.list.d/cdm.list
+sudo apt update && sudo apt install cdm
 ```
 
-The binary AUR package (`cdm-bin`) and the in-repo `packaging/arch/PKGBUILD`
-track the same release.
+For release candidates, use `rc` in place of `stable`. The stable suite becomes
+available with the first stable DEB published to the repository.
 
-### Flatpak
+### Fedora
 
-The Flatpak manifest lives in `packaging/flatpak/`. Build and install it with
-`flatpak-builder` from the repository; see
-[`packaging/flatpak/README.md`](packaging/flatpak/README.md).
+```sh
+sudo dnf copr enable ast4alys/cdm && sudo dnf install cdm
+```
+
+For maintainers, copy the GitHub webhook URL from COPR **Settings → Integrations**
+and make sure the path ends with `/<project-UUID>/cdm/`. In GitHub **Settings →
+Webhooks → Add webhook**, paste it under **Payload URL**, choose
+`application/json`, and select **Branch or tag creation** for release tags.
+COPR Auto-rebuild uses the tag to build `packaging/fedora/cdm.spec`.
+[Applying COPR webhooks to GitHub tags](https://docs.copr.fedorainfracloud.org/user_documentation.html#webhooks)
+
+### Arch Linux
+
+Install Arch's `base-devel` and `git` packages, then build the release as a regular
+user.
+
+```sh
+git clone https://github.com/ast4alys/cdm.git
+cd cdm/packaging/arch
+makepkg -si
+```
+
+Automated `cdm-bin` publishing is paused until AUR registration reopens.
 
 ## Build presets
 
@@ -94,7 +118,7 @@ cmake --preset package  # Release, /usr prefix, cdm-gui, reproducible flags
 
 ## Install a locally built package
 
-Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.5.1-rc2`, so adjust them if your checkout pins a different version. Published release assets use architecture-suffixed names instead, such as `cdm-0.5.1-rc2-linux-amd64.deb`, `cdm-0.5.1-rc2-linux-x86_64.rpm`, and `cdm-0.5.1-rc2-linux-x86_64.pkg.tar.zst`.
+Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.5.1-rc2`, so adjust them if your checkout pins a different version. The release DEB uses an architecture-suffixed name such as `cdm-0.5.1-rc2-linux-amd64.deb`.
 
 ### Debian or Ubuntu
 

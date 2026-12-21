@@ -170,6 +170,13 @@ jobs:
       - name: Verify release metadata consistency
         run: python3 -B tests/test_release_bump.py
 
+      - name: Check Linux packaging script syntax
+        run: |
+          for script in packaging/{appimage/build,apt/publish-apt-repo,deb/build-release,tarball/build-bundle}.sh \
+              packaging/{arch,aur/cdm-bin}/PKGBUILD scripts/sign-linux-release.sh; do
+            bash -n "$script"
+          done
+
       - name: Verify configuration and hardening documentation
         run: |
           python3 -B tests/test_config_schema.py .

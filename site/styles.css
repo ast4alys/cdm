@@ -172,6 +172,9 @@ h2 { margin-top: 12px; font-size: clamp(2.4rem, 4.7vw, 4.3rem); }
 .windows-note { color: var(--muted); font-size: .8rem; }
 .windows-note strong { color: var(--text); }
 .download-resources { display: flex; flex-wrap: wrap; gap: 8px 15px; color: var(--accent); font-size: .82rem; }
+#apt-install { margin-top: 32px; }
+#apt-install p { margin-top: 8px; color: var(--muted); font-size: .88rem; }
+#apt-install pre { overflow-x: auto; padding: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font: .82rem/1.5 var(--mono); }
 
 .roadmap-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-block: 27px 8px; }
 .roadmap-grid article { border-top: 2px solid var(--accent); }

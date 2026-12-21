@@ -8,8 +8,8 @@ has moved.
 | --- | --- | --- | --- |
 | Git release tags | GPG or SSH signing key | Maintainer workstation | Repository docs / allowed-signers file |
 | Update manifest digests | Ed25519 PEM | `UPDATE_SIGNING_KEY` secret | `DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX` build option |
-| Linux package signatures | GPG key | `RELEASE_GPG_PRIVATE_KEY` / `RELEASE_GPG_PASSPHRASE` | `RELEASE_GPG_PUBLIC_KEY`; `.sig` files beside release packages |
-| `SHA256SUMS.txt` (optional) | cosign key | `COSIGN_PRIVATE_KEY` / `COSIGN_PASSWORD` | GitHub release signature |
+| Linux packages and `SHA256SUMS.txt.asc` | GPG key | `RELEASE_GPG_PRIVATE_KEY` / `RELEASE_GPG_PASSPHRASE` | `RELEASE_GPG_PUBLIC_KEY`; `.sig` files beside release packages |
+| `SHA256SUMS.txt.sig` (optional) | cosign key | `COSIGN_PRIVATE_KEY` / `COSIGN_PASSWORD` | GitHub release signature |
 | APT repository | GPG key | `APT_GPG_PRIVATE_KEY` | `gh-pages/apt/cdm-archive-keyring.gpg` |
 
 ## Git tag signing
@@ -72,10 +72,10 @@ Create a new tag only for a new version; existing tags stay immutable.
 ## Linux package signing (GPG)
 
 The release `publish` job imports `RELEASE_GPG_PRIVATE_KEY` and writes a
-detached binary OpenPGP signature (`<package>.sig`) beside every Linux package:
-DEB, RPM, Arch `.pkg.tar.zst`, portable tarball, and AppImage. `pacman -U`
-consumes the Arch signature directly after importing the release public key;
-other packages can be checked with `gpg --verify <package>.sig <package>`.
+detached binary OpenPGP signature (`<package>.sig`) beside the DEB, portable
+tarball, and AppImage. Verify an asset with
+`gpg --verify <package>.sig <package>` or check the signed checksum list with
+`gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt`.
 
 Store the ASCII-armored secret key as `RELEASE_GPG_PRIVATE_KEY` and, if it is
 encrypted, its passphrase as `RELEASE_GPG_PASSPHRASE`:

@@ -7,11 +7,11 @@ After `scripts/cdm-release bump` changes the version, all checkboxes reset. Date
 
 Preview the GitHub release notes with `python3 -B scripts/release-commits.py <tag>` from a full checkout. Confirm the commit range starts after the previous release tag, including RC tags, and ends at the new tag.
 
-Push a new matching annotated tag from the intended release commit on `main` to build and publish the Linux packages and unsigned Windows installer. If the current version is already tagged at an older commit, bump the version before tagging the new commit. Use `./scripts/cdm-release bump rc` for the next release candidate. Keep the previous tag in place. Stable tags require a verified signature.
+Push a new matching annotated tag from the intended release commit on `main` to build and publish the Linux release artifacts and unsigned Windows installer. If the current version is already tagged at an older commit, bump the version before tagging the new commit. Use `./scripts/cdm-release bump rc` for the next release candidate. Keep the previous tag in place. Stable tags require a verified signature.
 
 For signed Windows releases, dispatch **Release (signed Windows)** from that tag or its exact commit to build and sign the candidate, then dispatch it again with the candidate run ID and qualification JSON to publish. Manual version and channel inputs assert the values from `.release.toml`. Set rollout or withdrawal when dispatching the active tag for a channel. See [release signing and publication](../packaging/windows/README.md#release-signing-and-publication).
 
-The default **Release** workflow publishes an unsigned Windows installer in one tag run. Linux packages receive detached GPG `.sig` files from `RELEASE_GPG_PRIVATE_KEY`, `SHA256SUMS.txt` is cosign-signed, and the update feed is Ed25519-signed. The signed Windows candidate/qualification flow is retained in `release-signed.yml` and is used once an Authenticode certificate and signing runner are available. See [unsigned releases](../packaging/windows/README.md#unsigned-releases).
+The default **Release** workflow publishes an unsigned Windows installer in one tag run. Both release workflows use `RELEASE_GPG_PRIVATE_KEY` to sign the DEB, AppImage, and tarball with detached `.sig` files and to publish `SHA256SUMS.txt.asc`. Cosign still produces `SHA256SUMS.txt.sig` when configured, and the update feed is Ed25519-signed. The signed Windows candidate/qualification flow is retained in `release-signed.yml` and is used once an Authenticode certificate and signing runner are available. See [unsigned releases](../packaging/windows/README.md#unsigned-releases).
 
 ## Scope
 
@@ -27,37 +27,34 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 - [ ] Run `cdm daemon status`, `disable`, and `enable` in an isolated user environment; verify the output and exit codes in [daemon startup](daemon-autostart.md).
 - [ ] Start `cdm daemon` twice and verify one serving PID; restart after `SIGKILL` to check stale socket recovery.
 - [ ] Upgrade a direct CMake install while its daemon is running. Confirm it exits before replacement and that the next launch uses the new binary.
-- [ ] Verify the installed Rust GUI (`cdm-gui`), `cdm cli` commands, and native browser host from a clean prefix. The Rust GUI unit/interaction suite passes headlessly and `cdm-gui` builds in the Fedora and Ubuntu package containers; visual interaction is still unchecked.
+- [ ] Verify the installed Rust GUI (`cdm-gui`), `cdm cli` commands, and native browser host from a clean prefix. The Rust GUI unit/interaction suite passes headlessly and `cdm-gui` has built in Fedora and Ubuntu package containers; visual interaction is still unchecked.
 - [ ] On a release desktop, inspect queue schedules/actions, category editing, tray controls, clipboard review, and both GUI themes. Confirm dialogs before destructive actions.
 - [ ] In installed Chromium and Firefox, load each extension and register its native host. Verify confirmation/progress, context consent, filters/exclusions, context menus, and URL refresh against a local HTTP server.
 - [ ] Download ffmpeg-generated HLS and DASH VOD over `127.0.0.1` and verify both published outputs contain playable video and audio with ffprobe (2026-09-28).
 - [ ] Confirm direct video/HLS/DASH offers through the in-frame picker in both installed browsers; verify in-process remuxing and confirm that unsupported YouTube site streams are not offered.
 - [ ] Confirm staged `/etc/xdg/autostart/cdm-daemon.desktop`, desktop launcher, browser extension files, `cdm-gui` (DEB/RPM), and native-host binary are present (`DESTDIR` install and DEB/RPM file-list inspection, 2026-12-03).
 
-## Package checks
+## Linux package checks
 
-- [ ] Build a DEB and inspect/install it on Debian or Ubuntu. A Ubuntu 24.04 container dry run built the DEB with `cdm-gui` and ran 51/51 CTest targets (2026-12-03); installation and runtime checks remain pending. Arch-host CPack generation and file-list inspection also pass.
-- [ ] Build an RPM and inspect/install it on Fedora 45 x86_64 (2026-12-12). A fresh container resolved the required dependencies, installed the package, and reported matching CLI and GUI versions. The package includes the native host, browser bundles, and autostart entry.
-- [ ] Build the Arch package with `./scripts/cdm-release arch` on Arch and inspect/install it with `pacman -U`. The in-repo PKGBUILD builds the C core and `cdm-gui`; the published Arch asset is also consumed by the `cdm-bin` AUR package.
-- [ ] Verify local CPack package names and versions against `.release.toml`: `cdm-0.5.1-rc2-Linux.deb` / `.rpm`, internal version `0.5.1~rc2`. Release workflows copy them to architecture-specific names; those published artifacts remain unchecked.
-- [ ] Verify the Arch PKGBUILD source checksum before publication; it currently uses `sha256sums=('SKIP')`.
-- [ ] Check each package's dependencies, file list, autostart entry, and remove/upgrade behavior.
+- [ ] Run **Distribution package metadata** to validate the Fedora spec.
+- [ ] Verify the Ubuntu release job reuses one production build for the AppImage, portable tarball, and DEB. Inspect dependencies, installed files, autostart, browser registration, and remove/upgrade behavior.
+- [ ] Confirm the released DEB has internal version `0.5.1~rc2` and install it on clean Debian 13 and Ubuntu 24.04 amd64 systems. Run the CLI and GUI and verify media remuxing against the bundled libraries.
+- [ ] Install the portable tarball with `install.sh` into a clean prefix. Verify the script rejects a modified archive and that `cdm update apply` and `rollback` work.
+- [ ] Run the AppImage on a clean Linux host and verify `cdm update apply` replaces it and retains a `.previous` copy.
 
 ## Distribution channels
 
-- [ ] Build the portable tarball with `packaging/tarball/build-bundle.sh` and install it with `install.sh` into a clean prefix; verify the SHA-256 check rejects a modified archive and that `cdm update apply`/`rollback` work on the versioned layout.
-- [ ] Build the AppImage with `packaging/appimage/build.sh` on a clean host; run it, then verify `cdm update apply` replaces it and keeps a `.previous` copy.
-- [ ] Publish the Arch package and `cdm-bin` to AUR; install it on a clean Arch machine and confirm `pacman -Syu` upgrades it.
-- [ ] If AUR publication is enabled, set `AUR_SSH_KNOWN_HOSTS` to the independently verified SSH host key entry for `aur.archlinux.org`. The publication job pins the checksum of the x86_64 binary archive it uploads to GitHub and advertises that architecture in the AUR recipe.
-- [ ] Publish the signed APT repository to `gh-pages`; on a clean Debian/Ubuntu machine add the key and source, then install and upgrade with `apt`.
-- [ ] Build the Fedora COPR spec (`packaging/fedora/cdm.spec`) and install/upgrade from COPR on a clean Fedora machine.
-- [ ] Build the Flatpak from `packaging/flatpak/` and run it; for Flathub, replace the network build with vendored cargo sources first.
-- [ ] Confirm the signed `update-<channel>.json` lists the Linux packages and the sole Windows setup EXE with matching SHA-256 values.
-- [ ] Confirm `SHA256SUMS.txt`, `install.sh`, and the update manifests are attached to the matching release.
+- [ ] Configure `APT_GPG_PRIVATE_KEY` and, if needed, `APT_GPG_PASSPHRASE`. Confirm the release stages the DEB, detached signature, signed suite metadata, and `cdm-archive-keyring.gpg` under `apt/` on `gh-pages`.
+- [ ] Verify the main website and the [APT repository](https://ast4alys.github.io/cdm/apt/) after the release-driven Pages deploy and again after a site-only deploy. Under `dists/stable/`, check `InRelease`, `Release`, `Release.gpg`, and `main/binary-amd64/Packages` after a stable release. For an RC, check the same files under `dists/rc/`. Install and upgrade on Debian and Ubuntu.
+- [ ] Verify the [local Arch installation](../packaging/README.md#arch-linux) with `makepkg -si`. Automated `cdm-bin` publishing is paused until AUR registration reopens.
+- [ ] Copy the GitHub webhook URL from COPR **Settings → Integrations**. Make sure the path ends with `/<project-UUID>/cdm/` so COPR can match release tags such as `v0.5.1-rc2` to the `cdm` package.
+- [ ] In GitHub **Settings → Webhooks → Add webhook**, paste the COPR URL into **Payload URL**, select `application/json`, and under **Let me select individual events** select **Branch or tag creation** for release tags. Confirm the next release tag delivery queues a build from the matching tag in COPR. [COPR webhook documentation](https://docs.copr.fedorainfracloud.org/user_documentation.html#webhooks)
+- [ ] On a clean Fedora system, run `sudo dnf copr enable ast4alys/cdm && sudo dnf install cdm` and verify upgrades from COPR.
+- [ ] Confirm GitHub Releases contains the DEB, AppImage, and portable tarball with detached GPG signatures, the signing public key, `SHA256SUMS.txt` and its GPG signature, `install.sh`, and the update manifests.
+- [ ] Confirm the signed `update-<channel>.json` lists the Linux artifacts and the sole Windows setup EXE with matching SHA-256 values.
 - [ ] Check `releases/latest/download/update-stable.json` and `update-rc.json` for each channel already published. Check that their asset URLs point to the matching version tags. On an existing RC install, select the RC channel before checking for its update notification.
 - [ ] For signed Windows releases, verify Authenticode and run the [Windows VM qualification matrix](../packaging/windows/README.md#qualify-the-signed-candidate) against the exact setup SHA-256. Archive the logs.
 - [ ] Check the public Windows asset list contains one `cdm-<version>-windows-x86_64-setup.exe` and the download page points to it.
-- [ ] On a native macOS runner, build the app bundle and pkg with `packaging/macos/`, sign and notarize both, verify the `app-bundle`/`pkg` markers and bundle rollback, and generate `appcast.xml` with `scripts/gen-appcast.py`.
 
 ## Release integrity
 
@@ -71,7 +68,7 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 ## Publish only after acceptance
 
 - [ ] Create the matching `v0.5.1-rc2` tag from the intended commit and verify its signature.
-- [ ] Generate `SHA256SUMS.txt` from the exact files to upload, then run `sha256sum -c SHA256SUMS.txt` in that directory.
+- [ ] Generate `SHA256SUMS.txt` from the exact files to upload, then run `gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt` and `sha256sum -c SHA256SUMS.txt` in that directory.
 - [ ] Upload artifacts, checksums, SBOM, provenance, and release notes to the matching release.
 - [ ] Check each public download URL and installation command on a clean target.
 

@@ -454,7 +454,7 @@ def check_tree(root: Path = ROOT) -> list[str]:
     )
     _expect(
         "packaging/aur/cdm-bin/PKGBUILD",
-        f"cdm-${{_upstream_version}}-linux-x86_64.pkg.tar.zst",
+        f"cdm-${{_upstream_version}}-linux-x86_64.AppImage",
         aur,
         errors,
         "binary asset source",
@@ -495,15 +495,6 @@ def check_tree(root: Path = ROOT) -> list[str]:
         "packaging/fedora/cdm.spec",
         f"v{release.product}.tar.gz",
         spec,
-        errors,
-        f"tag v{release.product}",
-    )
-
-    flatpak = _read(root, "packaging/flatpak/io.github.ast4alys.cdm.yml", errors)
-    _expect(
-        "packaging/flatpak/io.github.ast4alys.cdm.yml",
-        f"tag: v{release.product}",
-        flatpak,
         errors,
         f"tag v{release.product}",
     )

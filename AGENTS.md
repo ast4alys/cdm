@@ -61,7 +61,7 @@ ctest --test-dir build --output-on-failure
 
 ## Release and CI
 
-- Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora/Flatpak packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
+- Version lives in `.release.toml` and is mirrored into README, CONTRIBUTING, release docs, PKGBUILD, both browser manifests, `install.sh`, the AUR/Fedora packaging metadata, and the Rust crate. Change it only via `./scripts/cdm-release bump rc [N]|rcreset|stable|patch|minor|major` (or `scripts/sync-release-version.py`); `tests/test_release_bump.py` enforces consistency.
 - CPack derives package versions from `.release.toml`. Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before building DEB/RPM, and build on the target distro for correct library deps.
 - Release workflow only publishes tags matching the resolved `.release.toml` version from a commit on `main`. It generates GitHub release notes from the commit range between release tags. Version bumps continue to maintain the curated `CHANGELOG.md`.
 - The default **Release** workflow publishes Linux packages plus an unsigned Windows setup in one tag run; Linux packages carry detached GPG `.sig` files. The signed Windows candidate/qualification flow is retained in `.github/workflows/release-signed.yml` for when an Authenticode certificate is available. See [Windows packaging](packaging/windows/README.md).
@@ -105,7 +105,7 @@ and Claude Code.
 ## Docs
 
 - Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform guides: [documentation index](docs/README.md#packaging--platform-guides); release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `SECURITY.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
-- Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec), `packaging/flatpak/`.
+- Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec).
 - `.release.toml` is parsed only by `scripts/version.py`; update manifests come from `scripts/gen-update-manifest.py` and `packaging/update-manifest.schema.json`.
 - `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.
 

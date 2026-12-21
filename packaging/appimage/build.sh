@@ -45,13 +45,15 @@ rm -rf "$APPDIR"
 mkdir -p "$APPDIR"
 
 echo "==> Building cdm ${VERSION} AppDir (${ARCH})" >&2
-cmake -S "$ROOT" -B "$BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DBUILD_TESTING=OFF \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON \
-    -DDOWNLOADMGR_BUILD_RUST_GUI=ON
-cmake --build "$BUILD_DIR" --parallel "$(nproc)"
+if [[ "${CDM_PACKAGE_FROM_BUILD:-0}" != "1" ]]; then
+    cmake -S "$ROOT" -B "$BUILD_DIR" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON \
+        -DDOWNLOADMGR_BUILD_RUST_GUI=ON
+    cmake --build "$BUILD_DIR" --parallel "$(nproc)"
+fi
 DESTDIR="$APPDIR" cmake --install "$BUILD_DIR"
 
 for binary in cdm cdm-gui cdm_native_host; do

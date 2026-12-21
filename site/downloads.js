@@ -5,8 +5,6 @@ const apiUrl = `https://api.github.com/repos/${repository}/releases`;
 const packages = {
   appimage: { label: 'AppImage', button: 'Download .AppImage', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.AppImage$/ },
   deb: { label: 'DEB', button: 'Download .deb', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.deb$/ },
-  rpm: { label: 'RPM', button: 'Download .rpm', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.rpm$/ },
-  arch: { label: 'Arch package', button: 'Download .zst', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.pkg\.tar\.zst$/ },
   tar: { label: 'portable archive', button: 'Download .tar.gz', pattern: /^cdm-.+-linux-(?:x86_64|amd64)\.tar\.gz$/ },
 };
 
@@ -31,8 +29,6 @@ function detectPlatform(browser, hints) {
     (!arch || arch === 'x86') && /\b(?:x86_64|x64|amd64)\b/.test(identity) && !/\b(?:aarch64|arm\w*)\b/.test(identity);
   let format = 'appimage';
   if (/\b(?:ubuntu|debian|linux mint)\b/.test(agent)) format = 'deb';
-  if (/\b(?:fedora|rhel|red hat)\b/.test(agent)) format = 'rpm';
-  if (/\b(?:arch linux|archlinux)\b/.test(agent)) format = 'arch';
   return { os: 'Linux', x86_64, format };
 }
 
@@ -173,7 +169,7 @@ function renderRelease(release, linux) {
   const checksums = document.querySelector('#checksums');
   checksums.href = release.checksums?.browser_download_url ?? release.url;
   if (release.checksums) checksums.textContent = 'SHA-256 checksums ↗';
-  status.textContent = `${release.tag} packages download directly from GitHub.`;
+  status.textContent = `${release.tag} assets download directly from GitHub.`;
 
   for (const row of document.querySelectorAll('[data-package]')) {
     const format = row.dataset.package;

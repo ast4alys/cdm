@@ -53,7 +53,7 @@ Keep socket I/O, framing, filtering, and config parsing in the pure Rust modules
 
 ## Build Linux packages
 
-Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM/Arch packages include the desktop client. Package output names follow `.release.toml`, currently `0.5.1-rc2`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md). The release workflow also builds the portable tarball (`packaging/tarball/`) and AppImage (`packaging/appimage/`), and publishes the AUR (`packaging/aur/`), APT (`packaging/apt/`), Fedora COPR (`packaging/fedora/`), and Flatpak (`packaging/flatpak/`) metadata.
+Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM/Arch packages include the desktop client. Package output names follow `.release.toml`, currently `0.5.1-rc2`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md). For the automated Linux release path, see the [packaging overview](packaging/README.md).
 
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
@@ -62,12 +62,12 @@ cpack --config build/CPackConfig.cmake -G DEB
 cpack --config build/CPackConfig.cmake -G RPM
 ```
 
-Build the Arch package from the local checkout with `./scripts/cdm-release arch` on an Arch system with the tools in `packaging/deps/arch.sh`. The public source PKGBUILD fetches a tagged source archive and requires that tag to exist; `packaging/aur/cdm-bin` consumes the published binary Arch asset instead. Do not publish a source PKGBUILD with `sha256sums=('SKIP')` without generating and reviewing a checksum. `./scripts/cdm-release bundle` and `./scripts/cdm-release appimage` build the portable tarball and AppImage into `dist/`; the AppImage needs `linuxdeploy` on `PATH` or `CDM_APPIMAGE_DOWNLOAD_TOOLS=1`.
+Build the Arch package from the local checkout with `./scripts/cdm-release arch` on an Arch system with the tools in `packaging/deps/arch.sh`. The public source PKGBUILD fetches a tagged source archive and requires that tag to exist; `packaging/aur/cdm-bin` repackages the published AppImage. Do not publish a source PKGBUILD with `sha256sums=('SKIP')` without generating and reviewing a checksum. `./scripts/cdm-release bundle` and `./scripts/cdm-release appimage` build the portable tarball and AppImage into `dist/`; the AppImage needs `linuxdeploy` on `PATH` or `CDM_APPIMAGE_DOWNLOAD_TOOLS=1`.
 
 Use `./scripts/cdm-release bump rc [N]`, `bump rcreset`, `bump stable`, or
 `bump patch|minor|major` to change release versions. The command updates
-`.release.toml`, the Arch and AUR PKGBUILDs, the Fedora spec, the Flatpak
-manifest, `install.sh`, browser manifest versions, the Cargo metadata, current
+`.release.toml`, the Arch and AUR PKGBUILDs, the Fedora spec,
+`install.sh`, browser manifest versions, the Cargo metadata, current
 version references in the README, contribution guide, and checklist, and the
 supported-versions table in [SECURITY.md](SECURITY.md). It adds a section to
 [CHANGELOG.md](CHANGELOG.md) for the new version. Older
