@@ -10,7 +10,7 @@
 # verified before anything is extracted or installed.
 set -euo pipefail
 
-CDM_VERSION_DEFAULT="0.5.1-rc2"
+CDM_VERSION_DEFAULT="0.6.0-rc1"
 CDM_REPO_DEFAULT="https://github.com/ast4alys/cdm"
 
 VERSION="${CDM_VERSION:-$CDM_VERSION_DEFAULT}"

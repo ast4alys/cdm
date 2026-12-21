@@ -9,6 +9,8 @@ list the commits between release tags.
 
 ## [Unreleased]
 
+## [0.6.0-rc1] - 2026-12-21
+
 ### Removed
 
 - Chromium and Firefox offer detected media exclusively through the extension
@@ -153,7 +155,8 @@ _No changes recorded._
 - Scanner command and arguments are included in JSON only with `--include-secrets`.
 - Captured browser context stays in memory and is not persisted beyond the `requires_browser_context` flag.
 
-[Unreleased]: https://github.com/ast4alys/cdm/compare/v0.5.1-rc2...HEAD
+[Unreleased]: https://github.com/ast4alys/cdm/compare/v0.6.0-rc1...HEAD
+[0.6.0-rc1]: https://github.com/ast4alys/cdm/releases/tag/v0.6.0-rc1
 [0.5.1-rc2]: https://github.com/ast4alys/cdm/releases/tag/v0.5.1-rc2
 [0.5.1-rc1]: https://github.com/ast4alys/cdm/releases/tag/v0.5.1-rc1
 [0.4.2-rc1]: https://github.com/ast4alys/cdm/releases/tag/v0.4.2-rc1

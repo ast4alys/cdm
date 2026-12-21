@@ -1,4 +1,4 @@
-# Release checklist: 0.5.1-rc2 draft
+# Release checklist: 0.6.0-rc1 draft
 
 This checklist covers the Linux packages and the Windows 11 x64 release gate. Check an item after its verification run passes.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
@@ -38,7 +38,7 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 
 - [ ] Run **Distribution package metadata** to validate the Fedora spec.
 - [ ] Verify the Ubuntu release job reuses one production build for the AppImage, portable tarball, and DEB. Inspect dependencies, installed files, autostart, browser registration, and remove/upgrade behavior.
-- [ ] Confirm the released DEB has internal version `0.5.1~rc2` and install it on clean Debian 13 and Ubuntu 24.04 amd64 systems. Run the CLI and GUI and verify media remuxing against the bundled libraries.
+- [ ] Confirm the released DEB has internal version `0.6.0~rc1` and install it on clean Debian 13 and Ubuntu 24.04 amd64 systems. Run the CLI and GUI and verify media remuxing against the bundled libraries.
 - [ ] Install the portable tarball with `install.sh` into a clean prefix. Verify the script rejects a modified archive and that `cdm update apply` and `rollback` work.
 - [ ] Run the AppImage on a clean Linux host and verify `cdm update apply` replaces it and retains a `.previous` copy.
 
@@ -47,7 +47,7 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 - [ ] Configure `APT_GPG_PRIVATE_KEY` and, if needed, `APT_GPG_PASSPHRASE`. Confirm the release stages the DEB, detached signature, signed suite metadata, and `cdm-archive-keyring.gpg` under `apt/` on `gh-pages`.
 - [ ] Verify the main website and the [APT repository](https://ast4alys.github.io/cdm/apt/) after the release-driven Pages deploy and again after a site-only deploy. Under `dists/stable/`, check `InRelease`, `Release`, `Release.gpg`, and `main/binary-amd64/Packages` after a stable release. For an RC, check the same files under `dists/rc/`. Install and upgrade on Debian and Ubuntu.
 - [ ] Verify the [local Arch installation](../packaging/README.md#arch-linux) with `makepkg -si`. Automated `cdm-bin` publishing is paused until AUR registration reopens.
-- [ ] Copy the GitHub webhook URL from COPR **Settings → Integrations**. Make sure the path ends with `/<project-UUID>/cdm/` so COPR can match release tags such as `v0.5.1-rc2` to the `cdm` package.
+- [ ] Copy the GitHub webhook URL from COPR **Settings → Integrations**. Make sure the path ends with `/<project-UUID>/cdm/` so COPR can match release tags such as `v0.6.0-rc1` to the `cdm` package.
 - [ ] In GitHub **Settings → Webhooks → Add webhook**, paste the COPR URL into **Payload URL**, select `application/json`, and under **Let me select individual events** select **Branch or tag creation** for release tags. Confirm the next release tag delivery queues a build from the matching tag in COPR. [COPR webhook documentation](https://docs.copr.fedorainfracloud.org/user_documentation.html#webhooks)
 - [ ] On a clean Fedora system, run `sudo dnf copr enable ast4alys/cdm && sudo dnf install cdm` and verify upgrades from COPR.
 - [ ] Confirm GitHub Releases contains the DEB, AppImage, and portable tarball with detached GPG signatures, the signing public key, `SHA256SUMS.txt` and its GPG signature, `install.sh`, and the update manifests.
@@ -67,7 +67,7 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 
 ## Publish only after acceptance
 
-- [ ] Create the matching `v0.5.1-rc2` tag from the intended commit and verify its signature.
+- [ ] Create the matching `v0.6.0-rc1` tag from the intended commit and verify its signature.
 - [ ] Generate `SHA256SUMS.txt` from the exact files to upload, then run `gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt` and `sha256sum -c SHA256SUMS.txt` in that directory.
 - [ ] Upload artifacts, checksums, SBOM, provenance, and release notes to the matching release.
 - [ ] Check each public download URL and installation command on a clean target.

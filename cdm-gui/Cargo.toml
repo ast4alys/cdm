@@ -1,6 +1,6 @@
 [package]
 name = "cdm-gui"
-version = "0.5.1-rc2"
+version = "0.6.0-rc1"
 edition = "2024"
 
 [dependencies]

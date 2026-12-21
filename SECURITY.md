@@ -8,9 +8,9 @@ A new major starts a fresh support window.
 
 | Version line | Security fixes | Feature fixes |
 | --- | --- | --- |
-| `0.5.x` (current) | Yes | Yes |
-| `0.4.x` (previous) | Yes | No |
-| `0.3.x` and older | No | No |
+| `0.6.x` (current) | Yes | Yes |
+| `0.5.x` (previous) | Yes | No |
+| `0.4.x` and older | No | No |
 
 The release tooling maintains this table. Run
 `python3 scripts/version.py get min_supported` to see the update feed's lower
