@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify repeated CLI headers survive the add request and database storage."""
 
+from contextlib import closing
 import http.server
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import pty
 import re
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -50,8 +52,9 @@ def main(cdm: str) -> None:
         root = Path(temporary)
         runtime = root / "runtime"
         runtime.mkdir(mode=0o700)
+        data_dir = root / "data"
         env = dict(os.environ, HOME=temporary, XDG_RUNTIME_DIR=str(runtime),
-                   DOWNLOADMGR_ROOT=temporary)
+                   DOWNLOADMGR_ROOT=temporary, CDM_DATA_HOME=str(data_dir))
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -90,10 +93,19 @@ def main(cdm: str) -> None:
             assert cookie == referrer == sha256 == ""
             assert speed == 0
             assert headers == "X-Test: 1\nX-Test: 1", repr(headers)
-            final_path = root / "server-name.bin"
+
+            # The destination can briefly exist as an empty reservation.
             deadline = time.monotonic() + 10
-            while not final_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            with closing(sqlite3.connect(data_dir / "downloads.db")) as db:
+                while True:
+                    status, = db.execute(
+                        "SELECT status FROM downloads WHERE id=?", (download_id,),
+                    ).fetchone()
+                    if status in ("DONE", "ERROR", "CANCELED") or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+            assert status == "DONE", f"Download {download_id} did not finish (status: {status})"
+            final_path = root / "server-name.bin"
             assert final_path.read_bytes() == b"x"
             assert not (root / "sample.bin").exists()
         finally:
