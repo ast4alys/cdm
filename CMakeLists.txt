@@ -372,6 +372,11 @@ if(BUILD_TESTING)
     cdm_add_muxer_test()
     add_executable(test_hls tests/test_hls.c)
     add_executable(test_dash tests/test_dash.c)
+    # Reproducible builds remap __FILE__, so fixture paths need a separate source.
+    foreach(target IN ITEMS test_dash test_hls)
+        target_compile_definitions(${target} PRIVATE
+            CDM_TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+    endforeach()
     downloadmgr_enable_warnings(test_dash)
     downloadmgr_enable_sanitizer(test_dash)
     target_link_libraries(test_dash PRIVATE downloadmgr_core PkgConfig::CRITERION)

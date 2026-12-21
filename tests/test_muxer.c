@@ -89,15 +89,7 @@ int main(void) {
   CHECK(fwrite(png, 1, sizeof(png), cover) == sizeof(png));
   rewind(cover);
   make_source(audio, samples, sizeof(samples));
-  char path[4096];
-  const char *slash = strrchr(__FILE__, '/');
-  if (!slash)
-    slash = strrchr(__FILE__, '\\');
-  CHECK(slash);
-  size_t directory = (size_t)(slash - __FILE__ + 1);
-  CHECK(snprintf(path, sizeof(path), "%.*sfixtures/remux/audio.ts",
-                 (int)directory, __FILE__) > 0);
-  FILE *sample_audio = fopen(path, "rb");
+  FILE *sample_audio = fopen(CDM_TEST_FIXTURE_DIR "/remux/audio.ts", "rb");
   FILE *sample_output = tmpfile();
   CHECK(sample_audio && sample_output);
   HlsSample proof = {0};
@@ -116,9 +108,7 @@ int main(void) {
   MuxerTrackMetadata captions = {.language = "fra", .title = "French"};
   MuxerInput inputs[] = {{.file = audio}, {.file = subtitle, .offset_us = 250000,
                                             .metadata = &captions}};
-  CHECK(snprintf(path, sizeof(path), "%.*sfixtures/sabr/video.mp4",
-                 (int)directory, __FILE__) > 0);
-  FILE *sample_video = fopen(path, "rb");
+  FILE *sample_video = fopen(CDM_TEST_FIXTURE_DIR "/sabr/video.mp4", "rb");
   CHECK(sample_video);
   MuxerInput selected[] = {{.file = sample_video}, inputs[0], inputs[1]};
   MediaSampleRole roles[] = {SAMPLE_VIDEO, SAMPLE_AUDIO, SAMPLE_SUBTITLE};

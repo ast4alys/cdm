@@ -65,12 +65,7 @@ static bool read_resource(void *context, CurlStreamBudget *budget,
 
 static size_t fixture(const char *name, unsigned char *data, size_t capacity) {
   char path[4096];
-  const char *slash = strrchr(__FILE__, '/');
-  if (!slash)
-    slash = strrchr(__FILE__, '\\');
-  cr_assert_not_null(slash);
-  int n = snprintf(path, sizeof(path), "%.*sfixtures/%s",
-                   (int)(slash - __FILE__ + 1), __FILE__, name);
+  int n = snprintf(path, sizeof(path), CDM_TEST_FIXTURE_DIR "/%s", name);
   cr_assert(n > 0 && (size_t)n < sizeof(path));
   FILE *file = fopen(path, "rb");
   cr_assert_not_null(file, "%s", path);

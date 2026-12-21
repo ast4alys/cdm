@@ -17,6 +17,8 @@ downloadmgr_enable_sanitizer(cdm_native_muxer)
 
 function(cdm_add_muxer_test)
     add_executable(test_muxer tests/test_muxer.c)
+    target_compile_definitions(test_muxer PRIVATE
+        CDM_TEST_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
     target_link_libraries(test_muxer PRIVATE cdm_native_muxer)
     downloadmgr_enable_warnings(test_muxer)
     downloadmgr_enable_sanitizer(test_muxer)
