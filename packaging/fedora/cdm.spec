@@ -85,5 +85,5 @@ chmod 0644 %{_datadir}/cdm/install-source
 %config(noreplace) %{_sysconfdir}/xdg/autostart/cdm-daemon.desktop
 
 %changelog
-* Fri Dec 04 2026 Opu Hossain <opuhossain@tutamail.com> - 0.3.1-0.1.rc1
+* Fri Dec 04 2026 Opu Hossain <sheikhopuhossain@proton.me> - 0.3.1-0.1.rc1
 - Initial COPR packaging for the 0.3.1-rc1 release.
