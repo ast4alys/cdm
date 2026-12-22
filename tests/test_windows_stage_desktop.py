@@ -13,6 +13,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGER = ROOT / "packaging/windows/stage-desktop.ps1"
+GUI_MANIFEST = ROOT / "cdm-gui/cdm.manifest"
 PROGRAMS = ("cdm.exe", "cdm-gui.exe", "cdm_native_host.exe")
 BUNDLES = ("browser/cdm-chromium.zip", "browser/cdm-firefox.zip")
 RUST_NOTICES = "desktop-rust-licenses.txt"
@@ -85,9 +86,23 @@ class StageDesktopTest(unittest.TestCase):
             raise RuntimeError(result.stdout + result.stderr)
 
     @classmethod
-    def compile_app(cls, program, protocol_offset=0):
+    def compile_app(cls, program, protocol_offset=0, *, manifest=None, duplicate_manifest=False):
+        resources = []
+        linker_flags = []
+        if program == "cdm-gui.exe":
+            if manifest is None:
+                manifest = GUI_MANIFEST.read_text(encoding="utf-8")
+            (cls.build / "fixture-gui.manifest").write_text(manifest, encoding="utf-8")
+            rc = '1 24 "fixture-gui.manifest"\n'
+            if duplicate_manifest:
+                rc += '2 24 "fixture-gui.manifest"\n'
+            (cls.build / "fixture-gui.rc").write_text(rc, encoding="ascii")
+            subprocess.run(["rc.exe", "/nologo", "fixture-gui.rc"], cwd=cls.build,
+                           check=True, capture_output=True, timeout=30)
+            resources = ["fixture-gui.res"]
+            linker_flags = ["/link", "/MANIFEST:NO"]
         cls.compile(f"/DPROTOCOL_OFFSET={protocol_offset}", "fixture-app.c",
-                    str(cls.triplet / "bin/fixture.lib"), f"/Fe:{program}")
+                    str(cls.triplet / "bin/fixture.lib"), f"/Fe:{program}", *resources, *linker_flags)
 
     def stage(self, name, expected_error=None, env=None):
         stage = self.root / name
@@ -188,6 +203,35 @@ class StageDesktopTest(unittest.TestCase):
             hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
             self.receipt.write_text(json.dumps(hashes), encoding="utf-8")
             self.stage("old GUI protocol", "cdm-gui.exe reports IPC protocol '20'; expected 21")
+        finally:
+            path.write_bytes(original)
+            self.receipt.write_text(receipt, encoding="utf-8")
+
+    def test_gui_manifest_regressions(self):
+        name = "cdm-gui.exe"
+        path = self.build / name
+        original = path.read_bytes()
+        receipt = self.receipt.read_text(encoding="utf-8")
+        manifest = GUI_MANIFEST.read_text(encoding="utf-8")
+        cases = (
+            ("common-controls", manifest.replace('version="6.0.0.0"', 'version="5.0.0.0"'),
+             "Microsoft.Windows.Common-Controls 6.0.0.0"),
+            ("dpi-awareness", manifest.replace("PerMonitorV2, ", ""), "PerMonitorV2 DPI awareness"),
+            ("long-paths", manifest.replace(">true</longPathAware>", ">false</longPathAware>"),
+             "longPathAware=true"),
+            ("code-page", manifest.replace(">UTF-8</activeCodePage>", ">Legacy</activeCodePage>"),
+             "activeCodePage=UTF-8"),
+            ("duplicate-manifest", manifest, "exactly one RT_MANIFEST resource"),
+        )
+        try:
+            for case, contents, expected_error in cases:
+                with self.subTest(case=case):
+                    self.compile_app(name, manifest=contents,
+                                     duplicate_manifest=case == "duplicate-manifest")
+                    hashes = json.loads(receipt)
+                    hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    self.receipt.write_text(json.dumps(hashes), encoding="utf-8")
+                    self.stage(case, expected_error)
         finally:
             path.write_bytes(original)
             self.receipt.write_text(receipt, encoding="utf-8")

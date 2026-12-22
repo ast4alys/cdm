@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -123,6 +124,49 @@ def imports(reader, path):
     if not re.search(r"^\s*Machine: IMAGE_FILE_MACHINE_AMD64 \(0x8664\)\s*$", report, re.M):
         raise ValueError(f"expected an x64 PE image: {path}")
     return {name.lower() for name in re.findall(r"^  Name: (\S+\.dll)\s*$", report, re.M | re.I)}
+
+
+def verify_gui_manifest(image, manifest):
+    reader = shutil.which("llvm-readobj")
+    mt = shutil.which("mt.exe")
+    if not reader or not mt:
+        raise ValueError("llvm-readobj and mt.exe are required to inspect the GUI manifest")
+
+    report = run([reader, "--coff-resources", image])
+    resources = re.findall(r"^  Type: MANIFEST \(ID 24\) \[\n(.*?)^  \]$", report, re.M | re.S)
+    if (len(resources) != 1
+            or re.findall(r"^    Name: (.+) \[$", resources[0], re.M) != ["(ID 1)"]
+            or len(re.findall(r"^      Language:", resources[0], re.M)) != 1):
+        raise ValueError(f"{image.name} must contain exactly one RT_MANIFEST resource (ID 1)")
+
+    run([mt, "-nologo", f"-inputresource:{image};#1", f"-out:{manifest}"])
+    try:
+        root = ET.parse(manifest).getroot()
+    except ET.ParseError as error:
+        raise ValueError(f"{image.name} has an invalid manifest: {error}") from error
+    ns = {
+        "asm": "urn:schemas-microsoft-com:asm.v1",
+        "app": "urn:schemas-microsoft-com:asm.v3",
+        "win2016": "http://schemas.microsoft.com/SMI/2016/WindowsSettings",
+        "win2019": "http://schemas.microsoft.com/SMI/2019/WindowsSettings",
+    }
+    common_controls = root.find(
+        "asm:dependency/asm:dependentAssembly/asm:assemblyIdentity"
+        "[@name='Microsoft.Windows.Common-Controls'][@version='6.0.0.0']", ns,
+    )
+    if common_controls is None:
+        raise ValueError(f"{image.name} manifest requires Microsoft.Windows.Common-Controls 6.0.0.0")
+
+    settings = "app:application/app:windowsSettings"
+    dpi_awareness = root.findtext(f"{settings}/win2016:dpiAwareness", "", ns).strip()
+    if dpi_awareness.split(",", 1)[0].strip() != "PerMonitorV2":
+        raise ValueError(f"{image.name} manifest requires PerMonitorV2 DPI awareness")
+    if root.findtext(f"{settings}/win2016:longPathAware", "", ns).strip() != "true":
+        raise ValueError(f"{image.name} manifest requires longPathAware=true")
+    if root.findtext(f"{settings}/win2019:activeCodePage", "", ns).strip() != "UTF-8":
+        raise ValueError(f"{image.name} manifest requires activeCodePage=UTF-8")
+    print(f"Verified {image.name} RT_MANIFEST (ID 1): Microsoft.Windows.Common-Controls 6.0.0.0, "
+          f"{dpi_awareness}, longPathAware=true, activeCodePage=UTF-8")
 
 
 def copy_runtime_closure(payload, triplet, system, hashes):
@@ -249,6 +293,7 @@ def stage(build, destination):
             shutil.copyfile(source, target)
             if digest(target) != hashes.get(name):
                 raise ValueError(f"build manifest mismatch: {name}; rebuild the Windows desktop target")
+        verify_gui_manifest(payload / "cdm-gui.exe", work / "cdm-gui.manifest")
         copy_runtime_closure(payload, triplet, system, hashes)
         copy_notices(triplet, payload, work / RUST_NOTICES)
         (work / "profile").mkdir()
