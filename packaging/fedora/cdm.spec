@@ -46,7 +46,7 @@ Requires:       libxkbcommon-x11
 Requires:       libxcb
 Requires:       libXau
 Requires:       libXdmcp
-Requires:       wayland
+Requires:       libwayland-client
 Requires:       fontconfig
 Requires:       freetype
 
