@@ -34,10 +34,27 @@ pub(super) fn validate_path_form(text: &str) -> Result<(), String> {
 }
 
 pub(super) fn sanitize_suggested_filename(filename: &str) -> String {
-    let cleaned: String = filename
-        .chars()
-        .map(|ch| if forbidden_filename_char(ch) { '-' } else { ch })
-        .collect();
+    let extension_start = filename.rfind('.').filter(|dot| *dot + 1 < filename.len());
+    let mut cleaned = String::with_capacity(filename.len());
+    let mut replacement_pending = false;
+    for (index, ch) in filename.char_indices() {
+        if forbidden_filename_char(ch) {
+            replacement_pending = true;
+            continue;
+        }
+        if replacement_pending
+            && ch != '-'
+            && !cleaned.ends_with('-')
+            && (Some(index) != extension_start || cleaned.is_empty())
+        {
+            cleaned.push('-');
+        }
+        cleaned.push(ch);
+        replacement_pending = false;
+    }
+    if replacement_pending && !cleaned.ends_with('-') {
+        cleaned.push('-');
+    }
     let filename = fit_filename(cleaned.trim_end_matches(['.', ' ']));
     if filename.is_empty() {
         "download".into()
@@ -85,9 +102,10 @@ fn fit_filename(filename: &str) -> String {
         Some(dot) if dot > 0 => filename.split_at(dot),
         _ => (filename, ""),
     };
-    // Leave space for a Unicode character and a possible device-name prefix.
-    let extension = if extension.len() + 5 <= MAX_FILENAME_BYTES
-        && extension.encode_utf16().count() + 3 <= MAX_COMPONENT_UTF16
+    // The first stem character may be the prefix already added to a reserved name.
+    let first = stem.chars().next().unwrap_or('_');
+    let extension = if extension.len() + first.len_utf8() <= MAX_FILENAME_BYTES
+        && extension.encode_utf16().count() + first.len_utf16() <= MAX_COMPONENT_UTF16
     {
         extension
     } else {
@@ -123,8 +141,9 @@ mod tests {
                 "Indian Winter Struggles | HardToonz 1440p.mp4",
                 "Indian Winter Struggles - HardToonz 1440p.mp4",
             ),
-            ("বাংলা 🎥: clip?.mp4", "বাংলা 🎥- clip-.mp4"),
-            ("part<1>/part\\2:\"a\"|?*.mp4", "part-1--part-2--a----.mp4"),
+            ("বাংলা 🎥: clip?.mp4", "বাংলা 🎥- clip.mp4"),
+            ("part<1>/part\\2:\"a\"|?*.mp4", "part-1-part-2-a.mp4"),
+            ("a?-b-|c--d-.mp4", "a-b-c--d-.mp4"),
             ("notes.txt. ", "notes.txt"),
             ("nUl .tar.gz", "_nUl .tar.gz"),
             ("COM¹.mp4", "_COM¹.mp4"),
@@ -135,6 +154,30 @@ mod tests {
             let filename = sanitize_suggested_filename(suggestion);
             assert_eq!(filename, expected);
             assert!(validate_path_form(&format!("C:\\Downloads\\{filename}")).is_ok());
+        }
+    }
+
+    #[test]
+    fn keeps_extensions_when_prefixing_reserved_names_at_the_length_limits() {
+        let padded = format!("CON{}.mp4", " ".repeat(248));
+        assert_eq!(padded.encode_utf16().count(), MAX_COMPONENT_UTF16);
+        let multibyte = format!("COM¹.{}.mp4", "界".repeat(167));
+        assert_eq!(multibyte.len(), MAX_FILENAME_BYTES);
+        let long_extension = format!("{}xyz", "界".repeat(168));
+        let long_extension_name = format!("CON.{long_extension}");
+        assert_eq!(long_extension_name.len(), MAX_FILENAME_BYTES);
+
+        for (suggestion, expected) in [
+            (padded, format!("_CON{}.mp4", " ".repeat(247))),
+            (multibyte, format!("_COM¹.{}.mp4", "界".repeat(166))),
+            (long_extension_name, format!("_CO.{long_extension}")),
+        ] {
+            let path = |name: &str| format!("C:\\Downloads\\{name}");
+            assert!(validate_path_form(&path(&suggestion)).is_err());
+            let filename = sanitize_suggested_filename(&suggestion);
+            assert_eq!(filename, expected);
+            assert!(filename.len() <= MAX_FILENAME_BYTES);
+            assert!(validate_path_form(&path(&filename)).is_ok());
         }
     }
 
