@@ -4,27 +4,27 @@ Hash: SHA512
 Architectures: amd64
 Codename: rc
 Components: main
-Date: Mon, 21 Dec 2026 19:04:23 +0000
+Date: Thu, 24 Dec 2026 05:46:48 +0000
 Description: Core Download Manager packages
 Label: cdm
 Origin: cdm
 Suite: rc
 MD5Sum:
- 8101b43e7edba89eff6a7c7474c7cd14              951 main/binary-amd64/Packages
- ffcd3675740847293bc278b9a38ca492              639 main/binary-amd64/Packages.gz
+ ab892ad84025b8648ee62fa5726a6e66             1902 main/binary-amd64/Packages
+ 54d8ff93b06a168bb71eb89c4eadb7d1              839 main/binary-amd64/Packages.gz
 SHA1:
- dbee57c89b8daa2fa4f30cefa4b81732cb994b09              951 main/binary-amd64/Packages
- 89b2619bc6f577fcc39dbc2ef7574541d1cfc9b9              639 main/binary-amd64/Packages.gz
+ 431db9acee4d26a00ccd16a4cfae70f7005ada2d             1902 main/binary-amd64/Packages
+ e52c5a4ba0f840feab34817fa6c68d9f053c79ac              839 main/binary-amd64/Packages.gz
 SHA256:
- 036ca4ebb198e6a9decd7cb382a17b175e534b0d5303160fe63ebc32ddc5c90d              951 main/binary-amd64/Packages
- 5336675f7b50866000e5f97097faf57a5ef0cfacf24bf41aeb52850bc2720dcc              639 main/binary-amd64/Packages.gz
+ 1c3f4210d95d1faa13d961c87d7b4e65f32e63b4e75ddb1be5f406084227824b             1902 main/binary-amd64/Packages
+ 07f55821f09701c6a1985fab7aab914cfcab3ff4f7447fb310835cbab757d443              839 main/binary-amd64/Packages.gz
 SHA512:
- 8d20fabbeef9e1dcf897cc1b57475241e486dff3bdbb23e2b122b0d0c605e7428ead13babf809b8bd903fd4afc290959ccf379954bd48a97d2444a6d72efb268              951 main/binary-amd64/Packages
- 219ce33f1d11792ccefa6ed8ead11a8d3b9d5f1a16180c9fc905079284871cd17af92cec9492b644496d6e8aba73a16bc7b16ff6c2070ded9155ad8e46ed1efc              639 main/binary-amd64/Packages.gz
+ 0d7d38f80c6fe6788803a5544635ce7781938ed2a69ee1ad0f4e10276233d8a5ef8e5c6d653f3647e86466bfea7453bc9d8aa51d3867a1d3fc333bb12de35bde             1902 main/binary-amd64/Packages
+ 6aa58f70f33753e90d7a689dc199102d31933e8734a043920e908c6b5822452b219cb8d8f2d8396dbe9241d41170229b19f779341c1e7546aa9f15d0aa684023              839 main/binary-amd64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQSM0o+BNy4i2WXuki5b4gdYFigdWQUCayl4OAAKCRBb4gdYFigd
-WbE6AP4ogC3iauktR4VEaQDawNtQTu/QKOG7Db0uh5GLd/6COAEA815R9uFNpv62
-drg9mnPnp7VAhhiqidNcp9A4FITNWwE=
-=OZ7D
+iHUEARYKAB0WIQSM0o+BNy4i2WXuki5b4gdYFigdWQUCayyxyQAKCRBb4gdYFigd
+WcLNAQDCThxo69Ab/Hnfip2esSMOS4ypet166qRJJgE6uWaexAEAx4YRAHmSEP9l
+e2j1Ia74EcbPEMqWGGvIO64BM89NBQQ=
+=e6q+
 -----END PGP SIGNATURE-----

@@ -16,3 +16,21 @@ Homepage: https://github.com/ast4alys/cdm
 Description: Core Download Manager with optional browser integration
  Segmented download manager with a desktop client, CLI and resident daemon.
 
+Package: cdm
+Architecture: amd64
+Version: 0.6.2~rc1
+Priority: optional
+Section: net
+Maintainer: Core Download Manager maintainers
+Depends: libc6 (>= 2.39), libgcc-s1, libstdc++6, zlib1g, libbz2-1.0, libexpat1, libfontconfig1, libfreetype6, libpng16-16t64, libgpg-error0, libcom-err2, libxcb1, libxau6, libxdmcp6, ca-certificates
+Recommends: libegl1, libgl1-mesa-dri, libvulkan1, libglib2.0-bin
+Filename: pool/main/c/cdm/cdm-0.6.2-rc1-linux-amd64.deb
+Size: 68647628
+MD5sum: be1096eba7c2a332e42e288fd93d4208
+SHA1: 4b793b30c55fd60a0064d9fdb598a258ce5751ca
+SHA256: 02bb69dbcd74fe49150ab434663bb8bbd15d464b32b5365c4474a48ec765a9f5
+SHA512: bf7ba6d6bfd4568bd4c001c228466812668e5bee64fb31f1ae85d9279c947e2a3c96816fcb87716f1c5fac3260abcf45d8cb63b8d07354a4444fac9c4cb9a70d
+Homepage: https://github.com/ast4alys/cdm
+Description: Core Download Manager with optional browser integration
+ Segmented download manager with a desktop client, CLI and resident daemon.
+
