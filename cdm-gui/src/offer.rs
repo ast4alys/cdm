@@ -45,7 +45,10 @@ impl OfferModel {
         media_info: Option<BrowserMediaInfo>,
         default_folder: String,
     ) -> Self {
-        let filename = normalized_filename(&offer.filename, media_kind);
+        let filename = crate::platform::sanitize_suggested_filename(&normalized_filename(
+            &offer.filename,
+            media_kind,
+        ));
         let mut model = Self {
             offer,
             context_flags,
@@ -84,7 +87,8 @@ impl OfferModel {
             self.apply_suggested_filename(filename);
         }
         if self.media_kind == BrowserMediaKind::Hls && info.mp4_output && !self.filename_edited {
-            self.filename = format!("{}.mp4", self.filename.trim_end_matches(".ts"));
+            let filename = format!("{}.mp4", self.filename.trim_end_matches(".ts"));
+            self.filename = crate::platform::sanitize_suggested_filename(&filename);
         }
         self.selection = info.selection.clone();
         info.variants
@@ -141,8 +145,11 @@ impl OfferModel {
     }
 
     pub fn apply_suggested_filename(&mut self, filename: &str) {
-        if self.phase == OfferPhase::Review && self.auto_filename() && filename_valid(filename) {
-            self.filename = filename.into();
+        if self.phase == OfferPhase::Review && self.auto_filename() && !filename.is_empty() {
+            let suggestion = crate::platform::sanitize_suggested_filename(filename);
+            if filename_valid(&suggestion) {
+                self.filename = suggestion;
+            }
         }
     }
 
@@ -440,6 +447,48 @@ mod tests {
             Path::new(&join_path(root.to_str().unwrap(), "file").unwrap()),
             root.join("file")
         );
+    }
+
+    #[test]
+    fn browser_suggestions_follow_platform_rules_and_preserve_edits() {
+        let mut model = OfferModel::new(
+            BrowserOffer {
+                offer_id: 4,
+                url: "https://example.invalid/video.mp4".into(),
+                filename: "Indian Winter Struggles | HardToonz 1440p.mp4".into(),
+                ..BrowserOffer::default()
+            },
+            0,
+            BrowserMediaKind::Video,
+            None,
+            crate::platform::test_download_directory().into(),
+        );
+        let expected = if cfg!(windows) {
+            "Indian Winter Struggles - HardToonz 1440p.mp4"
+        } else {
+            "Indian Winter Struggles | HardToonz 1440p.mp4"
+        };
+        assert_eq!(model.filename, expected);
+        assert_eq!(
+            Path::new(&model.validate().unwrap()),
+            Path::new(&model.folder).join(expected)
+        );
+        model.apply_suggested_filename("new | title.mp4");
+        assert_eq!(
+            model.filename,
+            if cfg!(windows) {
+                "new - title.mp4"
+            } else {
+                "new | title.mp4"
+            }
+        );
+        assert!(model.auto_filename());
+
+        model.edit_filename("my | title.mp4".into());
+        model.apply_suggested_filename("ignored.mp4");
+        assert_eq!(model.filename, "my | title.mp4");
+        assert!(!model.auto_filename());
+        assert_eq!(model.validate().is_err(), cfg!(windows));
     }
 
     #[test]

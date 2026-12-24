@@ -1,3 +1,4 @@
+use super::windows_path::has_drive_root;
 use std::ffi::OsStr;
 use std::os::windows::{ffi::OsStrExt as _, process::CommandExt as _};
 use std::path::{Path, PathBuf};
@@ -60,39 +61,6 @@ fn normalized_env_path(value: Option<&OsStr>) -> Option<PathBuf> {
     let length = path.trim_end_matches('\\').len().max(3);
     path.truncate(length);
     (path.len() < crate::ipc::MAX_PATH_LEN).then(|| PathBuf::from(path))
-}
-
-fn has_drive_root(text: &str) -> bool {
-    matches!(
-        text.as_bytes(),
-        [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..]
-    )
-}
-
-pub(super) fn validate_path_form(text: &str) -> Result<(), String> {
-    if !has_drive_root(text) {
-        return Err("Choose an absolute download path on a local drive.".into());
-    }
-    let remainder = &text[3..];
-    if remainder.is_empty() {
-        return Ok(());
-    }
-    let parts = remainder
-        .strip_suffix(['/', '\\'])
-        .unwrap_or(remainder)
-        .split(['/', '\\']);
-    for component in parts {
-        if component.is_empty()
-            || component.ends_with(['.', ' '])
-            || component.encode_utf16().count() > 255
-            || component
-                .chars()
-                .any(|ch| ch < ' ' || "<>:\"|?*".contains(ch))
-        {
-            return Err("The download path contains an invalid Windows path component.".into());
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn daemon_executable_candidates() -> Vec<PathBuf> {

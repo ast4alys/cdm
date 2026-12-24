@@ -38,7 +38,7 @@ representative.
 
 ## Enforcement
 
-Report misconduct privately to [opuhossain@tutamail.com](mailto:opuhossain@tutamail.com).
+Report misconduct privately to [sheikhopuhossain@proton.me](mailto:sheikhopuhossain@proton.me).
 Include relevant links and enough context to review the incident. Use the
 same maintainer address for vulnerability reports as described in the
 [security policy](SECURITY.md#report-a-vulnerability).

@@ -20,6 +20,8 @@ pub(crate) use storage::read_storage;
 mod storage_windows;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_path;
 #[cfg(windows)]
 pub(crate) use storage_windows::read_storage;
 #[cfg(windows)]
@@ -88,8 +90,19 @@ pub(crate) fn validate_download_path(path: &Path) -> Result<(), String> {
         return Err("The download path contains an invalid character.".into());
     }
     #[cfg(windows)]
-    windows::validate_path_form(text)?;
+    windows_path::validate_path_form(text)?;
     Ok(())
+}
+
+pub(crate) fn sanitize_suggested_filename(filename: &str) -> String {
+    #[cfg(windows)]
+    {
+        windows_path::sanitize_suggested_filename(filename)
+    }
+    #[cfg(not(windows))]
+    {
+        filename.to_owned()
+    }
 }
 
 pub(crate) fn validate_download_directory(path: &Path) -> Result<(), String> {

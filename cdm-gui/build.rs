@@ -17,20 +17,13 @@ fn main() {
         #[cfg(windows)]
         {
             println!("cargo:rerun-if-changed=cdm.rc");
+            println!("cargo:rerun-if-changed=cdm.manifest");
             println!("cargo:rerun-if-changed=../resources/cdm.ico");
             // GPUI and Explorer use the first icon group in the executable.
             embed_resource::compile_for("cdm.rc", ["cdm-gui"], embed_resource::NONE)
                 .manifest_optional()
                 .expect("failed to compile the CDM application icon");
         }
-        // GPUI imports TaskDialogIndirect, which requires Common Controls v6
-        // in the executable's activation context before main runs.
-        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
-             name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
-             processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-        );
     }
 
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
