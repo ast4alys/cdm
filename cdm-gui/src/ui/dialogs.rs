@@ -9,17 +9,16 @@
 //! behavior belong to the component. The Add form keeps the C UI's validation,
 //! advanced request options, clipboard paste, and reset-after-submit rules.
 
+use super::components::ButtonLabel as _;
 use std::path::Path;
 
 use crate::ipc::{AddOptions, DownloadDetails};
-use crate::model::{AddDownloadDraft, Dialog, DraftError, format_bytes, is_http_url};
+use crate::model::{AddDownloadDraft, Dialog, DraftError, is_http_url};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, IndexPath, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
+    button::ButtonVariants as _,
     dialog::DialogFooter,
-    form::{Field, Form},
-    group_box::{GroupBox, GroupBoxVariants as _},
+    form::Field,
     h_flex,
     input::{InputEvent, InputState},
     label::Label,
@@ -28,13 +27,14 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, Context, Div, Entity, Focusable as _, Render, Subscription, WeakEntity, Window, div,
-    prelude::*, rems,
+    App, Context, Div, Entity, FocusHandle, Focusable as _, Render, Subscription, WeakEntity,
+    Window, div, prelude::*, px,
 };
 
-use super::RootView;
 use super::bandwidth::{BandwidthControl, Scope};
+use super::components::format::{bytes as format_bytes, eta as format_eta};
 use super::forms::{input_widget, new_input, normalize, sync_input};
+use super::{RootView, components, forms, tokens::*};
 
 /// `IPC_BROWSER_HAS_COOKIE` / `HAS_USER_AGENT` / `HAS_REFERER`.
 pub(crate) const BROWSER_HAS_COOKIE: u32 = 1;
@@ -45,13 +45,6 @@ pub(crate) const BROWSER_HAS_REFERER: u32 = 4;
 pub(crate) const BROWSER_MEDIA_HLS: u32 = 1;
 pub(crate) const BROWSER_MEDIA_DASH: u32 = 2;
 pub(crate) const BROWSER_MEDIA_VIDEO: u32 = 3;
-
-/// Dialog widths in rem so the forms scale with the theme base font. The
-/// values are the narrowest widths that keep field labels and footer actions
-/// on one line at the default product base font.
-const ADD_DIALOG_WIDTH_REMS: f32 = 44.5;
-const BROWSER_DIALOG_WIDTH_REMS: f32 = 41.5;
-const DETAILS_DIALOG_WIDTH_REMS: f32 = 47.7;
 
 /// A minimal stand-in for `IpcBrowserOffer`, enough to render the confirmation
 /// popup before the IPC client is wired in.
@@ -99,6 +92,16 @@ impl BrowserConfirmState {
 // ---------------------------------------------------------------------------
 
 impl RootView {
+    pub(super) fn open_add_download_from_url(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.downloads.dialogs.add.url = url.trim().to_owned();
+        self.open_add_download(window, cx);
+    }
+
     /// Opens the Add-download dialog and focuses the URL field.
     pub(crate) fn open_add_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default_folder = self.model.default_folder.clone();
@@ -111,46 +114,46 @@ impl RootView {
         self.dialog_error = None;
 
         let queues = self.model.downloads.queues().to_vec();
-        let width = rems(ADD_DIALOG_WIDTH_REMS).to_pixels(window.rem_size());
         let root = cx.entity();
         let weak = root.downgrade();
         let view = cx.new(|cx| AddDownloadDialog::new(root, &draft, queues, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        let url = view.read(cx).url.clone();
+        window.open_dialog(cx, move |dialog, window, _| {
             let weak = weak.clone();
-            let weak_submit = weak.clone();
+            let cancel = weak.clone();
+            let submit = view.clone();
+            let width =
+                px(FORM_WIDTH).min((window.viewport_size().width - px(SECTION)).max(px(0.)));
             dialog
-                .title("New download")
+                .centered()
                 .w(width)
+                .px(px(FORM_INSET))
+                .py(px(INSET))
+                .title(Text::Title.style(div()).pt(px(GAP)).child("New download"))
                 .child(view.clone())
                 .footer(
-                    DialogFooter::new()
-                        .child(div().debug_selector(|| "add-cancel".to_string()).child(
-                            Button::new("add-cancel").label("Cancel").on_click({
-                                let weak = weak.clone();
-                                move |_, window, cx| {
-                                    if let Some(root) = weak.upgrade() {
+                    forms::download_footer(
+                        div().debug_selector(|| "add-cancel".into()).child(
+                            components::button("add-cancel")
+                                .outline()
+                                .caption("Cancel")
+                                .on_click(move |_, window, cx| {
+                                    if let Some(root) = cancel.upgrade() {
                                         root.update(cx, |root, cx| root.close_add_download(cx));
                                     }
                                     window.close_dialog(cx);
-                                }
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .debug_selector(|| "add-download-submit".to_string())
-                                .child(
-                                    Button::new("add-submit")
-                                        .label("Download")
-                                        .primary()
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(root) = weak_submit.upgrade() {
-                                                root.update(cx, |root, cx| {
-                                                    root.submit_add_download(window, cx)
-                                                });
-                                            }
-                                        }),
-                                ),
+                                }),
                         ),
+                        div().debug_selector(|| "add-download-submit".into()).child(
+                            components::button("add-submit")
+                                .primary()
+                                .caption("Download")
+                                .on_click(move |_, window, cx| {
+                                    submit.update(cx, |form, cx| form.submit(window, cx))
+                                }),
+                        ),
+                    )
+                    .pb(px(GAP)),
                 )
                 .on_close(move |_, _, cx| {
                     if let Some(root) = weak.upgrade() {
@@ -158,6 +161,7 @@ impl RootView {
                     }
                 })
         });
+        window.on_next_frame(move |window, cx| url.update(cx, |input, cx| input.focus(window, cx)));
         cx.notify();
     }
 
@@ -165,78 +169,6 @@ impl RootView {
         self.model.downloads.dialogs.close();
         self.dialog_error = None;
         cx.notify();
-    }
-
-    /// Validates the draft, enqueues it through the daemon, then resets the
-    /// form. In preview mode (no daemon) it falls back to a local row.
-    pub(crate) fn submit_add_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.model.downloads.dialogs.add.validate() {
-            Ok(speed_limit) => {
-                let add = &self.model.downloads.dialogs.add;
-                let url = add.url.clone();
-                let dest_path = destination_path(&add.folder, &url);
-                let auto = !add.folder_explicit;
-                let options = AddOptions {
-                    cookie: optional(&add.cookie),
-                    referrer: optional(&add.referrer),
-                    extra_headers: optional(&add.headers),
-                    expected_sha256: optional(&add.sha256),
-                    speed_limit_bps: speed_limit,
-                    queue_id: add.queue_id,
-                    auto_directory: auto,
-                    ..Default::default()
-                };
-
-                let outcome = self
-                    .daemon
-                    .as_mut()
-                    .map(|daemon| daemon.add_download(&url, &dest_path, &options, true));
-                match outcome {
-                    Some(Ok(outcome)) if outcome.is_duplicate() => {
-                        self.dialog_error =
-                            Some("This URL is already in the download queue.".to_string());
-                    }
-                    Some(Ok(outcome)) if outcome.result.is_ok() => {
-                        if outcome.id != 0 {
-                            self.show_new_download(outcome.id, url, dest_path, window, cx);
-                        }
-                        self.finish_add_success();
-                        window.close_dialog(cx);
-                    }
-                    Some(Ok(_)) => {
-                        self.dialog_error = Some("The daemon rejected the download.".to_string());
-                    }
-                    Some(Err(_)) => {
-                        self.model.connected = false;
-                        self.dialog_error = Some("Could not reach the daemon.".to_string());
-                    }
-                    None if self.live => {
-                        self.dialog_error = Some("Could not reach the daemon.".to_string());
-                    }
-                    None => {
-                        let id = self.next_local_id();
-                        self.show_new_download(id, url, dest_path, window, cx);
-                        self.finish_add_success();
-                        window.close_dialog(cx);
-                    }
-                }
-            }
-            Err(DraftError::InvalidSpeedLimit(_)) => {
-                self.model.downloads.dialogs.add.advanced = true;
-                self.dialog_error = None;
-            }
-            Err(error) => {
-                self.dialog_error = Some(error.message().to_string());
-            }
-        }
-        cx.notify();
-    }
-
-    fn finish_add_success(&mut self) {
-        let default_folder = self.model.default_folder.clone();
-        self.model.downloads.dialogs.add.reset(default_folder);
-        self.model.downloads.dialogs.close();
-        self.dialog_error = None;
     }
 
     /// Opens the browser confirmation dialog with a pending offer.
@@ -253,7 +185,7 @@ impl RootView {
             .browser_confirm
             .clone()
             .expect("browser confirm state was just set");
-        let width = rems(BROWSER_DIALOG_WIDTH_REMS).to_pixels(window.rem_size());
+        let width = px(LEGACY_CONFIRM_WIDTH);
         let root = cx.entity();
         let weak = root.downgrade();
         let view = cx.new(|cx| BrowserConfirmDialog::new(root, &state, window, cx));
@@ -266,23 +198,29 @@ impl RootView {
                 .child(view.clone())
                 .footer(
                     DialogFooter::new()
-                        .child(div().debug_selector(|| "browser-cancel".to_string()).child(
-                            Button::new("browser-cancel").label("Cancel").on_click({
-                                let weak = weak.clone();
-                                move |_, window, cx| {
-                                    if let Some(root) = weak.upgrade() {
-                                        root.update(cx, |root, cx| root.close_browser_confirm(cx));
-                                    }
-                                    window.close_dialog(cx);
-                                }
-                            }),
-                        ))
+                        .child(
+                            div().debug_selector(|| "browser-cancel".to_string()).child(
+                                components::button("browser-cancel")
+                                    .caption("Cancel")
+                                    .on_click({
+                                        let weak = weak.clone();
+                                        move |_, window, cx| {
+                                            if let Some(root) = weak.upgrade() {
+                                                root.update(cx, |root, cx| {
+                                                    root.close_browser_confirm(cx)
+                                                });
+                                            }
+                                            window.close_dialog(cx);
+                                        }
+                                    }),
+                            ),
+                        )
                         .child(
                             div()
                                 .debug_selector(|| "browser-confirm-submit".to_string())
                                 .child(
-                                    Button::new("browser-submit")
-                                        .label("Download")
+                                    components::button("browser-submit")
+                                        .caption("Download")
                                         .primary()
                                         .on_click(move |_, window, cx| {
                                             if let Some(root) = weak_submit.upgrade() {
@@ -443,7 +381,7 @@ impl RootView {
         self.load_details(id);
         let row = self.model.downloads.row(id).cloned();
         let details = self.details.clone();
-        let width = rems(DETAILS_DIALOG_WIDTH_REMS).to_pixels(window.rem_size());
+        let width = px(DETAILS_WIDTH);
         let weak = cx.entity().downgrade();
         let weak_close = weak.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -455,14 +393,14 @@ impl RootView {
                 .child(details_body(row.as_ref(), details.as_ref(), cx))
                 .footer(
                     DialogFooter::new().child(
-                        Button::new("details-close").label("Close").on_click(
-                            move |_, window, cx| {
+                        components::button("details-close")
+                            .caption("Close")
+                            .on_click(move |_, window, cx| {
                                 if let Some(root) = weak_button.upgrade() {
                                     root.update(cx, |root, cx| root.close_details(cx));
                                 }
                                 window.close_dialog(cx);
-                            },
-                        ),
+                            }),
                     ),
                 )
                 .on_close(move |_, _, cx| {
@@ -562,6 +500,7 @@ struct AddDownloadDialog {
     sha256: Entity<InputState>,
     speed: Entity<BandwidthControl>,
     queue: Entity<SelectState<SearchableVec<String>>>,
+    browse_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _root_subscription: Subscription,
 }
@@ -638,6 +577,7 @@ impl AddDownloadDialog {
             sha256,
             speed,
             queue,
+            browse_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             _root_subscription: root_subscription,
         }
@@ -690,12 +630,33 @@ impl AddDownloadDialog {
         let Some(root) = self.root.upgrade() else {
             return;
         };
-        root.update(cx, |root, cx| root.pick_add_folder(window, cx));
+        root.update(cx, |root, cx| {
+            root.pick_add_folder(self.browse_focus.clone(), window, cx)
+        });
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(root) = self.root.upgrade() {
+            let error = root.read(cx).model.downloads.dialogs.add.validate().err();
+            let target = match error {
+                Some(DraftError::MissingUrl | DraftError::InvalidUrl) => Some(&self.url),
+                Some(DraftError::MissingFolder | DraftError::InvalidFolder) => Some(&self.folder),
+                _ => None,
+            };
             root.update(cx, |root, cx| root.submit_add_download(window, cx));
+            if let Some(target) = target {
+                target.update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
+    }
+
+    fn submit_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .root
+            .upgrade()
+            .is_some_and(|root| root.read(cx).model.downloads.dialogs.add.validate().is_ok())
+        {
+            self.submit(window, cx);
         }
     }
 }
@@ -720,7 +681,7 @@ fn bind_input(
                     });
                 }
             }
-            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            InputEvent::PressEnter { .. } => this.submit_from_input(window, cx),
             _ => {}
         },
     ));
@@ -747,125 +708,109 @@ impl Render for AddDownloadDialog {
         sync_input(&self.headers, &draft.headers, window, cx);
         sync_input(&self.sha256, &draft.sha256, window, cx);
         let advanced = draft.advanced;
+        let advanced_opacity = components::motion_fraction(
+            "manual-advanced",
+            advanced,
+            DISCLOSURE_DURATION,
+            window,
+            cx,
+        );
 
-        let mut form = Form::vertical()
-            .child(
-                Field::new()
-                    .label("URL")
-                    .child(input_widget("add-url", &self.url)),
+        let validation = draft.validate().err();
+        let url_error = error.as_deref().filter(|_| {
+            matches!(
+                validation,
+                Some(DraftError::MissingUrl | DraftError::InvalidUrl)
             )
+        });
+        let folder_error = error.as_deref().filter(|_| {
+            matches!(
+                validation,
+                Some(DraftError::MissingFolder | DraftError::InvalidFolder)
+            )
+        });
+        let global_error = error
+            .clone()
+            .filter(|_| url_error.is_none() && folder_error.is_none());
+        let width = px(FORM_WIDTH).min(window.viewport_size().width - px(SECTION));
+        let destination = div()
+            .id("add-folder-trigger")
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(root) = this.root.upgrade() {
+                        root.update(cx, |root, _| {
+                            root.model.downloads.dialogs.add.folder_explicit = true
+                        });
+                    }
+                }),
+            )
+            .child(input_widget("add-folder", &self.folder));
+        let browse = div().debug_selector(|| "add-browse".into()).child(
+            components::button("add-browse")
+                .outline()
+                .caption("Browse")
+                .track_focus(&self.browse_focus)
+                .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
+        );
+        let field = |label, id, state| components::field(label, input_widget(id, state), None, cx);
+        div()
+            .id("add-fields")
+            .flex()
+            .flex_col()
+            .gap(px(INSET))
+            .child(forms::download_fields(
+                input_widget("add-url", &self.url),
+                forms::destination_controls(destination, browse, width < px(STACK_BROWSE_AT)),
+                url_error,
+                folder_error,
+                cx,
+            ))
             .child(
-                Field::new().label("Save to").child(
-                    h_flex()
-                        .gap_2()
-                        .w_full()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .on_mouse_down(
-                                    gpui_kit::MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(root) = this.root.upgrade() {
-                                            root.update(cx, |root, cx| {
-                                                root.model.downloads.dialogs.add.folder_explicit =
-                                                    true;
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
-                                )
-                                .child(input_widget("add-folder", &self.folder)),
-                        )
-                        .child(
-                            div().debug_selector(|| "add-browse".to_string()).child(
-                                Button::new("add-browse").label("Choose folder").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.pick_folder(window, cx);
-                                    }),
-                                ),
-                            ),
-                        ),
+                components::disclosure("add-toggle-advanced", "Advanced", advanced).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(root) = this.root.upgrade() {
+                            root.update(cx, |root, cx| {
+                                let advanced = &mut root.model.downloads.dialogs.add.advanced;
+                                *advanced = !*advanced;
+                                cx.notify();
+                            });
+                        }
+                    }),
                 ),
             )
-            .child(
-                Field::new().label_indent(false).child(
+            .when(advanced, |form| {
+                form.child(
                     div()
-                        .debug_selector(|| "add-toggle-advanced".to_string())
-                        .child(
-                            Checkbox::new("add-toggle-advanced")
-                                .checked(advanced)
-                                .label("Show advanced options")
-                                .on_click(cx.listener(|this, checked, _, cx| {
-                                    if let Some(root) = this.root.upgrade() {
-                                        root.update(cx, |root, cx| {
-                                            root.model.downloads.dialogs.add.advanced = *checked;
-                                            cx.notify();
-                                        });
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-            );
-
-        if advanced {
-            form = form.child(
-                Field::new().label_indent(false).child(
-                    GroupBox::new()
                         .id("add-advanced-options")
-                        .title("Advanced options")
-                        .outline()
-                        .child(
-                            Form::vertical()
-                                .child(
-                                    Field::new()
-                                        .label("Cookie")
-                                        .child(input_widget("add-cookie", &self.cookie)),
-                                )
-                                .child(
-                                    Field::new()
-                                        .label("Referrer")
-                                        .child(input_widget("add-referrer", &self.referrer)),
-                                )
-                                .child(
-                                    Field::new()
-                                        .label("Extra headers")
-                                        .child(input_widget("add-headers", &self.headers)),
-                                )
-                                .child(
-                                    Field::new()
-                                        .label("SHA-256")
-                                        .child(input_widget("add-sha256", &self.sha256)),
-                                )
-                                .child(
-                                    Field::new().label("Queue").child(
-                                        div()
-                                            .debug_selector(|| "add-queue".to_string())
-                                            .w_full()
-                                            .child(
-                                                Select::new(&self.queue)
-                                                    .id("add-queue")
-                                                    .accessibility_label("Queue")
-                                                    .w_full(),
-                                            ),
-                                    ),
-                                )
-                                .child(Field::new().label_indent(false).child(self.speed.clone())),
-                        ),
-                ),
-            );
-        }
-
-        let error =
-            error.map(|message| Label::new(message).text_sm().text_color(cx.theme().danger));
-
-        div().id("add-fields").p_4().child(
-            v_flex()
-                .gap_3()
-                .when_some(error, |this, error| this.child(error))
-                .child(form),
-        )
+                        .opacity(advanced_opacity)
+                        .flex()
+                        .flex_col()
+                        .gap(px(INSET))
+                        .child(field("Cookie", "add-cookie", &self.cookie))
+                        .child(field("Referrer", "add-referrer", &self.referrer))
+                        .child(field("Extra headers", "add-headers", &self.headers))
+                        .child(field("SHA-256", "add-sha256", &self.sha256))
+                        .child(components::field(
+                            "Queue",
+                            Select::new(&self.queue)
+                                .id("add-queue")
+                                .accessibility_label("Queue")
+                                .w_full(),
+                            None,
+                            cx,
+                        ))
+                        .child(self.speed.clone()),
+                )
+            })
+            .when_some(global_error, |form, error| {
+                form.child(
+                    Text::Help
+                        .style(div())
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
     }
 }
 
@@ -975,16 +920,16 @@ impl Render for BrowserConfirmDialog {
         let muted = cx.theme().muted_foreground;
 
         let mut body = v_flex()
-            .gap_3()
-            .child(Label::new("Review download").text_xl().font_semibold());
+            .gap(px(INSET))
+            .child(Text::Title.style(Label::new("Review download")));
         if let Some(media) = media_label(state.offer.media_kind) {
-            body = body.child(Label::new(media).text_sm().text_color(muted));
+            body = body.child(Text::Help.style(Label::new(media)).text_color(muted));
         }
         body = body
             .child(
                 Field::new().label("Download URL").child(
-                    Label::new(state.offer.url.clone())
-                        .text_sm()
+                    Text::Help
+                        .style(Label::new(state.offer.url.clone()))
                         .text_color(muted),
                 ),
             )
@@ -996,7 +941,7 @@ impl Render for BrowserConfirmDialog {
             .child(
                 Field::new().label("Destination folder").child(
                     h_flex()
-                        .gap_2()
+                        .gap(px(GAP))
                         .w_full()
                         .child(
                             div()
@@ -1006,22 +951,22 @@ impl Render for BrowserConfirmDialog {
                         )
                         .child(
                             div().debug_selector(|| "browser-browse".to_string()).child(
-                                Button::new("browser-browse").label("Browse…").on_click(
-                                    cx.listener(|this, _, window, cx| {
+                                components::button("browser-browse")
+                                    .caption("Browse…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         window.focus(&this.folder.read(cx).focus_handle(cx), cx);
-                                    }),
-                                ),
+                                    })),
                             ),
                         ),
                 ),
             )
             .child(
-                Label::new(file_size_label(state.offer.total_bytes))
-                    .text_sm()
+                Text::Help
+                    .style(Label::new(file_size_label(state.offer.total_bytes)))
                     .text_color(muted),
             );
         for line in context_lines(state.offer.context_flags) {
-            body = body.child(Label::new(line).text_sm().text_color(muted));
+            body = body.child(Text::Help.style(Label::new(line)).text_color(muted));
         }
         let error = state.error.clone().or_else(|| {
             state
@@ -1029,12 +974,16 @@ impl Render for BrowserConfirmDialog {
                 .then(|| "This URL is already in the queue.".to_string())
         });
 
-        div().id("browser-fields").p_4().child(
+        div().id("browser-fields").p(px(REGION)).child(
             v_flex()
-                .gap_3()
+                .gap(px(INSET))
                 .child(body)
                 .when_some(error, |this, error| {
-                    this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
+                    this.child(
+                        Text::Help
+                            .style(Label::new(error))
+                            .text_color(cx.theme().danger),
+                    )
                 }),
         )
     }
@@ -1050,31 +999,34 @@ fn details_body(
     cx: &mut App,
 ) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
-    let mut body = v_flex().gap_3().w_full();
+    let mut body = v_flex().gap(px(INSET)).w_full();
     match row {
         Some(row) => {
-            let eta = if row.has_v2 {
-                crate::model::format_eta(row.eta_seconds)
+            use crate::model::Status;
+            let unavailable = super::components::format::UNAVAILABLE;
+            let eta = row
+                .active_eta_seconds()
+                .map_or_else(|| unavailable.to_owned(), format_eta);
+            let size = if row.total_bytes > 0 {
+                format_bytes(row.total_bytes)
             } else {
-                "—".to_string()
+                unavailable.to_owned()
             };
+            let speed = if row.status == Status::Active {
+                super::components::format::rate(row.speed_bps)
+            } else {
+                unavailable.to_owned()
+            };
+            let progress = super::table::percentage(row)
+                .map_or_else(|| unavailable.to_owned(), |value| format!("{value:.0}%"));
             for (label, value) in [
                 ("Status", row.status.as_str().to_string()),
                 ("URL", row.url.clone()),
                 ("Destination", row.dest_path.clone()),
-                (
-                    "Progress",
-                    format!("{:.1}%", row.progress.clamp(0.0, 1.0) * 100.0),
-                ),
-                (
-                    "Transferred",
-                    format!(
-                        "{} / {}",
-                        format_bytes(row.bytes_received),
-                        format_bytes(row.total_bytes)
-                    ),
-                ),
-                ("Speed", format!("{}/s", format_bytes(row.speed_bps))),
+                ("Progress", progress),
+                ("Received", format_bytes(row.bytes_received)),
+                ("Size", size),
+                ("Speed", speed),
                 ("ETA", eta),
             ] {
                 body = body.child(detail_line(label, &value, cx));
@@ -1085,8 +1037,8 @@ fn details_body(
         }
         None => {
             body = body.child(
-                Label::new("This download is no longer in the list.")
-                    .text_sm()
+                Text::Help
+                    .style(Label::new("This download is no longer in the list."))
                     .text_color(muted),
             );
         }
@@ -1094,7 +1046,10 @@ fn details_body(
 
     if let Some(details) = details {
         let mut options = vec![
-            ("Speed limit", format!("{} B/s", details.speed_limit_bps)),
+            (
+                "Speed limit",
+                super::components::format::rate(details.speed_limit_bps),
+            ),
             ("Cookie", details.cookie.clone()),
             ("Referrer", details.referrer.clone()),
             ("Extra headers", details.extra_headers.clone()),
@@ -1119,29 +1074,29 @@ fn details_body(
         }
     } else if row.is_some() {
         body = body.child(
-            Label::new("Request options are unavailable.")
-                .text_sm()
+            Text::Help
+                .style(Label::new("Request options are unavailable."))
                 .text_color(muted),
         );
     }
 
-    div().id("details-fields").p_4().child(body)
+    div().id("details-fields").p(px(REGION)).child(body)
 }
 
 fn detail_line(label: &'static str, value: &str, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     let foreground = cx.theme().foreground;
     v_flex()
-        .gap_1()
+        .gap(px(LABEL_GAP))
         .child(
-            Label::new(label)
-                .text_sm()
+            Text::Help
+                .style(Label::new(label))
                 .font_semibold()
                 .text_color(muted),
         )
         .child(
-            Label::new(value.to_string())
-                .text_sm()
+            Text::Help
+                .style(Label::new(value.to_string()))
                 .text_color(foreground),
         )
 }
@@ -1224,7 +1179,7 @@ fn truncate_utf8(text: String, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
-fn destination_path(folder: &str, url: &str) -> String {
+pub(super) fn destination_path(folder: &str, url: &str) -> String {
     let filename = filename_from_url(url);
     // A Windows drive prefix in a URL-derived name must not replace the chosen folder.
     let filename = Path::new(&filename)
@@ -1237,7 +1192,7 @@ fn destination_path(folder: &str, url: &str) -> String {
 }
 
 /// Normalize an optional request field: empty input becomes `None`.
-fn optional(value: &str) -> Option<String> {
+pub(super) fn optional(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
@@ -1438,7 +1393,13 @@ mod tests {
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
         draw(cx);
         cx.simulate_input("https://example.com/file.zip");
-        click(cx, "add-toggle-advanced");
+        let folder = cx.debug_bounds("add-folder").unwrap();
+        cx.update(|window, cx| {
+            let advanced = window.find("add-toggle-advanced").bounds();
+            assert_eq!(advanced.left(), folder.left());
+            assert!(advanced.right() < folder.right());
+            window.click("add-toggle-advanced", cx);
+        });
         draw(cx);
         assert!(cx.debug_bounds("bandwidth-amount").is_none());
 

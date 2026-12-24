@@ -29,6 +29,10 @@ actions!(
         ListFirst,
         ListLast,
         ListActivate,
+        ExtendListNext,
+        ExtendListPrev,
+        ToggleSelection,
+        RowActions,
         TogglePause,
         DeleteSelected,
     ]
@@ -81,7 +85,11 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("home", ListFirst, Some(LIST_CONTEXT)),
         KeyBinding::new("end", ListLast, Some(LIST_CONTEXT)),
         KeyBinding::new("enter", ListActivate, Some(LIST_CONTEXT)),
-        KeyBinding::new("space", TogglePause, Some(LIST_CONTEXT)),
+        KeyBinding::new("space", ToggleSelection, Some(LIST_CONTEXT)),
+        KeyBinding::new("shift-down", ExtendListNext, Some(LIST_CONTEXT)),
+        KeyBinding::new("shift-up", ExtendListPrev, Some(LIST_CONTEXT)),
+        KeyBinding::new("shift-f10", RowActions, Some(LIST_CONTEXT)),
+        bind(cx, "secondary-p", TogglePause, LIST_CONTEXT),
         KeyBinding::new("delete", DeleteSelected, Some(LIST_CONTEXT)),
     ]);
 }

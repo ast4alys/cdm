@@ -1,28 +1,27 @@
 //! Standalone browser-offer utility window.
 
+use super::components::ButtonLabel as _;
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui_kit::base::Disableable;
+use gpui_kit::base::{Disableable, FocusTrapElement as _};
 use gpui_kit::component::{
-    ActiveTheme as _, IndexPath, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    form::Field,
+    ActiveTheme as _, IndexPath,
+    button::ButtonVariants as _,
     h_flex,
     input::{InputEvent, InputState},
     label::Label,
-    progress::Progress,
-    select::{SearchableVec, Select, SelectEvent, SelectState},
+    select::{SearchableVec, SelectEvent, SelectState},
     v_flex,
 };
 use gpui_kit::{
-    App, Bounds, Context, Entity, PathPromptOptions, Pixels, Render, Size, Subscription,
-    TextOverflow, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Context, Entity, FocusHandle, Pixels, Render, Size, Subscription, TestSupportExt as _,
+    Window, div, prelude::*, px, size,
 };
 
 use crate::ipc::browser::{
@@ -30,21 +29,21 @@ use crate::ipc::browser::{
     OfferTrack,
 };
 use crate::ipc::{IpcClient, IpcResult};
-use crate::model::{
-    TransferControl, UNKNOWN_ETA, default_download_folder, format_bytes, format_eta,
-};
+use crate::model::{TransferControl, UNKNOWN_ETA, default_download_folder, is_http_url};
 use crate::offer::{OfferModel, OfferPhase, track_choices};
-use crate::platform::FIT_BROWSER_OFFER_WINDOW;
 
-use super::forms::{input_widget, new_input, normalize, sync_input};
+use super::components::{
+    self,
+    format::{bytes as format_bytes, eta as format_eta},
+};
+use super::forms::{self, input_widget, new_input, normalize, sync_input};
+use super::tokens::*;
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-const OFFER_WIDTH: f32 = 560.;
-const INITIAL_REVIEW_HEIGHT: f32 = 332.;
 
 fn initial_review_size() -> Size<Pixels> {
-    size(px(OFFER_WIDTH), px(INITIAL_REVIEW_HEIGHT))
+    size(px(FORM_WIDTH), px(OFFER_HEIGHT))
 }
 
 struct OfferSession {
@@ -108,6 +107,13 @@ pub struct OfferView {
     model: OfferModel,
     client: Option<IpcClient>,
     live: bool,
+    url: Entity<InputState>,
+    edited_url: String,
+    advanced: bool,
+    interacted: bool,
+    validation_attempted: bool,
+    dialog_focus: FocusHandle,
+    browse_focus: FocusHandle,
     filename: Entity<InputState>,
     folder: Entity<InputState>,
     video: Entity<SelectState<SearchableVec<String>>>,
@@ -118,18 +124,30 @@ pub struct OfferView {
     stop: Arc<AtomicBool>,
     selects_dirty: bool,
     cancel_pending: bool,
+    samples: crate::model::telemetry::TransferSamples,
     requested_size: Rc<Cell<Size<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl OfferView {
     fn new(session: OfferSession, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let system_is_dark = super::theme_bridge::appearance_is_dark(window.appearance());
+        let theme = crate::theme::ThemeId::from_text(&session.theme);
         super::theme_bridge::apply(
-            crate::theme::ThemeId::from_text(&session.theme),
-            system_is_dark,
+            theme,
+            super::theme_bridge::appearance_is_dark(window.appearance()),
             cx,
         );
+        if theme == crate::theme::ThemeId::System {
+            cx.observe_window_appearance(window, move |_, window, cx| {
+                super::theme_bridge::apply(
+                    theme,
+                    super::theme_bridge::appearance_is_dark(window.appearance()),
+                    cx,
+                );
+                cx.notify();
+            })
+            .detach();
+        }
         let view = Self::with_model(session.model, Some(session.client), true, window, cx);
         view.start_media_info();
         view
@@ -147,6 +165,8 @@ impl OfferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let edited_url = model.offer.url.clone();
+        let url = new_input(window, cx, &edited_url, "https://example.com/file.zip");
         let filename = new_input(window, cx, &model.filename, "file.zip");
         let folder = new_input(window, cx, &model.folder, "/home/user/Downloads");
         let tracks = model.media_info.as_ref();
@@ -175,6 +195,21 @@ impl OfferView {
         let stop = Arc::new(AtomicBool::new(false));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
+            &url,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.edited_url = normalize(false, 2047, &input.read(cx).value());
+                    sync_input(input, &this.edited_url, window, cx);
+                    this.interacted = true;
+                    this.model.error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.confirm_from_input(window, cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &filename,
             window,
             |this, input, event: &InputEvent, window, cx| match event {
@@ -184,9 +219,10 @@ impl OfferView {
                         input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
                     }
                     this.model.edit_filename(value);
+                    this.interacted = true;
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                InputEvent::PressEnter { .. } => this.confirm_from_input(window, cx),
                 _ => {}
             },
         ));
@@ -200,9 +236,10 @@ impl OfferView {
                         input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
                     }
                     this.model.folder = value;
+                    this.interacted = true;
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                InputEvent::PressEnter { .. } => this.confirm_from_input(window, cx),
                 _ => {}
             },
         ));
@@ -238,6 +275,13 @@ impl OfferView {
             model,
             client,
             live,
+            url,
+            edited_url,
+            advanced: false,
+            interacted: false,
+            validation_attempted: false,
+            dialog_focus: cx.focus_handle(),
+            browse_focus: cx.focus_handle(),
             filename,
             folder,
             video,
@@ -248,6 +292,7 @@ impl OfferView {
             stop,
             selects_dirty: false,
             cancel_pending: false,
+            samples: Default::default(),
             requested_size: Rc::new(Cell::new(initial_review_size())),
             _subscriptions: subscriptions,
         };
@@ -330,10 +375,35 @@ impl OfferView {
     fn pump_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                OfferEvent::Initial(progress) | OfferEvent::Legacy(progress) => {
+                OfferEvent::Initial(progress) => {
+                    self.samples = Default::default();
                     self.model.apply_legacy_progress(progress);
                 }
-                OfferEvent::Rich(progress) => self.model.apply_rich_progress(progress),
+                OfferEvent::Legacy(progress) => {
+                    self.model.apply_legacy_progress(progress);
+                }
+                OfferEvent::Rich(mut progress) => {
+                    let previous = self.model.rich_progress.as_ref();
+                    let changed = previous.is_none_or(|event| {
+                        event.status != progress.status || event.error != progress.error
+                    });
+                    if matches!(
+                        crate::model::Status::parse(&progress.status),
+                        crate::model::Status::Active
+                    ) {
+                        let Some(rate) =
+                            self.samples
+                                .record(Instant::now(), progress.bytes_received, changed)
+                        else {
+                            continue;
+                        };
+                        progress.speed_bps = rate;
+                        progress.eta_seconds = UNKNOWN_ETA;
+                    } else {
+                        self.samples = Default::default();
+                    }
+                    self.model.apply_rich_progress(progress);
+                }
                 OfferEvent::Disconnected => {
                     if !self.model.is_done() && !self.model.is_stopped() && !self.cancel_pending {
                         self.model.error = Some("Progress connection lost; retrying.".into());
@@ -445,25 +515,45 @@ impl OfferView {
             .unwrap_or_default()
     }
 
-    fn confirm(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.interacted
+            && is_http_url(self.edited_url.trim())
+            && crate::offer::join_path(&self.model.folder, &self.model.filename).is_ok()
+        {
+            self.confirm(window, cx);
+        }
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.phase != OfferPhase::Review || self.model.submitting {
             return;
         }
-        if self.model.media_pending {
-            self.model.error = Some("Checking media options…".into());
+        self.validation_attempted = true;
+        let url = self.edited_url.trim();
+        let replaced = url != self.model.offer.url;
+        if !is_http_url(url) {
+            self.url.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
             return;
         }
-        if self.model.media_failed {
-            self.model.error =
-                Some("Media options are unavailable. Close this offer and try again.".into());
-            cx.notify();
+        if !replaced && (self.model.media_pending || self.model.media_failed) {
             return;
         }
-        let destination = match self.model.validate() {
+        let validation = if replaced {
+            crate::offer::join_path(&self.model.folder, &self.model.filename)
+        } else {
+            self.model.validate()
+        };
+        let destination = match validation {
             Ok(path) => path,
-            Err(error) => {
-                self.model.error = Some(error);
+            Err(_) => {
+                let input = if offer_folder_error(&self.model.folder).is_some() {
+                    &self.folder
+                } else {
+                    self.advanced = true;
+                    &self.filename
+                };
+                input.update(cx, |input, cx| input.focus(window, cx));
                 cx.notify();
                 return;
             }
@@ -479,11 +569,13 @@ impl OfferView {
                 cx.notify();
                 return;
             };
-            let result = if self.model.is_v3() {
-                client.browser_confirm_media(offer_id, &destination, &selection)
-            } else {
-                client.browser_confirm(offer_id, &destination, self.model.auto_filename())
-            };
+            let result = super::commands::confirm_browser_offer(
+                client,
+                &self.model,
+                url,
+                &destination,
+                &selection,
+            );
             match result {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -589,31 +681,22 @@ impl OfferView {
     }
 
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose download folder".into()),
-        });
         let view = cx.entity();
-        window
-            .spawn(cx, async move |cx| {
-                let Ok(Ok(Some(paths))) = receiver.await else {
-                    return;
-                };
-                let Some(path) = paths
-                    .into_iter()
-                    .next()
-                    .and_then(|path| path.to_str().map(str::to_string))
-                else {
-                    return;
-                };
-                view.update(cx, |this, cx| {
-                    this.model.folder = path;
-                    cx.notify();
-                });
-            })
-            .detach();
+        forms::pick_folder(
+            "Choose download folder",
+            self.browse_focus.clone(),
+            window,
+            cx,
+            move |path, _, cx| {
+                if let Some(path) = path {
+                    view.update(cx, |this, cx| {
+                        this.model.folder = path;
+                        this.interacted = true;
+                        cx.notify();
+                    });
+                }
+            },
+        );
     }
 
     fn open_destination(&mut self, folder: bool, cx: &mut Context<Self>) {
@@ -641,131 +724,177 @@ impl OfferView {
         cx.notify();
     }
 
-    fn render_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form(
+        &mut self,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
         self.sync_selects(window, cx);
+        sync_input(&self.url, &self.edited_url, window, cx);
         sync_input(&self.filename, &self.model.filename, window, cx);
         sync_input(&self.folder, &self.model.folder, window, cx);
         let muted = cx.theme().muted_foreground;
-        let mut form = v_flex()
-            .gap_3()
-            .child(Label::new("Review download").text_xl().font_semibold())
+        let edited = self.edited_url.trim() != self.model.offer.url;
+        let url_error = (self.validation_attempted && !is_http_url(self.edited_url.trim()))
+            .then_some("Enter a valid http:// or https:// URL.");
+        let path_error = if self.validation_attempted {
+            crate::offer::join_path(&self.model.folder, &self.model.filename).err()
+        } else {
+            None
+        };
+        let folder_error = if self.validation_attempted {
+            offer_folder_error(&self.model.folder)
+        } else {
+            None
+        };
+        let name_error = path_error.as_deref().filter(|_| folder_error.is_none());
+        let source_host = offer_host(&self.model.offer.url).to_owned();
+        let browse = components::button("offer-browse")
+            .outline()
+            .caption("Browse")
+            .track_focus(&self.browse_focus)
+            .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx)));
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(INSET))
             .child(
-                Label::new(match self.model.media_kind {
-                    BrowserMediaKind::Hls | BrowserMediaKind::Dash => "Streaming video",
-                    BrowserMediaKind::Video => "Direct video",
-                    _ => "Browser download",
-                })
-                .text_sm()
-                .text_color(muted),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(GAP))
+                    .child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Folder)
+                            .size(px(ICON_FILE))
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                Text::Action
+                                    .style(div())
+                                    .truncate()
+                                    .child(self.model.filename.clone()),
+                            )
+                            .child(
+                                Text::Help
+                                    .style(div())
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(source_host),
+                            ),
+                    ),
             )
+            .child(forms::download_fields(
+                input_widget("offer-download-url", &self.url),
+                forms::destination_controls(
+                    input_widget("offer-folder", &self.folder),
+                    browse,
+                    width < px(STACK_BROWSE_AT),
+                ),
+                url_error,
+                folder_error.as_deref(),
+                cx,
+            ))
             .child(
-                Field::new().label("Download URL").child(
-                    Label::new(self.model.offer.url.clone())
-                        .id("offer-download-url")
-                        .text_sm()
+                components::disclosure("offer-advanced", "Advanced", self.advanced).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.advanced = !this.advanced;
+                        this.interacted = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .when(edited, |body| {
+                body.child(
+                    Text::Help
+                        .style(div())
                         .text_color(muted)
-                        .w_full()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_overflow(TextOverflow::Truncate("...".into())),
-                ),
-            )
-            .child(
-                Field::new()
-                    .label("Save as")
-                    .child(input_widget("offer-filename", &self.filename)),
-            )
-            .child(
-                Field::new().label("Destination folder").child(
-                    h_flex()
-                        .gap_2()
-                        .w_full()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(input_widget("offer-folder", &self.folder)),
-                        )
-                        .child(Button::new("offer-browse").label("Browse…").on_click(
-                            cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
-                        )),
-                ),
-            )
-            .child(
-                Label::new(if self.model.offer.total_bytes > 0 {
-                    format!("File size · {}", format_bytes(self.model.offer.total_bytes))
-                } else {
-                    "File size unknown".into()
-                })
-                .text_sm()
-                .text_color(muted),
-            );
-
-        if matches!(
-            self.model.media_kind,
-            BrowserMediaKind::Hls | BrowserMediaKind::Dash
-        ) {
-            let variants = self.tracks(OfferTrackKind::Video);
-            if variants.iter().any(|track| track.supported) {
-                form = form.child(
-                    Field::new().label("Video quality").child(
-                        Select::new(&self.video)
-                            .id("offer-video")
-                            .accessibility_label("Video quality")
-                            .w_full(),
-                    ),
-                );
-            }
-            let audio = self.tracks(OfferTrackKind::Audio);
-            if !audio.is_empty() {
-                form = form.child(
-                    Field::new().label("Audio track").child(
-                        Select::new(&self.audio)
-                            .id("offer-audio")
-                            .accessibility_label("Audio track")
-                            .w_full()
-                            .disabled(audio.is_empty()),
-                    ),
-                );
-            }
-            let subtitles = self.tracks(OfferTrackKind::Subtitle);
-            if !subtitles.is_empty() {
-                form = form.child(
-                    Field::new().label("Subtitles").child(
-                        Select::new(&self.subtitle)
-                            .id("offer-subtitle")
-                            .accessibility_label("Subtitles")
-                            .w_full()
-                            .disabled(subtitles.is_empty()),
-                    ),
-                );
-            }
-        }
-        for line in context_lines(self.model.context_flags) {
-            form = form.child(Label::new(line).text_sm().text_color(muted));
-        }
-        if let Some(error) = self.model.error.clone() {
-            form = form.child(Label::new(error).text_sm().text_color(cx.theme().danger));
-        }
-        form.child(
-            h_flex()
-                .w_full()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("offer-cancel")
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
+                        .child("The changed URL starts a new request with no browser credentials."),
                 )
-                .child(
-                    Button::new("offer-download")
-                        .label("Download")
-                        .primary()
-                        .loading(self.model.submitting || self.model.media_pending)
-                        .disabled(self.model.media_failed)
-                        .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
-                ),
-        )
+            });
+        let advanced_opacity = components::motion_fraction(
+            "offer-advanced-content",
+            self.advanced,
+            DISCLOSURE_DURATION,
+            window,
+            cx,
+        );
+        if self.advanced {
+            let mut advanced = div()
+                .flex()
+                .flex_col()
+                .gap(px(INSET))
+                .opacity(advanced_opacity);
+            advanced = advanced.child(components::field(
+                "File name",
+                input_widget("offer-filename", &self.filename),
+                name_error,
+                cx,
+            ));
+            if !edited {
+                for (kind, id, label, select) in [
+                    (
+                        OfferTrackKind::Video,
+                        "offer-video",
+                        "Video quality",
+                        &self.video,
+                    ),
+                    (
+                        OfferTrackKind::Audio,
+                        "offer-audio",
+                        "Audio track",
+                        &self.audio,
+                    ),
+                    (
+                        OfferTrackKind::Subtitle,
+                        "offer-subtitle",
+                        "Subtitles",
+                        &self.subtitle,
+                    ),
+                ] {
+                    if self.tracks(kind).iter().any(|track| track.supported) {
+                        advanced = advanced.child(components::field(
+                            label,
+                            components::select(id, label, select, cx),
+                            None,
+                            cx,
+                        ));
+                    }
+                }
+                for line in context_lines(self.model.context_flags) {
+                    advanced =
+                        advanced.child(Text::Help.style(div()).text_color(muted).child(line));
+                }
+                if self.model.offer.total_bytes > 0 {
+                    advanced = advanced.child(
+                        Text::Metric
+                            .style(div())
+                            .text_color(muted)
+                            .child(format_bytes(self.model.offer.total_bytes)),
+                    );
+                }
+            }
+            body = body.child(advanced);
+        }
+        if let Some(error) = self
+            .model
+            .error
+            .clone()
+            .filter(|_| !edited || !self.model.media_failed)
+        {
+            body = body.child(
+                Text::Help
+                    .style(div())
+                    .text_color(cx.theme().danger)
+                    .child(error),
+            );
+        }
+        body
     }
 
     fn render_transfer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -780,12 +909,6 @@ impl OfferView {
                 "{} of {} ({:.0}%)",
                 format_bytes(received),
                 format_bytes(total),
-                percent
-            )
-        } else if fraction >= 0.0 && !self.model.is_done() {
-            format!(
-                "{} downloaded (about {:.0}%)",
-                format_bytes(received),
                 percent
             )
         } else {
@@ -804,73 +927,78 @@ impl OfferView {
         } else {
             "Downloading"
         };
-        let transferring = !self.model.is_done()
-            && !self.model.is_stopped()
-            && !self.model.is_finishing()
-            && !self.cancel_pending;
+        let transferring = crate::model::Status::parse(self.model.status())
+            == crate::model::Status::Active
+            && !self.cancel_pending
+            && !self.model.is_finishing();
         let eta = self.model.eta_seconds();
         let speed = self.model.speed_bps();
-        let remaining = if self.model.is_done() {
-            format_eta(0)
-        } else if !transferring {
-            "—".into()
-        } else if eta != UNKNOWN_ETA {
-            format_eta(eta)
-        } else if speed == 0 {
-            "Estimating…".into()
+        let remaining = if transferring && total > received && speed > 0 {
+            if eta == UNKNOWN_ETA {
+                format_eta((total - received).div_ceil(speed))
+            } else {
+                format_eta(eta)
+            }
         } else {
-            "Unavailable".into()
+            super::components::format::UNAVAILABLE.to_owned()
+        };
+        let fill = if self.model.is_done() {
+            cx.theme().success
+        } else {
+            cx.theme().primary
         };
         let mut body = v_flex()
             .w_full()
-            .gap_3()
-            .child(
-                Label::new(title)
-                    .id("offer-transfer-title")
-                    .text_xl()
-                    .font_semibold(),
-            )
+            .gap(px(INSET))
+            .child(Text::Title.style(Label::new(title).id("offer-transfer-title")))
             .when(self.model.duplicate && !canceled, |this| {
                 this.child(
-                    Label::new(format!(
-                        "Already downloading · ID {}",
-                        self.model.download_id
-                    ))
-                    .text_sm()
-                    .text_color(cx.theme().info),
+                    Text::Help
+                        .style(Label::new(format!(
+                            "Already downloading · ID {}",
+                            self.model.download_id
+                        )))
+                        .text_color(cx.theme().info),
                 )
             })
             .child(Label::new(self.model.filename.clone()).w_full())
             .when(!canceled, |this| {
                 this.child(
-                    Label::new(amount)
-                        .id("offer-transfer-amount")
-                        .text_sm()
+                    Text::Help
+                        .style(Label::new(amount).id("offer-transfer-amount"))
                         .text_color(muted),
                 )
                 .child(
-                    Progress::new("offer-progress")
-                        .xsmall()
-                        .value(percent)
-                        .loading(fraction < 0.0 && transferring)
-                        .accessibility_label("Download progress"),
+                    components::progress_track(
+                        "offer-progress",
+                        "Download progress",
+                        if self.model.is_done() {
+                            Some(100.)
+                        } else {
+                            (total > 0 && fraction >= 0.).then_some(percent)
+                        },
+                        fill,
+                        cx,
+                    )
+                    .test_support(),
                 )
             })
             .child(
                 h_flex()
-                    .gap_4()
+                    .gap(px(REGION))
                     .flex_wrap()
                     .when(transferring, |this| {
                         this.child(
-                            Label::new(format!("Speed · {}/s", format_bytes(speed)))
-                                .text_sm()
+                            Text::Help
+                                .style(Label::new(format!("Speed · {}/s", format_bytes(speed))))
                                 .text_color(muted),
                         )
                     })
                     .child(
-                        Label::new(format!("Time remaining · {remaining}"))
-                            .id("offer-eta")
-                            .text_sm()
+                        Text::Help
+                            .style(
+                                Label::new(format!("Time remaining · {remaining}")).id("offer-eta"),
+                            )
                             .text_color(muted),
                     ),
             );
@@ -881,41 +1009,45 @@ impl OfferView {
                 .map(str::to_string)
                 .or_else(|| self.model.error.clone())
         {
-            body = body.child(Label::new(error).text_sm().text_color(cx.theme().danger));
+            body = body.child(
+                Text::Help
+                    .style(Label::new(error))
+                    .text_color(cx.theme().danger),
+            );
         }
-        let mut actions = h_flex().w_full().justify_end().gap_2();
+        let mut actions = h_flex().w_full().justify_end().gap(px(GAP));
         if self.model.completed_destination().is_some() {
             actions = actions
                 .child(
-                    Button::new("offer-open-file")
-                        .label("Open file")
+                    components::button("offer-open-file")
+                        .caption("Open file")
                         .primary()
                         .on_click(cx.listener(|this, _, _, cx| this.open_destination(false, cx))),
                 )
                 .child(
-                    Button::new("offer-open-folder")
-                        .label("Open folder")
+                    components::button("offer-open-folder")
+                        .caption("Open folder")
                         .on_click(cx.listener(|this, _, _, cx| this.open_destination(true, cx))),
                 );
         } else if self.model.is_failed() {
             actions = actions.child(
-                Button::new("offer-refresh")
-                    .label("Refresh URL")
+                components::button("offer-refresh")
+                    .caption("Refresh URL")
                     .loading(self.model.submitting)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_url(cx))),
             );
         } else if !canceled && !self.model.is_done() {
             actions = actions.child(
-                Button::new("offer-cancel-download")
-                    .label("Cancel download")
+                components::button("offer-cancel-download")
+                    .caption("Cancel download")
                     .loading(self.cancel_pending)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_download(cx))),
             );
         }
         body.child(
             actions.child(
-                Button::new("offer-close")
-                    .label("Close")
+                components::button("offer-close")
+                    .caption("Close")
                     .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
             ),
         )
@@ -924,60 +1056,163 @@ impl OfferView {
 
 impl Render for OfferView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let background = cx.theme().background;
-        let foreground = cx.theme().foreground;
-        let content = if self.model.phase == OfferPhase::Review {
-            self.render_form(window, cx).into_any_element()
+        let viewport = window.viewport_size();
+        let fits_window = crate::platform::can_fit_browser_offer(
+            window,
+            initial_review_size(),
+            self.requested_size.get(),
+        );
+        let width = if fits_window {
+            viewport.width.min(px(FORM_WIDTH))
         } else {
-            self.render_transfer(cx).into_any_element()
+            (viewport.width - px(SECTION))
+                .max(px(0.))
+                .min(px(FORM_WIDTH))
         };
-        let surface = div()
+        let display_height = window.display(cx).map_or(viewport.height, |display| {
+            (display.visible_bounds().size.height * WORK_AREA_FRACTION).floor()
+        });
+        let cap = if fits_window {
+            viewport.height
+        } else {
+            viewport.height.min(display_height) - px(SECTION)
+        };
+        let background = cx.theme().background;
+        let surface = cx.theme().table;
+        let border = cx.theme().border;
+        let foreground = cx.theme().foreground;
+        let review = self.model.phase == OfferPhase::Review;
+        let (body, title, footer) = if review {
+            let edited = self.edited_url.trim() != self.model.offer.url;
+            let body = self.render_form(width, window, cx).into_any_element();
+            let title = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_shrink_0()
+                .child(Text::Title.style(div()).child("Download with CDM"))
+                .child(
+                    components::icon_target(
+                        "offer-close",
+                        gpui_kit::assets::IconName::X,
+                        "Close",
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
+                );
+            let footer = forms::download_footer(
+                components::button("offer-cancel")
+                    .outline()
+                    .caption("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
+                components::button("offer-download")
+                    .primary()
+                    .caption("Download")
+                    .loading(self.model.submitting || (!edited && self.model.media_pending))
+                    .disabled(!edited && self.model.media_failed)
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+            );
+            (body, Some(title), Some(footer))
+        } else {
+            (self.render_transfer(cx).into_any_element(), None, None)
+        };
+        let requested = self.requested_size.clone();
+        let fixed_height = px(2. * FORM_INSET
+            + if review {
+                INLINE + CONTROL + 2. * INSET
+            } else {
+                0.
+            });
+        let panel = div()
+            .id("offer-panel")
+            .debug_selector(|| "offer-panel".into())
+            .w(width)
+            .max_h(cap.max(px(0.)))
+            .flex()
+            .flex_col()
+            .gap(px(INSET))
+            .p(px(FORM_INSET))
+            .bg(surface)
+            .when(!fits_window, |panel| {
+                panel
+                    .rounded(px(OVERLAY_RADIUS))
+                    .border(px(STROKE))
+                    .border_color(border)
+            })
+            .children(title)
+            .child(
+                div()
+                    .id("offer-scroll")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(div().w_full().child(body).on_children_prepainted(
+                        move |children, window, cx| {
+                            if !fits_window {
+                                return;
+                            }
+                            let available = crate::platform::browser_offer_available_height(
+                                window,
+                                cx,
+                                WORK_AREA_FRACTION,
+                            );
+                            let height = (children[0].size.height + fixed_height)
+                                .ceil()
+                                .max(px(if review { FORM_HEIGHT_MIN } else { 0. }))
+                                .min(available);
+                            if (height - window.viewport_size().height).abs() > px(STROKE) {
+                                let requested = requested.clone();
+                                window.defer(cx, move |window, _| {
+                                    if crate::platform::can_fit_browser_offer(
+                                        window,
+                                        initial_review_size(),
+                                        requested.get(),
+                                    ) {
+                                        let bounds = size(window.viewport_size().width, height);
+                                        requested.set(bounds);
+                                        window.resize(bounds);
+                                    }
+                                });
+                            }
+                        },
+                    )),
+            )
+            .children(footer);
+        Text::Body
+            .style(div())
             .id("offer-window")
             .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
             .bg(background)
             .text_color(foreground)
-            .font_family(cx.theme().font_family.clone());
-        if !FIT_BROWSER_OFFER_WINDOW {
-            return surface.p_4().child(content);
-        }
-
-        let requested_size = Rc::clone(&self.requested_size);
-        let measured_content = div()
-            .w_full()
-            .child(div().w_full().p_4().child(content))
-            .on_children_prepainted(move |children, window, cx| {
-                let initial_size = initial_review_size();
-                if !crate::platform::can_fit_browser_offer(
-                    window,
-                    initial_size,
-                    requested_size.get(),
-                ) {
-                    return;
-                }
-                let mut height = children[0].size.height.ceil();
-                if let Some(display) = window.display(cx) {
-                    // Leave room for the bottom frame when content needs to scroll.
-                    let available = display.visible_bounds().bottom() - window.bounds().origin.y;
-                    height = height.min((available - px(8.)).max(px(192.)).floor());
-                }
-                // A logical pixel tolerates the round trip through Windows DPI scaling.
-                if (height - window.viewport_size().height).abs() > px(1.) {
-                    let requested_size = Rc::clone(&requested_size);
-                    window.defer(cx, move |window, _| {
-                        if crate::platform::can_fit_browser_offer(
-                            window,
-                            initial_size,
-                            requested_size.get(),
-                        ) {
-                            let size = size(window.viewport_size().width, height);
-                            requested_size.set(size);
-                            window.resize(size);
-                        }
-                    });
-                }
-            });
-        surface.overflow_y_scroll().child(measured_content)
+            .focus_trap("offer-focus", &self.dialog_focus)
+            .key_context(super::actions::ROOT_CONTEXT)
+            .on_action(
+                cx.listener(|this, _: &super::actions::Escape, window, cx| {
+                    this.dismiss(window, cx)
+                }),
+            )
+            .child(panel)
     }
+}
+
+fn offer_folder_error(folder: &str) -> Option<String> {
+    if folder.trim().is_empty() {
+        Some("Choose a destination folder.".into())
+    } else {
+        crate::platform::validate_download_path(Path::new(folder)).err()
+    }
+}
+
+fn offer_host(url: &str) -> &str {
+    let authority = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or_default()
 }
 
 impl Drop for OfferView {
@@ -1074,25 +1309,13 @@ pub fn run(offer_id: u32) -> Result<(), String> {
             gpui_kit::init(cx);
             cx.set_text_rendering_mode(gpui_kit::TextRenderingMode::Grayscale);
             super::load_fonts(cx);
-            let initial_size = if FIT_BROWSER_OFFER_WINDOW {
-                initial_review_size()
-            } else {
-                size(px(OFFER_WIDTH), px(680.))
-            };
-            let bounds = Bounds::centered(None, initial_size, cx);
+            super::actions::init(cx);
             let opened = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(gpui_kit::TitlebarOptions {
-                        title: Some("Download with cdm".into()),
-                        ..Default::default()
-                    }),
-                    window_min_size: (!FIT_BROWSER_OFFER_WINDOW).then(|| size(px(480.), px(420.))),
-                    is_resizable: !FIT_BROWSER_OFFER_WINDOW,
-                    focus: true,
-                    show: true,
-                    ..Default::default()
-                },
+                crate::platform::browser_offer_window_options(
+                    cx,
+                    initial_review_size(),
+                    px(SECTION),
+                ),
                 cx,
                 |window, cx| {
                     let view = cx.new(|cx| OfferView::new(session, window, cx));
@@ -1177,7 +1400,7 @@ mod tests {
     fn add_window(cx: &mut TestAppContext) -> (Entity<OfferView>, &mut VisualTestContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| OfferView::mock(fixture(), window, cx))
             })
             .expect("open offer test window")
@@ -1191,9 +1414,6 @@ mod tests {
 
     #[gpui_kit::test]
     fn offer_height_follows_state_and_wrapped_text(cx: &mut TestAppContext) {
-        if !FIT_BROWSER_OFFER_WINDOW {
-            return;
-        }
         let (view, cx) = add_window(cx);
         cx.update(|_, cx| {
             super::super::theme_bridge::apply(crate::theme::ThemeId::Light, false, cx);
@@ -1203,7 +1423,7 @@ mod tests {
             view.model.context_flags = 0;
             cx.notify();
         });
-        cx.simulate_resize(size(px(OFFER_WIDTH), px(INITIAL_REVIEW_HEIGHT)));
+        cx.simulate_resize(size(px(FORM_WIDTH), px(OFFER_HEIGHT)));
         let draw_fitted = |cx: &mut VisualTestContext| {
             draw(cx);
             // The test backend records the requested size. Simulate the OS resize event.
@@ -1215,7 +1435,10 @@ mod tests {
         let review_height = cx.update(|window, _| {
             let height = window.viewport_size().height;
             let button_bottom = window.find("offer-download").bounds().bottom();
-            assert!((height - button_bottom - window.rem_size()).abs() <= px(1.));
+            assert!(
+                button_bottom + px(FORM_INSET) <= height + px(STROKE),
+                "height {height:?}, button bottom {button_bottom:?}"
+            );
             height
         });
 
@@ -1232,7 +1455,10 @@ mod tests {
         let progress_height = cx.update(|window, _| {
             let height = window.viewport_size().height;
             let button_bottom = window.find("offer-close").bounds().bottom();
-            assert!((height - button_bottom - window.rem_size()).abs() <= px(1.));
+            assert!(
+                button_bottom + px(FORM_INSET) <= height + px(STROKE),
+                "height {height:?}, button bottom {button_bottom:?}"
+            );
             height
         });
         eprintln!("Offer client heights: review {review_height:?}, progress {progress_height:?}");
@@ -1248,7 +1474,10 @@ mod tests {
             let height = window.viewport_size().height;
             let button_bottom = window.find("offer-close").bounds().bottom();
             assert!(height >= progress_height + window.rem_size() * 4.);
-            assert!((height - button_bottom - window.rem_size()).abs() <= px(1.));
+            assert!(
+                button_bottom + px(FORM_INSET) <= height + px(STROKE),
+                "height {height:?}, button bottom {button_bottom:?}"
+            );
         });
     }
 
@@ -1268,12 +1497,13 @@ mod tests {
         );
         view.update(cx, |view, cx| {
             view.model.offer.url = long.clone();
+            view.edited_url = long.clone();
             cx.notify();
         });
         draw(cx);
         cx.update(|window, _| {
             let url = window.find("offer-download-url");
-            assert_eq!(url.bounds(), short_bounds);
+            assert_eq!(url.bounds().size, short_bounds.size);
             assert_eq!(url.value(), Some(long.as_str()));
         });
     }
@@ -1281,6 +1511,14 @@ mod tests {
     #[gpui_kit::test]
     fn editing_and_enter_confirms_through_the_offer_state(cx: &mut TestAppContext) {
         let (view, cx) = add_window(cx);
+        draw(cx);
+        let folder = cx.debug_bounds("offer-folder").unwrap();
+        cx.update(|window, cx| {
+            let advanced = window.find("offer-advanced").bounds();
+            assert_eq!(advanced.left(), folder.left());
+            assert!(advanced.right() < folder.right());
+            window.click("offer-advanced", cx);
+        });
         draw(cx);
         cx.update(|window, cx| window.click("offer-filename", cx));
         cx.simulate_keystrokes("ctrl-a");
@@ -1316,6 +1554,8 @@ mod tests {
             assert_eq!(view.filename.read(cx).value(), "file-name.png");
             assert!(view.model.auto_filename());
         });
+        cx.update(|window, cx| window.click("offer-advanced", cx));
+        draw(cx);
         cx.update(|window, cx| window.click("offer-filename", cx));
         cx.simulate_keystrokes("ctrl-a");
         cx.simulate_input("my-name.png");
@@ -1425,10 +1665,7 @@ mod tests {
         });
         draw(cx);
         cx.update(|window, _| {
-            assert_eq!(
-                window.find("offer-eta").value(),
-                Some("Time remaining · Estimating…")
-            );
+            assert_eq!(window.find("offer-eta").value(), Some("Time remaining · —"));
         });
         view.update(cx, |view, cx| {
             view.model.apply_rich_progress(crate::ipc::EventProgressV2 {
@@ -1444,21 +1681,17 @@ mod tests {
         });
         draw(cx);
         cx.update(|window, _| {
-            assert_eq!(
-                window.find("offer-eta").value(),
-                Some("Time remaining · Unavailable")
-            );
+            assert_eq!(window.find("offer-eta").value(), Some("Time remaining · —"));
         });
         view.update(cx, |view, cx| {
-            view.model.media_kind = BrowserMediaKind::Video;
-            view.model.offer.total_bytes = 1000;
+            view.model.rich_progress.as_mut().unwrap().total_bytes = 1000;
             cx.notify();
         });
         draw(cx);
         cx.update(|window, _| {
             assert_eq!(
                 window.find("offer-eta").value(),
-                Some("Time remaining · 00:03")
+                Some("Time remaining · 3s")
             );
         });
         view.update(cx, |view, cx| {
@@ -1483,12 +1716,9 @@ mod tests {
             assert!(progress.bounds().size.width > px(100.0));
             assert_eq!(
                 window.find("offer-transfer-amount").value(),
-                Some("500 B downloaded (about 50%)")
+                Some("500 B downloaded")
             );
-            assert_eq!(
-                window.find("offer-eta").value(),
-                Some("Time remaining · 00:02")
-            );
+            assert_eq!(window.find("offer-eta").value(), Some("Time remaining · —"));
         });
         view.update(cx, |view, cx| {
             view.model.apply_legacy_progress(BrowserProgress {

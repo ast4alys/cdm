@@ -1,14 +1,9 @@
-//! GPUI front end for cdm.
-//!
-//! The window is a sidebar workspace: a fixed four-destination sidebar and a
-//! main pane with the search/action toolbar, section header, download list, and
-//! a persistent full-width status bar. All state lives in
-//! [`crate::model::AppModel`]; these modules only render it and forward clicks
-//! back into the model.
+//! GPUI Kit entry points for the desktop workspace and browser offer window.
 
 mod actions;
 mod bandwidth;
 mod commands;
+mod components;
 mod dialogs;
 mod forms;
 mod menu;
@@ -30,25 +25,8 @@ use gpui_kit::WindowBounds;
 use gpui_kit::{App, AppContext, WindowOptions, px, size};
 use std::borrow::Cow;
 
-/// Fixed width of the navigation sidebar in physical pixels. This is a pane
-/// measurement (the label column plus the component inset), not spacing or
-/// type; the status bar and main content share the remaining width.
-pub(crate) const SIDEBAR_WIDTH: f32 = 220.0;
-
-/// Smallest supported window size. The fixed sidebar and the main pane's
-/// search/action row still fit without clipping below this width, so the window
-/// manager clamps the resize instead of hiding controls.
-pub(crate) const MIN_WINDOW_WIDTH: f32 = 900.0;
-pub(crate) const MIN_WINDOW_HEIGHT: f32 = 600.0;
-
-/// Default UI family, resolved from the bundled `assets/fonts/Inter-*.ttf`
-/// faces. The three bundled weights keep medium and semibold text from
-/// collapsing onto the regular or bold face.
-pub(crate) const FONT_FAMILY: &str = "Inter";
-
-/// Family for aligned numeric data, resolved from the bundled
-/// `assets/fonts/JetBrainsMono-*.ttf` faces.
-pub(crate) const MONO_FONT_FAMILY: &str = "JetBrains Mono";
+pub(crate) const MIN_WINDOW_WIDTH: f32 = tokens::MIN_CLIENT;
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = tokens::MIN_CLIENT;
 
 /// Open one focused browser-offer utility window. The native host has already
 /// ensured the daemon exists, so this path never starts the manager or daemon.
@@ -77,7 +55,7 @@ pub fn run() {
 
             let (bounds, minimum_size) = crate::platform::main_window_geometry(
                 cx,
-                size(px(1180.), px(760.)),
+                size(px(tokens::MAIN_WIDTH), px(tokens::MAIN_HEIGHT)),
                 size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)),
             );
             gpui_kit::open_window(
@@ -124,9 +102,14 @@ pub(crate) fn add_root_window(
     cx.update(|cx| {
         gpui_kit::init(cx);
         actions::init(cx);
+        load_fonts(cx);
     });
     let (handle, view) = cx.update(|cx| {
-        let bounds = gpui_kit::Bounds::maximized(None, cx);
+        let bounds = gpui_kit::Bounds::centered(
+            None,
+            size(px(tokens::MAIN_WIDTH), px(tokens::MAIN_HEIGHT)),
+            cx,
+        );
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -149,55 +132,41 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
 
     #[gpui_kit::test]
-    fn shell_keeps_the_sidebar_fixed_and_reserves_the_status_bar(
+    fn shell_keeps_actions_reachable_with_a_drawer_at_minimum_width(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let (view, cx) = add_root_window(cx);
+        let (_, cx) = add_root_window(cx);
         let handle = cx.windows()[0];
-
-        cx.simulate_window_resize(handle, size(px(1180.), px(760.)));
+        cx.simulate_window_resize(
+            handle,
+            size(px(tokens::MAIN_WIDTH), px(tokens::MAIN_HEIGHT)),
+        );
         cx.update(|window, cx| window.render_frame(cx));
-        let wide_sidebar = cx.debug_bounds("sidebar").expect("sidebar is rendered");
-        let wide_list = cx
-            .debug_bounds("download-list")
-            .expect("download list is rendered");
+        assert_eq!(
+            cx.debug_bounds("sidebar").unwrap().size.width,
+            px(tokens::SIDEBAR)
+        );
 
         cx.simulate_window_resize(handle, size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)));
         cx.update(|window, cx| window.render_frame(cx));
-        let viewport = cx.update(|window, _| window.viewport_size());
-        let sidebar = cx.debug_bounds("sidebar").expect("sidebar is rendered");
-        let list = cx
-            .debug_bounds("download-list")
-            .expect("download list is rendered");
-        let status = cx
-            .debug_bounds("status-bar")
-            .expect("status bar is rendered");
-
-        assert_eq!(wide_sidebar.size.width, px(SIDEBAR_WIDTH));
-        assert_eq!(sidebar.size.width, px(SIDEBAR_WIDTH));
-        assert!(list.size.width < wide_list.size.width);
-        assert_eq!(list.size.width, viewport.width - sidebar.size.width);
-        assert!(list.size.height > px(0.));
-
-        // The main pane owns the surplus height; the status bar stays on the
-        // bottom edge instead of being pushed out of the window.
-        assert!(sidebar.origin.y <= list.origin.y);
-        assert!(status.origin.y >= list.origin.y + list.size.height - px(1.));
-        let status_bottom = status.origin.y + status.size.height;
-        assert!(status_bottom <= viewport.height + px(1.));
-        assert!(status_bottom >= viewport.height - px(1.));
-        assert_eq!(status.size.width, viewport.width);
-
-        // The documented minimum must keep the toolbar's search and action
-        // controls reachable rather than clipping their trailing edge.
-        let search = cx.update(|window, _| window.find("search").bounds());
-        let add = cx.update(|window, _| window.find("action-add").bounds());
-        assert!(search.origin.x + search.size.width <= viewport.width);
-        assert!(add.origin.x + add.size.width <= viewport.width);
-        assert!(cx.debug_bounds("topbar").is_some());
-        assert!(cx.debug_bounds("section-header").is_some());
-        assert!(cx.debug_bounds("sidebar-brand").is_some());
-
-        assert!(view.read_with(cx, |view, _| view.model.connected));
+        assert!(cx.debug_bounds("sidebar").is_none());
+        assert_eq!(
+            cx.debug_bounds("topbar").unwrap().size.height,
+            px(tokens::TOOLBAR)
+        );
+        assert_eq!(
+            cx.debug_bounds("status-bar").unwrap().size.height,
+            px(tokens::FOOTER)
+        );
+        assert!(cx.debug_bounds("action-add").unwrap().right() <= px(MIN_WINDOW_WIDTH));
+        cx.update(|window, cx| window.click("navigation", cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            cx.debug_bounds("sidebar").unwrap().size.width,
+            px(tokens::DRAWER)
+        );
+        cx.update(|window, cx| window.press("escape", cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("sidebar").is_none());
     }
 }

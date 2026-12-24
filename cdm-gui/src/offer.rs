@@ -381,7 +381,7 @@ pub fn normalized_filename(filename: &str, kind: BrowserMediaKind) -> String {
 }
 
 pub fn join_path(folder: &str, filename: &str) -> Result<String, String> {
-    if folder.is_empty() {
+    if folder.trim().is_empty() {
         return Err("Choose a destination folder.".into());
     }
     if !filename_valid(filename) {

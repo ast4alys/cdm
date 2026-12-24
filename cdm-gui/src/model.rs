@@ -21,6 +21,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod bandwidth;
+pub(crate) mod telemetry;
 use bandwidth::{BandwidthLimit, SpeedLimitError};
 
 use std::fmt;
@@ -196,14 +197,19 @@ impl DownloadRow {
     /// category-aware page variant (`MSG_LIST_PAGE_WITH_CATEGORY_V1`); pass
     /// `0` for the plain page.
     pub fn from_record(record: &crate::ipc::DownloadRecord, category_id: u32) -> Self {
-        Self::new(
+        let mut row = Self::new(
             record.id,
             category_id,
             record.url.clone(),
             record.dest_path.clone(),
             Status::parse(&record.status),
             record.progress,
-        )
+        );
+        row.total_bytes = record.total_size.unwrap_or_default();
+        if row.status == Status::Done {
+            row.bytes_received = row.total_bytes;
+        }
+        row
     }
 
     /// Uses the daemon estimate when available, falling back to live byte metrics.
@@ -449,25 +455,19 @@ impl DownloadSort {
         match self {
             Self::Default => {}
             Self::NameAscending => {
-                rows.sort_by_cached_key(|row| (row.filename().to_lowercase(), row.id));
+                rows.sort_by_cached_key(|row| row.filename().to_lowercase());
             }
             Self::NameDescending => {
-                rows.sort_by_cached_key(|row| (Reverse(row.filename().to_lowercase()), row.id));
+                rows.sort_by_cached_key(|row| Reverse(row.filename().to_lowercase()));
             }
             Self::SizeDescending => {
-                rows.sort_by_key(|row| (Reverse(row.total_bytes), row.id));
+                rows.sort_by_key(|row| Reverse(row.total_bytes));
             }
             Self::SizeAscending => {
-                rows.sort_by_key(|row| (row.total_bytes, row.id));
+                rows.sort_by_key(|row| row.total_bytes);
             }
             Self::Status => {
-                rows.sort_by_cached_key(|row| {
-                    (
-                        status_rank(&row.status),
-                        row.filename().to_lowercase(),
-                        row.id,
-                    )
-                });
+                rows.sort_by_key(|row| status_rank(&row.status));
             }
         }
     }
@@ -800,39 +800,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-/// `gui_format_bytes()`: integer bytes below 1 KiB, one decimal above.
-pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-/// `gui_format_eta()`: `--:--` for [`UNKNOWN_ETA`], `MM:SS` under an hour,
-/// `HH:MM:SS` otherwise.
-pub fn format_eta(seconds: u64) -> String {
-    if seconds == UNKNOWN_ETA {
-        "--:--".to_string()
-    } else if seconds < 3600 {
-        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-    } else {
-        format!(
-            "{:02}:{:02}:{:02}",
-            seconds / 3600,
-            (seconds / 60) % 60,
-            seconds % 60
-        )
-    }
-}
-
 fn schedule_minutes(value: &str) -> Option<u32> {
     let bytes = value.as_bytes();
     if bytes.len() != 5 || bytes[2] != b':' {
@@ -897,6 +864,7 @@ fn parse_number(text: &str, min: i64, max: i64) -> Option<i64> {
 pub enum DraftError {
     MissingUrl,
     MissingFolder,
+    InvalidFolder,
     InvalidUrl,
     InvalidSpeedLimit(SpeedLimitError),
     MissingName,
@@ -912,6 +880,7 @@ impl DraftError {
         match self {
             DraftError::MissingUrl => "Enter a URL.",
             DraftError::MissingFolder => "Enter a destination folder.",
+            DraftError::InvalidFolder => "Enter a valid destination folder.",
             DraftError::InvalidUrl => "Enter a valid http:// or https:// URL.",
             DraftError::InvalidSpeedLimit(error) => error.message(),
             DraftError::MissingName => "A name is required.",
@@ -977,8 +946,11 @@ impl AddDownloadDraft {
         if !is_http_url(&self.url) {
             return Err(DraftError::InvalidUrl);
         }
-        if self.folder.is_empty() {
+        if self.folder.trim().is_empty() {
             return Err(DraftError::MissingFolder);
+        }
+        if crate::platform::validate_download_path(std::path::Path::new(&self.folder)).is_err() {
+            return Err(DraftError::InvalidFolder);
         }
         self.speed_limit
             .bytes_per_sec()
@@ -1356,9 +1328,15 @@ impl Model {
             if next.len() >= MAX_ROWS {
                 break;
             }
+            if incoming.has_v2 {
+                incoming.total_bytes = 0;
+            }
             incoming.has_v2 = false;
-            incoming.bytes_received = 0;
-            incoming.total_bytes = 0;
+            incoming.bytes_received = if incoming.status == Status::Done {
+                incoming.total_bytes
+            } else {
+                0
+            };
             incoming.speed_bps = 0;
             incoming.eta_seconds = 0;
             incoming.error.clear();
@@ -1368,7 +1346,9 @@ impl Model {
             {
                 incoming.has_v2 = true;
                 incoming.bytes_received = saved.bytes_received;
-                incoming.total_bytes = saved.total_bytes;
+                if incoming.total_bytes == 0 || incoming.status != Status::Done {
+                    incoming.total_bytes = incoming.total_bytes.max(saved.total_bytes);
+                }
                 incoming.speed_bps = saved.speed_bps;
                 incoming.eta_seconds = saved.eta_seconds;
                 incoming.error = saved.error.clone();
@@ -2141,7 +2121,7 @@ mod tests {
             row(8, Status::Active, "alpha"),
         ]);
         model.set_sort(DownloadSort::Status);
-        assert_eq!(visible_ids(&model), vec![8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(visible_ids(&model), vec![7, 8, 6, 5, 4, 3, 2, 1]);
     }
 
     #[test]
@@ -2543,29 +2523,6 @@ mod tests {
     }
 
     // -- Formatting ---------------------------------------------------------
-
-    #[test]
-    fn format_bytes_matches_the_c_helper() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(1), "1 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1024), "1.0 KB");
-        assert_eq!(format_bytes(1536), "1.5 KB");
-        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
-        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
-    }
-
-    #[test]
-    fn format_eta_matches_the_c_helper() {
-        assert_eq!(format_eta(UNKNOWN_ETA), "--:--");
-        assert_eq!(format_eta(0), "00:00");
-        assert_eq!(format_eta(59), "00:59");
-        assert_eq!(format_eta(60), "01:00");
-        assert_eq!(format_eta(3599), "59:59");
-        assert_eq!(format_eta(3600), "01:00:00");
-        assert_eq!(format_eta(3661), "01:01:01");
-        assert_eq!(format_eta(3600 * 25 + 62), "25:01:02");
-    }
 
     #[test]
     fn schedule_validation_matches_the_c_rules() {

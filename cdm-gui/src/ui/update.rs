@@ -5,17 +5,18 @@
 //! sends `MSG_UPDATE_CHECK_V1`, and Settings → Updates remains the permanent
 //! place to review the full status.
 
+use super::components::ButtonLabel as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
 };
-use gpui_kit::{Context, Div, IntoElement, Stateful, div, prelude::*};
+use gpui_kit::{Context, Div, IntoElement, Stateful, div, prelude::*, px};
 
 use crate::model::AppModel;
 
-use super::RootView;
+use super::{RootView, components, tokens::*};
 
 /// Render the banner when a newer release is available and not dismissed.
 pub(super) fn update_banner(
@@ -35,9 +36,10 @@ pub(super) fn update_banner(
             .id("update-banner")
             .flex()
             .items_start()
-            .gap_2()
-            .px_4()
-            .py_2()
+            .flex_wrap()
+            .gap(px(GAP))
+            .px(px(REGION))
+            .py(px(GAP))
             .flex_shrink_0()
             .border_b_1()
             .border_color(border)
@@ -47,32 +49,30 @@ pub(super) fn update_banner(
             ))
             .child(
                 h_flex()
-                    .flex_shrink_0()
-                    .gap_2()
+                    .flex_wrap()
+                    .max_w_full()
+                    .gap(px(GAP))
                     .child(banner_action(
                         "update-banner-notes",
-                        Button::new("update-banner-notes")
-                            .small()
+                        components::button("update-banner-notes")
                             .outline()
-                            .label("Release notes")
+                            .caption("Release notes")
                             .on_click(move |_, _, _| crate::platform::open_url(&notes)),
                     ))
                     .child(banner_action(
                         "update-banner-check",
-                        Button::new("update-banner-check")
-                            .small()
+                        components::button("update-banner-check")
                             .outline()
-                            .label("Check again")
+                            .caption("Check again")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.check_for_updates(true, window, cx);
                             })),
                     ))
                     .child(banner_action(
                         "update-banner-dismiss",
-                        Button::new("update-banner-dismiss")
-                            .small()
+                        components::button("update-banner-dismiss")
                             .ghost()
-                            .label("Dismiss")
+                            .caption("Dismiss")
                             .on_click(cx.listener(|this, _, _, cx| this.dismiss_update_banner(cx))),
                     )),
             ),

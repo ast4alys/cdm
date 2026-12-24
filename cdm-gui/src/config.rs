@@ -229,6 +229,16 @@ impl UiSettings {
         Ok(config)
     }
 
+    /// Validate draft values without creating directories or contacting the daemon.
+    pub(crate) fn validate_draft(&self) -> Result<(), String> {
+        self.validate()?;
+        let path = Path::new(&self.default_directory);
+        if !path.is_absolute() {
+            return Err("The default download directory must be an absolute path.".into());
+        }
+        crate::platform::validate_download_path(path)
+    }
+
     fn request_config(&self) -> Result<Value, String> {
         let values = self.validate()?;
         let mut proxy = json!({

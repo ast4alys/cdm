@@ -34,24 +34,14 @@ pub(crate) fn main_window_geometry(
     preferred_size: Size<Pixels>,
     minimum_size: Size<Pixels>,
 ) -> (WindowBounds, Size<Pixels>) {
-    if cfg!(windows) {
-        use gpui_kit::{px, size};
-
-        let preferred_size = size(px(1000.), px(640.));
-        let bounds = cx.primary_display().map_or_else(
-            || Bounds::centered(None, preferred_size, cx),
-            |display| window_bounds_in_work_area(display.visible_bounds(), preferred_size),
-        );
-        (
-            WindowBounds::Windowed(bounds),
-            minimum_size.min(&bounds.size),
-        )
-    } else {
-        (
-            WindowBounds::Windowed(Bounds::centered(None, preferred_size, cx)),
-            minimum_size,
-        )
-    }
+    let bounds = cx.primary_display().map_or_else(
+        || Bounds::centered(None, preferred_size, cx),
+        |display| window_bounds_in_work_area(display.visible_bounds(), preferred_size),
+    );
+    (
+        WindowBounds::Windowed(bounds),
+        minimum_size.min(&bounds.size),
+    )
 }
 
 fn window_bounds_in_work_area(
@@ -367,18 +357,82 @@ fn spawn(opener: &str, target: &str) -> bool {
         .is_ok()
 }
 
-// GPUI Fast disables client-side resize gestures on Linux. The window manager
-// still controls native resize, maximize, and tiling.
-pub(crate) const FIT_BROWSER_OFFER_WINDOW: bool = cfg!(any(windows, target_os = "linux"));
+pub(crate) fn browser_offer_window_options(
+    cx: &mut App,
+    preferred: Size<Pixels>,
+    margin: Pixels,
+) -> gpui_kit::WindowOptions {
+    let owner = cx.active_window().and_then(|handle| {
+        handle
+            .update(cx, |_, window, cx| window.display(cx))
+            .ok()
+            .flatten()
+    });
+    let display = owner
+        .or_else(|| invoking_display(cx))
+        .or_else(|| cx.primary_display());
+    let display_id = display.as_ref().map(|display| display.id());
+    let bounds = display.map_or_else(
+        || Bounds::centered(None, preferred, cx),
+        |display| {
+            let area = display.visible_bounds();
+            let mut size = preferred.min(&area.size);
+            size.width = size
+                .width
+                .min((area.size.width - margin).max(gpui_kit::px(0.)));
+            window_bounds_in_work_area(area, size)
+        },
+    );
+    gpui_kit::WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some("Download with CDM".into()),
+            ..Default::default()
+        }),
+        kind: if cx.active_window().is_some() {
+            gpui_kit::WindowKind::Dialog
+        } else {
+            gpui_kit::WindowKind::Normal
+        },
+        focus: true,
+        show: true,
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+fn invoking_display(cx: &App) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+    let id = windows::invoking_display_id()?;
+    cx.displays().into_iter().find(|display| display.id() == id)
+}
+
+#[cfg(not(windows))]
+fn invoking_display(_: &App) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+    None
+}
+
+pub(crate) fn browser_offer_available_height(
+    window: &gpui_kit::Window,
+    cx: &App,
+    fraction: f32,
+) -> Pixels {
+    window
+        .display(cx)
+        .map_or(window.viewport_size().height, |display| {
+            let work = display.visible_bounds();
+            (work.size.height * fraction)
+                .min(work.bottom() - window.bounds().origin.y)
+                .max(gpui_kit::px(0.))
+                .floor()
+        })
+}
 
 pub(crate) fn can_fit_browser_offer(
     window: &gpui_kit::Window,
     initial: Size<Pixels>,
     requested: Size<Pixels>,
 ) -> bool {
-    if !cfg!(target_os = "linux") {
-        return true;
-    }
     if window.is_maximized()
         || window.is_fullscreen()
         || matches!(window.window_decorations(), gpui_kit::Decorations::Client { tiling } if tiling.is_tiled())
@@ -386,6 +440,9 @@ pub(crate) fn can_fit_browser_offer(
         return false;
     }
 
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
     // With server-side decorations GPUI Fast does not expose tiled edges.
     // Keep the compositor's viewport when it differs from our size requests.
     let viewport = window.viewport_size();
@@ -460,6 +517,26 @@ pub(crate) fn test_download_directory() -> &'static str {
     }
 }
 
+/// Choose the most specific enumerated mount containing a destination.
+pub(crate) fn destination_volume<'a>(
+    destination: &str,
+    volumes: &'a [crate::model::StorageVolume],
+) -> Option<&'a crate::model::StorageVolume> {
+    let normalized = |value: &str| {
+        if cfg!(windows) {
+            value.replace('/', "\\").to_lowercase()
+        } else {
+            value.to_owned()
+        }
+    };
+    let destination = normalized(destination);
+    let path = std::path::Path::new(&destination);
+    volumes
+        .iter()
+        .filter(|volume| path.starts_with(normalized(volume.mount_point())))
+        .max_by_key(|volume| volume.mount_point().len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_web_url;
@@ -486,11 +563,11 @@ mod tests {
         cx.update(|cx| {
             let minimum = size(px(900.), px(600.));
             let (bounds, actual_minimum) =
-                super::main_window_geometry(cx, size(px(1180.), px(760.)), minimum);
+                super::main_window_geometry(cx, size(px(1120.), px(700.)), minimum);
             let WindowBounds::Windowed(bounds) = bounds else {
                 panic!("the Windows main window must start in windowed mode");
             };
-            assert_eq!(bounds.size, size(px(1000.), px(640.)));
+            assert_eq!(bounds.size, size(px(1120.), px(700.)));
             assert_eq!(actual_minimum, minimum);
             if let Some(display) = cx.primary_display() {
                 let area = display.visible_bounds();

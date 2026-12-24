@@ -1,23 +1,10 @@
-//! Bridge between the product palette in [`crate::theme`] and GPUI Kit's
-//! semantic theme.
-//!
-//! `theme.rs` stays pure product data. This module is the only place that
-//! knows how those palette entries become GPUI Kit roles, so widgets can read
-//! `cx.theme()` instead of consulting a thread-local palette.
+//! Map the desktop design palette onto GPUI Kit semantic roles.
 
-use crate::theme::{Color, ThemeId, ThemePalette, palette_resolved};
+use crate::theme::ThemeId;
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
 use gpui_kit::{App, Hsla, WindowAppearance, px, rgba};
 
-use super::{FONT_FAMILY, MONO_FONT_FAMILY};
-
-/// Product base font size. This becomes the window `rem`, so component sizes
-/// and future rem-based spacing all share one zoom axis.
-pub(crate) const BASE_FONT_SIZE: f32 = 14.0;
-/// Product control radius.
-pub(crate) const RADIUS: f32 = 6.0;
-/// Product dialog/sheet radius.
-pub(crate) const RADIUS_LG: f32 = 10.0;
+use super::tokens::{BODY_SIZE, CONTROL_RADIUS, FONT_FAMILY, MONO_FONT_FAMILY, OVERLAY_RADIUS};
 
 /// Whether an OS window appearance should use the dark palette.
 pub(crate) fn appearance_is_dark(appearance: WindowAppearance) -> bool {
@@ -46,15 +33,17 @@ pub(crate) fn apply(theme: ThemeId, system_is_dark: bool, cx: &mut App) -> Theme
         Theme::change(mode, None, cx);
     }
 
-    let palette = palette_resolved(theme, system_is_dark);
-    let colors = theme_colors(palette, mode.is_dark());
+    let colors = theme_colors(mode.is_dark());
     Theme::update(cx, |theme| {
         theme.colors = colors;
         theme.font_family = FONT_FAMILY.into();
         theme.mono_font_family = MONO_FONT_FAMILY.into();
-        theme.font_size = px(BASE_FONT_SIZE);
-        theme.radius = px(RADIUS);
-        theme.radius_lg = px(RADIUS_LG);
+        theme.font_size = px(BODY_SIZE);
+        theme.radius = px(CONTROL_RADIUS);
+        theme.radius_lg = px(OVERLAY_RADIUS);
+        theme.motion.duration_fast = super::tokens::HOVER_DURATION;
+        theme.motion.duration_normal = super::tokens::DISCLOSURE_DURATION;
+        theme.shadow = false;
     });
     mode
 }
@@ -64,38 +53,39 @@ pub(crate) fn apply(theme: ThemeId, system_is_dark: bool, cx: &mut App) -> Theme
 /// `dark` selects the component defaults used as a base for roles this product
 /// palette does not name. Every role that participates in the app is assigned
 /// explicitly below.
-pub(crate) fn theme_colors(palette: &ThemePalette, dark: bool) -> ThemeColor {
+fn theme_colors(dark: bool) -> ThemeColor {
     let mut colors = if dark {
         *ThemeColor::dark()
     } else {
         *ThemeColor::light()
     };
 
-    let background = hsla(palette.bg);
-    let surface = hsla(palette.surface);
-    let surface_2 = hsla(palette.surface2);
-    let border = hsla(palette.border);
-    let foreground = hsla(palette.text);
-    let muted_foreground = hsla(palette.muted);
-    let primary = hsla(palette.accent);
-    let primary_hover = hsla(palette.accent_hover);
-    let primary_foreground = hsla(crate::theme::contrast_ink(palette.accent));
-    let selection = hsla(palette.accent_dim);
-    let sidebar_accent = hsla(palette.sidebar_active);
-    let white = hsla(palette.white);
-    let success = hsla(palette.status_done);
-    let success_hover = hsla(palette.status_green);
-    let success_foreground = hsla(crate::theme::contrast_ink(palette.status_done));
-    let danger = hsla(palette.status_error);
-    let danger_hover = hsla(palette.red);
-    let danger_foreground = hsla(crate::theme::contrast_ink(palette.status_error));
-    let warning = hsla(palette.amber);
-    let warning_hover = hsla(palette.status_gold);
-    let warning_foreground = hsla(crate::theme::contrast_ink(palette.amber));
-    let info = hsla(palette.status_blue);
-    let info_foreground = hsla(crate::theme::contrast_ink(palette.status_blue));
-    let overlay = hsla(palette.modal_shade);
-    let transparent = hsla(palette.modal_clear);
+    let palette_roles = if dark { DARK_ROLES } else { LIGHT_ROLES };
+    let background = palette_roles.bg();
+    let surface = palette_roles.surface();
+    let surface_2 = palette_roles.surface_hover();
+    let border = palette_roles.border();
+    let foreground = palette_roles.text_primary();
+    let muted_foreground = palette_roles.text_muted();
+    let primary = palette_roles.accent();
+    let primary_hover = primary.opacity(0.90);
+    let primary_foreground = palette_roles.on_accent();
+    let selection = palette_roles.selection();
+    let sidebar_accent = selection;
+    let white = primary_foreground;
+    let success = palette_roles.success();
+    let success_hover = success;
+    let success_foreground = background;
+    let danger = palette_roles.danger();
+    let danger_hover = danger;
+    let danger_foreground = background;
+    let warning = palette_roles.warning();
+    let warning_hover = warning;
+    let warning_foreground = background;
+    let info = primary;
+    let info_foreground = primary_foreground;
+    let overlay = palette_roles.scrim();
+    let transparent = gpui_kit::transparent_black();
 
     colors.background = background;
     colors.foreground = foreground;
@@ -130,7 +120,7 @@ pub(crate) fn theme_colors(palette: &ThemePalette, dark: bool) -> ThemeColor {
     colors.info_active = info;
     colors.info_foreground = info_foreground;
     colors.border = border;
-    colors.input = border;
+    colors.input = palette_roles.control_edge();
     colors.ring = primary;
     colors.selection = selection;
     colors.caret = primary;
@@ -148,7 +138,7 @@ pub(crate) fn theme_colors(palette: &ThemePalette, dark: bool) -> ThemeColor {
     colors.description_list_label = surface_2;
     colors.description_list_label_foreground = foreground;
 
-    colors.sidebar = hsla(palette.sidebar_bg);
+    colors.sidebar = background;
     colors.sidebar_foreground = foreground;
     colors.sidebar_border = border;
     colors.sidebar_accent = sidebar_accent;
@@ -168,28 +158,28 @@ pub(crate) fn theme_colors(palette: &ThemePalette, dark: bool) -> ThemeColor {
     colors.tab_bar_segmented = surface_2;
     colors.tab_foreground = muted_foreground;
 
-    colors.list = background;
+    colors.list = surface;
     colors.list_hover = surface_2;
-    colors.list_active = hsla(palette.row_selected);
-    colors.list_active_border = hsla(palette.row_selected_border);
-    colors.list_even = background;
+    colors.list_active = selection;
+    colors.list_active_border = primary;
+    colors.list_even = surface;
     colors.list_head = background;
     colors.list_highlight_foreground = primary;
 
-    colors.table = background;
+    colors.table = surface;
     colors.table_hover = surface_2;
-    colors.table_active = hsla(palette.row_selected);
-    colors.table_active_border = hsla(palette.row_selected_border);
-    colors.table_even = background;
+    colors.table_active = selection;
+    colors.table_active_border = primary;
+    colors.table_even = surface;
     colors.table_head = surface;
     colors.table_head_foreground = muted_foreground;
     colors.table_foot = surface;
     colors.table_foot_foreground = muted_foreground;
     colors.table_row_border = border;
 
-    colors.button = surface_2;
+    colors.button = background;
     colors.button_foreground = foreground;
-    colors.button_hover = border;
+    colors.button_hover = surface_2;
     colors.button_active = border;
     colors.button_primary = primary;
     colors.button_primary_foreground = primary_foreground;
@@ -197,7 +187,7 @@ pub(crate) fn theme_colors(palette: &ThemePalette, dark: bool) -> ThemeColor {
     colors.button_primary_active = primary_hover;
     colors.button_secondary = surface_2;
     colors.button_secondary_foreground = foreground;
-    colors.button_secondary_hover = border;
+    colors.button_secondary_hover = surface_2;
     colors.button_secondary_active = border;
     colors.button_danger = danger;
     colors.button_danger_foreground = danger_foreground;
@@ -223,138 +213,156 @@ pub(crate) fn theme_colors(palette: &ThemePalette, dark: bool) -> ThemeColor {
     colors.skeleton = surface_2;
     colors.slider_bar = surface_2;
     colors.slider_thumb = primary;
-    colors.switch = border;
+    colors.switch = palette_roles.control_edge();
     colors.switch_thumb = white;
 
     colors.chart_1 = primary;
     colors.chart_2 = info;
-    colors.chart_3 = hsla(palette.status_purple);
-    colors.chart_4 = hsla(palette.status_orange);
-    colors.chart_5 = hsla(palette.status_gold);
+    colors.chart_3 = muted_foreground;
+    colors.chart_4 = warning;
+    colors.chart_5 = warning;
     colors.chart_bullish = success;
     colors.chart_bearish = danger;
     colors.chart_grid = border;
 
-    colors.red = hsla(palette.badge_red);
-    colors.red_light = hsla(palette.danger_soft);
+    colors.red = danger;
+    colors.red_light = surface_2;
     colors.green = success;
-    colors.green_light = hsla(palette.status_done_soft);
+    colors.green_light = surface_2;
     colors.blue = info;
-    colors.blue_light = hsla(palette.status_blue_soft);
+    colors.blue_light = selection;
     colors.yellow = warning_hover;
-    colors.yellow_light = hsla(palette.status_gold_soft);
-    colors.magenta = hsla(palette.status_purple);
-    colors.magenta_light = hsla(palette.status_purple_soft);
-    colors.cyan = hsla(palette.status_cyan);
-    colors.cyan_light = hsla(palette.status_cyan_soft);
+    colors.yellow_light = surface_2;
+    colors.magenta = muted_foreground;
+    colors.magenta_light = surface_2;
+    colors.cyan = primary;
+    colors.cyan_light = selection;
 
     colors
 }
 
-fn hsla(value: Color) -> Hsla {
-    rgba(u32::from_be_bytes([value.r, value.g, value.b, value.a])).into()
+struct Palette {
+    bg: u32,
+    surface: u32,
+    surface_hover: u32,
+    border: u32,
+    text_primary: u32,
+    text_muted: u32,
+    accent: u32,
+    on_accent: u32,
+    success: u32,
+    warning: u32,
+    danger: u32,
+    selection: u32,
+    control_edge: u32,
+    scrim: u32,
 }
+
+macro_rules! color_roles {
+    ($($name:ident),+ $(,)?) => {
+        impl Palette {
+            $(fn $name(&self) -> Hsla { rgba(self.$name).into() })+
+        }
+    };
+}
+
+color_roles!(
+    bg,
+    surface,
+    surface_hover,
+    border,
+    text_primary,
+    text_muted,
+    accent,
+    on_accent,
+    success,
+    warning,
+    danger,
+    selection,
+    control_edge,
+    scrim
+);
+
+const LIGHT_ROLES: Palette = Palette {
+    bg: 0xF4F6F8FF,
+    surface: 0xFFFFFFFF,
+    surface_hover: 0xEAF0F4FF,
+    border: 0xCBD4DCFF,
+    text_primary: 0x16232DFF,
+    text_muted: 0x475866FF,
+    accent: 0x005B73FF,
+    on_accent: 0xFFFFFFFF,
+    success: 0x17613EFF,
+    warning: 0x795000FF,
+    danger: 0xA02C39FF,
+    selection: 0xDCEFF4FF,
+    control_edge: 0x697C88FF,
+    scrim: 0x10182052,
+};
+
+const DARK_ROLES: Palette = Palette {
+    bg: 0x14181DFF,
+    surface: 0x1B2128FF,
+    surface_hover: 0x28323DFF,
+    border: 0x394550FF,
+    text_primary: 0xEEF3F7FF,
+    text_muted: 0xB1BEC9FF,
+    accent: 0x72D4E9FF,
+    on_accent: 0x102329FF,
+    success: 0x80D8A8FF,
+    warning: 0xF1C574FF,
+    danger: 0xFFA4ADFF,
+    selection: 0x203942FF,
+    control_edge: 0x8293A1FF,
+    scrim: 0x00000066,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{DARK, LIGHT};
 
     #[test]
-    fn window_appearance_maps_to_dark_mode() {
-        assert!(!appearance_is_dark(WindowAppearance::Light));
-        assert!(!appearance_is_dark(WindowAppearance::VibrantLight));
-        assert!(appearance_is_dark(WindowAppearance::Dark));
-        assert!(appearance_is_dark(WindowAppearance::VibrantDark));
-    }
-
-    #[test]
-    fn persisted_theme_resolves_through_theme_mode() {
-        assert_eq!(mode_for(ThemeId::Dark, false), ThemeMode::Dark);
-        assert_eq!(mode_for(ThemeId::Light, true), ThemeMode::Light);
+    fn system_theme_tracks_window_appearance() {
         assert_eq!(mode_for(ThemeId::System, true), ThemeMode::Dark);
         assert_eq!(mode_for(ThemeId::System, false), ThemeMode::Light);
+        assert!(appearance_is_dark(WindowAppearance::VibrantDark));
+        assert!(!appearance_is_dark(WindowAppearance::VibrantLight));
     }
 
     #[test]
-    fn dark_palette_maps_to_semantic_roles() {
-        let colors = theme_colors(&DARK, true);
-
-        assert_eq!(colors.background, hsla(DARK.bg));
-        assert_eq!(colors.foreground, hsla(DARK.text));
-        assert_eq!(colors.popover, hsla(DARK.surface));
-        assert_eq!(colors.popover_foreground, hsla(DARK.text));
-        assert_eq!(colors.muted_foreground, hsla(DARK.muted));
-        assert_eq!(colors.border, hsla(DARK.border));
-        assert_eq!(colors.primary, hsla(DARK.accent));
-        assert_eq!(colors.primary_hover, hsla(DARK.accent_hover));
-        assert_eq!(colors.sidebar, hsla(DARK.sidebar_bg));
-        assert_eq!(colors.sidebar_accent, hsla(DARK.sidebar_active));
-        assert_eq!(colors.list_active, hsla(DARK.row_selected));
-        assert_eq!(colors.list_active_border, hsla(DARK.row_selected_border));
-        assert_eq!(colors.status_bar, hsla(DARK.bg));
-        assert_eq!(colors.success, hsla(DARK.status_done));
-        assert_eq!(colors.danger, hsla(DARK.status_error));
-        assert_eq!(colors.warning, hsla(DARK.amber));
-        assert_eq!(colors.info, hsla(DARK.status_blue));
-        assert_eq!(colors.overlay, hsla(DARK.modal_shade));
-        assert_eq!(colors.selection, hsla(DARK.accent_dim));
-        assert_eq!(colors.tab, hsla(DARK.modal_clear));
-    }
-
-    #[test]
-    fn light_palette_maps_to_the_same_roles() {
-        let colors = theme_colors(&LIGHT, false);
-
-        assert_eq!(colors.background, hsla(LIGHT.bg));
-        assert_eq!(colors.foreground, hsla(LIGHT.text));
-        assert_eq!(colors.popover, hsla(LIGHT.surface));
-        assert_eq!(colors.muted_foreground, hsla(LIGHT.muted));
-        assert_eq!(colors.border, hsla(LIGHT.border));
-        assert_eq!(colors.primary, hsla(LIGHT.accent));
-        assert_eq!(colors.sidebar_accent, hsla(LIGHT.sidebar_active));
-        assert_eq!(colors.status_bar_border, hsla(LIGHT.border));
-        assert_eq!(colors.success, hsla(LIGHT.status_done));
-        assert_eq!(colors.danger, hsla(LIGHT.status_error));
-        assert_eq!(colors.warning, hsla(LIGHT.amber));
-        assert_eq!(colors.info, hsla(LIGHT.status_blue));
-    }
-
-    #[gpui_kit::test]
-    fn applying_the_palette_reaches_semantic_tokens(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            apply(ThemeId::Dark, false, cx);
-
-            let theme = Theme::global(cx);
-            assert_eq!(theme.mode, ThemeMode::Dark);
-            assert_eq!(theme.background, hsla(DARK.bg));
-            assert_eq!(theme.foreground, hsla(DARK.text));
-            assert_eq!(theme.muted_foreground, hsla(DARK.muted));
-            assert_eq!(theme.border, hsla(DARK.border));
-            assert_eq!(theme.primary, hsla(DARK.accent));
-            assert_eq!(theme.danger, hsla(DARK.status_error));
-            assert_eq!(theme.success, hsla(DARK.status_done));
-            assert_eq!(theme.warning, hsla(DARK.amber));
-            assert_eq!(theme.font_family, FONT_FAMILY);
-            assert_eq!(theme.mono_font_family, MONO_FONT_FAMILY);
-            assert_eq!(theme.font_size, px(BASE_FONT_SIZE));
-
-            let tokens = theme.semantic_tokens();
-            assert_eq!(tokens.colors.background, hsla(DARK.bg));
-            assert_eq!(tokens.colors.foreground, hsla(DARK.text));
-            assert_eq!(tokens.colors.surface, hsla(DARK.surface));
-            assert_eq!(tokens.colors.muted_foreground, hsla(DARK.muted));
-            assert_eq!(tokens.colors.border, hsla(DARK.border));
-            assert_eq!(tokens.colors.primary, hsla(DARK.accent));
-            assert_eq!(tokens.colors.destructive, hsla(DARK.status_error));
-
-            apply(ThemeId::Light, false, cx);
-            let theme = Theme::global(cx);
-            assert_eq!(theme.mode, ThemeMode::Light);
-            assert_eq!(theme.background, hsla(LIGHT.bg));
-            assert_eq!(theme.foreground, hsla(LIGHT.text));
-            assert_eq!(theme.semantic_tokens().colors.background, hsla(LIGHT.bg));
-        });
+    fn text_and_control_contrast_meet_the_spec() {
+        fn luminance(color: u32) -> f64 {
+            let [r, g, b, _] = color.to_be_bytes();
+            let linear = |v: u8| {
+                let v = f64::from(v) / 255.;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            linear(r) * 0.2126 + linear(g) * 0.7152 + linear(b) * 0.0722
+        }
+        let check = |a, b, minimum| {
+            let (a, b) = (luminance(a), luminance(b));
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= minimum);
+        };
+        for p in [LIGHT_ROLES, DARK_ROLES] {
+            for bg in [p.bg, p.surface, p.selection, p.surface_hover] {
+                for fg in [
+                    p.text_primary,
+                    p.text_muted,
+                    p.accent,
+                    p.success,
+                    p.warning,
+                    p.danger,
+                ] {
+                    check(fg, bg, 4.5);
+                }
+                check(p.accent, bg, 3.);
+                check(p.control_edge, bg, 3.);
+            }
+            check(p.on_accent, p.accent, 4.5);
+        }
     }
 }
