@@ -1,6 +1,6 @@
 pkgbase = cdm-bin
 	pkgdesc = Core Download Manager with optional browser integration (binary release)
-	pkgver = 0.6.1rc1
+	pkgver = 0.6.2rc1
 	pkgrel = 1
 	url = https://github.com/ast4alys/cdm
 	install = cdm-bin.install
@@ -27,11 +27,11 @@ pkgbase = cdm-bin
 	provides = cdm
 	provides = cdm-gui
 	conflicts = cdm
-	noextract = cdm-0.6.1-rc1-linux-x86_64.AppImage
+	noextract = cdm-0.6.2-rc1-linux-x86_64.AppImage
 	options = !strip
 	options = !debug
 	backup = etc/xdg/autostart/cdm-daemon.desktop
-	source_x86_64 = https://github.com/ast4alys/cdm/releases/download/v0.6.1-rc1/cdm-0.6.1-rc1-linux-x86_64.AppImage
+	source_x86_64 = https://github.com/ast4alys/cdm/releases/download/v0.6.2-rc1/cdm-0.6.2-rc1-linux-x86_64.AppImage
 	sha256sums_x86_64 = SKIP
 
 pkgname = cdm-bin

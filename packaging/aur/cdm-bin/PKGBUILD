@@ -1,6 +1,6 @@
 # Maintainer: Opu Hossain <sheikhopuhossain@proton.me>
 pkgname=cdm-bin
-pkgver=0.6.1rc1
+pkgver=0.6.2rc1
 pkgrel=1
 pkgdesc="Core Download Manager with optional browser integration (binary release)"
 arch=('x86_64')

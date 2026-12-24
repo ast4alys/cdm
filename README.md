@@ -2,11 +2,11 @@
 
 [Project website](https://ast4alys.github.io/cdm/) · [Downloads on GitHub](https://github.com/ast4alys/cdm/releases) · [Documentation](docs/README.md)
 
-cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optional Chromium and Firefox browser integration. The current `v0.6.1-rc1` release supports Linux. A native Windows 11 x64 port ships as an unsigned installer while code signing is pending. macOS is planned.
+cdm is a download manager with a C11 core, a Rust/GPUI desktop client, and optional Chromium and Firefox browser integration. The current `v0.6.2-rc1` release supports Linux. A native Windows 11 x64 port ships as an unsigned installer while code signing is pending. macOS is planned.
 
 ## Status
 
-The current release is [`v0.6.1-rc1`](https://github.com/ast4alys/cdm/releases/tag/v0.6.1-rc1). Linux releases publish a GPG-signed DEB, AppImage, and portable tarball on GitHub and distribute packages through APT and Fedora COPR. Arch users can build from the included PKGBUILD. Releases also include an unsigned Windows setup EXE, `install.sh`, update manifests, a CycloneDX SBOM, checksums, and GitHub build provenance. Stable tags require a verified signature. See the [changelog](CHANGELOG.md).
+The current release is [`v0.6.2-rc1`](https://github.com/ast4alys/cdm/releases/tag/v0.6.2-rc1). Linux releases publish a GPG-signed DEB, AppImage, and portable tarball on GitHub and distribute packages through APT and Fedora COPR. Arch users can build from the included PKGBUILD. Releases also include an unsigned Windows setup EXE, `install.sh`, update manifests, a CycloneDX SBOM, checksums, and GitHub build provenance. Stable tags require a verified signature. See the [changelog](CHANGELOG.md).
 
 When a release includes Windows, download `cdm-<version>-windows-x86_64-setup.exe`
 from that release. The installer is not Authenticode-signed yet, so Windows
@@ -38,7 +38,7 @@ To build the port from source, follow the [Windows contributor guide](packaging/
 its SHA-256 against the release's `SHA256SUMS.txt` before extracting anything:
 
 ```sh
-curl -fsSLO https://github.com/ast4alys/cdm/releases/download/v0.6.1-rc1/install.sh
+curl -fsSLO https://github.com/ast4alys/cdm/releases/download/v0.6.2-rc1/install.sh
 chmod +x install.sh
 ./install.sh --prefix "$HOME/.local"
 ~/.local/bin/cdm gui
@@ -52,9 +52,9 @@ resulting `<root>/versions/<version>` + `current` layout supports
 Download the AppImage directly if you prefer a single file:
 
 ```sh
-curl -fsSLO https://github.com/ast4alys/cdm/releases/download/v0.6.1-rc1/cdm-0.6.1-rc1-linux-x86_64.AppImage
-chmod +x cdm-0.6.1-rc1-linux-x86_64.AppImage
-./cdm-0.6.1-rc1-linux-x86_64.AppImage
+curl -fsSLO https://github.com/ast4alys/cdm/releases/download/v0.6.2-rc1/cdm-0.6.2-rc1-linux-x86_64.AppImage
+chmod +x cdm-0.6.2-rc1-linux-x86_64.AppImage
+./cdm-0.6.2-rc1-linux-x86_64.AppImage
 ```
 
 AppImage installs are replaced in place by `cdm update apply` with a
@@ -118,14 +118,14 @@ cmake --preset package  # Release, /usr prefix, cdm-gui, reproducible flags
 
 ## Install a locally built package
 
-Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.6.1-rc1`, so adjust them if your checkout pins a different version. The release DEB uses an architecture-suffixed name such as `cdm-0.6.1-rc1-linux-amd64.deb`.
+Run these commands from the repository root after installing the build dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). The commands build from this checkout; they do not depend on a published release asset. The DEB, RPM, and Arch packages include `cdm-gui`, so those builds also need a current Rust toolchain (1.85 or newer, for example through `rustup`). Local CPack artifacts take their version from [`.release.toml`](.release.toml) and are named `cdm-<version>-Linux.deb` and `cdm-<version>-Linux.rpm`; the examples below use `0.6.2-rc1`, so adjust them if your checkout pins a different version. The release DEB uses an architecture-suffixed name such as `cdm-0.6.2-rc1-linux-amd64.deb`.
 
 ### Debian or Ubuntu
 
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G DEB
-sudo apt install ./cdm-0.6.1-rc1-Linux.deb
+sudo apt install ./cdm-0.6.2-rc1-Linux.deb
 ```
 
 ### Fedora or RHEL
@@ -133,7 +133,7 @@ sudo apt install ./cdm-0.6.1-rc1-Linux.deb
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
 cmake --build build && cpack --config build/CPackConfig.cmake -G RPM
-sudo dnf install ./cdm-0.6.1-rc1-Linux.rpm
+sudo dnf install ./cdm-0.6.2-rc1-Linux.rpm
 ```
 
 ### Arch Linux

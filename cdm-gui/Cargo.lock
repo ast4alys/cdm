@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "cdm-gui"
-version = "0.6.1-rc1"
+version = "0.6.2-rc1"
 dependencies = [
  "anyhow",
  "embed-resource",
