@@ -1296,9 +1296,15 @@ mod tests {
     #[gpui_kit::test]
     fn close_button_dismisses_the_add_dialog(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
+        cx.simulate_window_decorations_change(
+            cx.windows()[0],
+            gpui_kit::Decorations::Client {
+                tiling: gpui_kit::Tiling::default(),
+            },
+        );
         view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
         draw(cx);
-        cx.update(|window, cx| window.click("close", cx));
+        cx.update(|window, cx| window.within("dialog-close").click("close", cx));
         draw(cx);
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::AddDownload)

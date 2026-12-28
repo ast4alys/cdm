@@ -2572,7 +2572,7 @@ mod tests {
 
     #[test]
     fn add_draft_validates_url_folder_and_speed_limit() {
-        let mut draft = AddDownloadDraft::new("/home/me/Downloads");
+        let mut draft = AddDownloadDraft::new(crate::platform::test_download_directory());
         assert_eq!(draft.validate(), Err(DraftError::MissingUrl));
 
         draft.url = "https://example.com/file".to_string();

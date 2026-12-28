@@ -923,7 +923,7 @@ impl Render for SettingsDialog {
                         }))
                 })
                 .child(Text::Title.style(div()).child("Settings")))
-            .child(div().id("settings-scroll").flex_1().min_h_0().overflow_y_scroll().child(
+            .child(div().id("settings-scroll").debug_selector(|| "settings-scroll".into()).flex_1().min_h_0().overflow_y_scroll().child(
                 div().w_full().max_w(px(SETTINGS_WIDTH)).px(px(FORM_INSET)).py(px(FORM_INSET))
                     .flex().flex_col().gap(px(SECTION))
                     .child(appearance).child(downloads).child(connections).child(updates).child(about)
@@ -1040,6 +1040,36 @@ mod tests {
         (view, cx)
     }
 
+    fn open_with_client_decorations(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::RootView>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        let (view, cx) = open(cx);
+        cx.simulate_window_decorations_change(
+            cx.windows()[0],
+            gpui_kit::Decorations::Client {
+                tiling: gpui_kit::Tiling::default(),
+            },
+        );
+        draw(cx);
+        (view, cx)
+    }
+
+    fn scroll_to_setting(cx: &mut gpui_kit::VisualTestContext, id: &'static str) {
+        use gpui_kit::{ScrollDelta, point, px};
+
+        let viewport = cx.debug_bounds("settings-scroll").unwrap().center();
+        let field = cx.update(|window, _| window.find(id).bounds().center());
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: viewport,
+            delta: ScrollDelta::Pixels(point(px(0.), viewport.y - field.y)),
+            ..Default::default()
+        });
+        draw(cx);
+    }
+
     /// Open a Select with the pointer, move its cursor with the keyboard, and
     /// commit with Enter. This is also the keyboard-only path users get.
     fn choose_next(cx: &mut gpui_kit::VisualTestContext, trigger: &'static str, steps: usize) {
@@ -1059,9 +1089,9 @@ mod tests {
     #[gpui_kit::test]
     fn settings_disclosures_align_with_the_form_grid(cx: &mut TestAppContext) {
         use super::{REGION, SETTINGS_LABEL};
-        use gpui_kit::{ScrollDelta, point, px};
+        use gpui_kit::px;
 
-        let (_, cx) = open(cx);
+        let (_, cx) = open_with_client_decorations(cx);
         let editor_x = cx.debug_bounds("settings-update-interval").unwrap().left();
         let label_x = editor_x - px(SETTINGS_LABEL + REGION);
 
@@ -1075,14 +1105,7 @@ mod tests {
                 ["settings-connect-timeout", "settings-transfer-timeout"],
             ),
         ] {
-            cx.update(|window, cx| {
-                window.scroll(
-                    "settings-update-check",
-                    ScrollDelta::Pixels(point(px(0.), px(-900.))),
-                    cx,
-                );
-            });
-            draw(cx);
+            scroll_to_setting(cx, trigger);
             cx.update(|window, cx| {
                 let bounds = window.find(trigger).bounds();
                 assert_eq!(bounds.left(), label_x, "{trigger} aligns with labels");
@@ -1099,27 +1122,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn settings_bandwidth_control_sends_integer_byte_rates(cx: &mut TestAppContext) {
-        use gpui_kit::{ScrollDelta, px};
-
-        let (view, cx) = open(cx);
-        cx.update(|window, cx| {
-            window.scroll(
-                "settings-update-check",
-                ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-900.))),
-                cx,
-            );
-        });
-        draw(cx);
+        let (view, cx) = open_with_client_decorations(cx);
+        scroll_to_setting(cx, "settings-extra");
         cx.update(|window, cx| window.click("settings-extra", cx));
         draw(cx);
-        cx.update(|window, cx| {
-            window.scroll(
-                "settings-extra",
-                ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
-                cx,
-            );
-        });
-        draw(cx);
+        scroll_to_setting(cx, "bandwidth-toggle");
         cx.update(|window, cx| window.click("bandwidth-toggle", cx));
         draw(cx);
         let request = |view: &super::RootView, _: &gpui_kit::App| {
@@ -1315,7 +1322,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn updates_section_exposes_mode_channel_and_manual_check(cx: &mut TestAppContext) {
-        let (view, cx) = open(cx);
+        let (view, cx) = open_with_client_decorations(cx);
 
         assert!(cx.debug_bounds("settings-update-mode").is_some());
         assert!(cx.debug_bounds("settings-update-channel").is_some());
@@ -1329,10 +1336,8 @@ mod tests {
 
         // With no daemon the manual check reports inline and through a
         // transient error notification.
-        let check = cx
-            .debug_bounds("settings-update-check")
-            .expect("check button is rendered");
-        cx.simulate_click(check.center(), Modifiers::none());
+        scroll_to_setting(cx, "settings-update-check");
+        cx.update(|window, cx| window.click("settings-update-check", cx));
         draw(cx);
         assert!(view.read_with(cx, |view, _| view.settings_message.is_some()));
         assert_eq!(
