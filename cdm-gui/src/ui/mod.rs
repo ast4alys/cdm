@@ -139,13 +139,15 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
 
-    #[cfg(target_os = "linux")]
     #[gpui_kit::test]
     fn window_regression_title_bar_follows_negotiated_decorations(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::{Decorations, Tiling};
 
+        if !crate::platform::supports_negotiated_client_decorations() {
+            return;
+        }
         let (_, cx) = add_root_window(cx);
         let handle = cx.windows()[0];
         cx.simulate_window_decorations_change(handle, Decorations::Server);
@@ -173,11 +175,13 @@ mod tests {
         assert!(cx.windows().is_empty());
     }
 
-    #[cfg(target_os = "linux")]
     #[gpui_kit::test]
     fn tiling_session_omits_title_bar_even_with_client_decorations(
         cx: &mut gpui_kit::TestAppContext,
     ) {
+        if !crate::platform::supports_negotiated_client_decorations() {
+            return;
+        }
         let (_, cx) = add_root_window_for_session(cx, true);
         cx.simulate_window_decorations_change(
             cx.windows()[0],

@@ -82,8 +82,12 @@ fn linux_window_decorations(
     }
 }
 
-pub(crate) fn has_linux_client_frame(window: &gpui_kit::Window) -> bool {
+pub(crate) fn supports_negotiated_client_decorations() -> bool {
     cfg!(target_os = "linux")
+}
+
+fn has_linux_client_frame(window: &gpui_kit::Window) -> bool {
+    supports_negotiated_client_decorations()
         && matches!(
             window.window_decorations(),
             gpui_kit::Decorations::Client { .. }

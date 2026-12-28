@@ -116,15 +116,20 @@ def main(cdm, openssl, fixture):
             checked = run(executable, env, "check")
             assert "99.0.0" in checked and "https://example.test/releases/v99.0.0" in checked
             assert server.requests == ["/update-stable.json", "/update-stable.json.sig"]
+
+            # Regular checks honor the interval. Each new fixture needs a fresh fetch.
+            server.requests.clear()
+            assert "check interval has not elapsed" in run(executable, env, "check")
+            assert not server.requests
             publish(server, bad_signature=True)
-            assert "signature" in run(executable, env, "check", success=False)
+            assert "signature" in run(executable, env, "check", "--force", success=False)
             publish(server)
             server.feed["/update-stable.json"] += b" "
-            assert "signature" in run(executable, env, "check", success=False)
+            assert "signature" in run(executable, env, "check", "--force", success=False)
             publish(server, version="0.0.0")
-            assert "up to date" in run(executable, env, "check")
+            assert "up to date" in run(executable, env, "check", "--force")
             publish(server, paused=True)
-            assert "paused" in run(executable, env, "check")
+            assert "paused" in run(executable, env, "check", "--force")
             publish(server, arch="aarch64", kind="zip")
             assert "no compatible signed update asset" in run(executable, env, "apply", success=False)
 

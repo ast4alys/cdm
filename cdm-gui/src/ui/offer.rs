@@ -1285,10 +1285,11 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "linux")]
     #[gpui_kit::test]
     fn client_decorations_show_review_close_only_in_the_compact_offer(cx: &mut TestAppContext) {
         for is_resizable in [false, true] {
+            let shows_close =
+                !is_resizable && crate::platform::supports_negotiated_client_decorations();
             let (view, cx) = add_window_with_resize(cx, is_resizable);
             cx.simulate_window_decorations_change(
                 cx.windows().last().copied().unwrap(),
@@ -1299,12 +1300,12 @@ mod tests {
             draw(cx);
             cx.update(|window, cx| {
                 let close = window.try_find("offer-close");
-                assert_eq!(close.is_some_and(|close| close.visible()), !is_resizable);
+                assert_eq!(close.is_some_and(|close| close.visible()), shows_close);
                 window.click(
-                    if is_resizable {
-                        "offer-cancel"
-                    } else {
+                    if shows_close {
                         "offer-close"
+                    } else {
+                        "offer-cancel"
                     },
                     cx,
                 );
