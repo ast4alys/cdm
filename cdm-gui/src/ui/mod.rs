@@ -58,18 +58,17 @@ pub fn run() {
                 size(px(tokens::MAIN_WIDTH), px(tokens::MAIN_HEIGHT)),
                 size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)),
             );
+            let tiling = crate::platform::is_tiling_session();
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
-                    // GPUI falls back to client decorations when the Wayland
-                    // compositor does not provide a server-side frame.
                     titlebar: Some(crate::platform::main_window_titlebar()),
-                    window_decorations: Some(gpui_kit::WindowDecorations::Server),
+                    window_decorations: Some(crate::platform::main_window_decorations(cx, tiling)),
                     window_min_size: Some(minimum_size),
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| RootView::new(window, cx)),
+                |window, cx| cx.new(|cx| RootView::new(window, cx, tiling)),
             )
             .expect("failed to open the CDM window");
             cx.activate(true);
@@ -97,6 +96,14 @@ fn load_fonts(cx: &App) {
 pub(crate) fn add_root_window(
     cx: &mut gpui_kit::TestAppContext,
 ) -> (gpui_kit::Entity<RootView>, &mut gpui_kit::VisualTestContext) {
+    add_root_window_for_session(cx, false)
+}
+
+#[cfg(test)]
+fn add_root_window_for_session(
+    cx: &mut gpui_kit::TestAppContext,
+    tiling: bool,
+) -> (gpui_kit::Entity<RootView>, &mut gpui_kit::VisualTestContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         actions::init(cx);
@@ -115,7 +122,7 @@ pub(crate) fn add_root_window(
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| RootView::new(window, cx)),
+            |window, cx| cx.new(|cx| RootView::new(window, cx, tiling)),
         )
         .expect("open test window")
     });
@@ -162,6 +169,24 @@ mod tests {
         assert!(cx.debug_bounds("sidebar").unwrap().top() >= title.bottom());
         cx.update(|window, cx| window.click("close", cx));
         assert!(cx.windows().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn tiling_session_omits_title_bar_even_with_client_decorations(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_, cx) = add_root_window_for_session(cx, true);
+        cx.simulate_window_decorations_change(
+            cx.windows()[0],
+            gpui_kit::Decorations::Client {
+                tiling: gpui_kit::Tiling::default(),
+            },
+        );
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("title-bar").is_none());
+        });
     }
 
     #[gpui_kit::test]

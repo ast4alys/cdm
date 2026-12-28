@@ -53,6 +53,35 @@ pub(crate) fn main_window_titlebar() -> gpui_kit::TitlebarOptions {
     }
 }
 
+pub(crate) fn main_window_decorations(cx: &App, tiling: bool) -> gpui_kit::WindowDecorations {
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        linux_main_window_decorations(cx.compositor_name(), &desktop, tiling)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cx, tiling);
+        gpui_kit::WindowDecorations::Server
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_main_window_decorations(
+    compositor: &str,
+    desktop: &str,
+    tiling: bool,
+) -> gpui_kit::WindowDecorations {
+    use gpui_kit::WindowDecorations;
+
+    // Mutter needs the client to draw the frame on native Wayland windows.
+    if !tiling && compositor == "Wayland" && desktop.to_ascii_lowercase().contains("gnome") {
+        WindowDecorations::Client
+    } else {
+        WindowDecorations::Server
+    }
+}
+
 pub(crate) fn has_linux_client_frame(window: &gpui_kit::Window) -> bool {
     cfg!(target_os = "linux")
         && matches!(
@@ -61,8 +90,8 @@ pub(crate) fn has_linux_client_frame(window: &gpui_kit::Window) -> bool {
         )
 }
 
-pub(crate) fn draws_main_titlebar(window: &gpui_kit::Window) -> bool {
-    !window.is_fullscreen() && (cfg!(windows) || has_linux_client_frame(window))
+pub(crate) fn draws_main_titlebar(window: &gpui_kit::Window, tiling: bool) -> bool {
+    !window.is_fullscreen() && (cfg!(windows) || (!tiling && has_linux_client_frame(window)))
 }
 
 pub(crate) fn missing_client_window_buttons(
@@ -458,7 +487,7 @@ pub(crate) fn browser_offer_window_options(
     }
 }
 
-fn is_tiling_session() -> bool {
+pub(crate) fn is_tiling_session() -> bool {
     #[cfg(target_os = "linux")]
     {
         tiling_session(
@@ -636,7 +665,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn browser_offers_recognize_tiling_sessions() {
+    fn recognizes_tiling_sessions() {
         use super::tiling_session;
 
         for desktop in ["Hyprland", "sway", "i3", "BSPWM", "KDE:i3"] {
@@ -646,6 +675,31 @@ mod tests {
             assert!(!tiling_session([desktop], false), "{desktop}");
         }
         assert!(tiling_session([""], true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_window_requests_client_decorations_on_gnome_wayland() {
+        use super::linux_main_window_decorations;
+        use gpui_kit::WindowDecorations::{Client, Server};
+
+        for (compositor, desktop, tiling, expected) in [
+            ("Wayland", "GNOME", false, Client),
+            ("Wayland", "ubuntu:GNOME", false, Client),
+            ("Wayland", "GNOME-Classic:GNOME", false, Client),
+            ("Wayland", "GNOME", true, Server),
+            ("Wayland", "KDE", false, Server),
+            ("Wayland", "Hyprland", true, Server),
+            ("Wayland", "sway", true, Server),
+            ("X11", "GNOME", false, Server),
+            ("X11", "i3", true, Server),
+        ] {
+            assert_eq!(
+                linux_main_window_decorations(compositor, desktop, tiling),
+                expected,
+                "{compositor}, {desktop}, tiling={tiling}"
+            );
+        }
     }
 
     #[cfg(windows)]

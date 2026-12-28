@@ -88,10 +88,11 @@ pub struct RootView {
     pub(crate) update_banner_dismissed: Option<String>,
     /// Whether the first frame has reported window scale and rem metrics.
     window_metrics_logged: bool,
+    tiling_session: bool,
 }
 
 impl RootView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, tiling_session: bool) -> Self {
         let live = !cfg!(test);
         let system_is_dark = theme_bridge::appearance_is_dark(window.appearance());
         let (mut model, mut daemon) = if live {
@@ -165,6 +166,7 @@ impl RootView {
             live,
             update_banner_dismissed: None,
             window_metrics_logged: false,
+            tiling_session,
         };
         view.apply_theme(cx);
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -1375,7 +1377,7 @@ impl Render for RootView {
         let foreground = cx.theme().foreground;
         let font_family = cx.theme().font_family.clone();
         let font_size = cx.theme().font_size;
-        let draws_title_bar = crate::platform::draws_main_titlebar(window);
+        let draws_title_bar = crate::platform::draws_main_titlebar(window, self.tiling_session);
         div()
             .relative()
             .size_full()
