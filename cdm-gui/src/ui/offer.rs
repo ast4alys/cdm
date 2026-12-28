@@ -276,6 +276,7 @@ impl OfferView {
             cancel_pending: false,
             _subscriptions: subscriptions,
         };
+        view.dialog_focus.focus(window, cx);
         view.start_sync(cx);
         view
     }
@@ -955,7 +956,7 @@ impl OfferView {
 impl Render for OfferView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fits_window = crate::platform::can_fit_browser_offer(window);
-        let draggable = !window.is_resizable() && crate::platform::has_linux_client_frame(window);
+        let draggable = crate::platform::draws_browser_offer_titlebar(window);
         let frame = gpui_kit::component::window_paddings(window);
         let width = window.viewport_size().width - frame.left - frame.right;
         let surface = cx.theme().table;
@@ -966,21 +967,22 @@ impl Render for OfferView {
             let title = div()
                 .flex()
                 .items_center()
-                .justify_between()
                 .flex_shrink_0()
                 .child(offer_heading(
                     Text::Title.style(div()).child("Download with CDM"),
                     draggable,
                 ))
-                .child(
-                    components::icon_target(
-                        "offer-close",
-                        gpui_kit::assets::IconName::X,
-                        "Close",
-                        true,
+                .when(draggable, |title| {
+                    title.child(
+                        components::icon_target(
+                            "offer-close",
+                            gpui_kit::assets::IconName::X,
+                            "Close",
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
-                );
+                });
             let footer = forms::download_footer(
                 components::button("offer-cancel")
                     .outline()
@@ -1004,7 +1006,8 @@ impl Render for OfferView {
         // GPUI Kit adds a one-pixel border inside each client shadow inset.
         let frame_border = if draggable { 2. * STROKE } else { 0. };
         let review_chrome = if review {
-            INLINE + CONTROL + 2. * INSET
+            let header_height = if draggable { INLINE } else { TITLE_LINE_HEIGHT };
+            header_height + CONTROL + 2. * INSET
         } else {
             0.
         };
@@ -1064,11 +1067,13 @@ impl Render for OfferView {
 }
 
 fn offer_heading(title: impl IntoElement, draggable: bool) -> gpui_kit::Div {
-    div().flex_1().child(title).when(draggable, |heading| {
-        heading.on_mouse_down(MouseButton::Left, |_, window, cx| {
-            cx.stop_propagation();
-            window.start_window_move();
-        })
+    div().child(title).when(draggable, |heading| {
+        heading
+            .flex_1()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.start_window_move();
+            })
     })
 }
 
@@ -1267,6 +1272,54 @@ mod tests {
 
     fn draw(cx: &mut VisualTestContext) {
         cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn native_decorations_hide_the_review_close_button(cx: &mut TestAppContext) {
+        let (_, cx) = add_window(cx);
+        cx.simulate_window_decorations_change(cx.windows()[0], gpui_kit::Decorations::Server);
+        draw(cx);
+        cx.update(|window, _| {
+            assert!(window.try_find("offer-close").is_none());
+            assert!(window.find("offer-cancel").visible());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn client_decorations_show_review_close_only_in_the_compact_offer(cx: &mut TestAppContext) {
+        for is_resizable in [false, true] {
+            let (view, cx) = add_window_with_resize(cx, is_resizable);
+            cx.simulate_window_decorations_change(
+                cx.windows().last().copied().unwrap(),
+                gpui_kit::Decorations::Client {
+                    tiling: gpui_kit::Tiling::default(),
+                },
+            );
+            draw(cx);
+            cx.update(|window, cx| {
+                let close = window.try_find("offer-close");
+                assert_eq!(close.is_some_and(|close| close.visible()), !is_resizable);
+                window.click(
+                    if is_resizable {
+                        "offer-cancel"
+                    } else {
+                        "offer-close"
+                    },
+                    cx,
+                );
+            });
+            view.read_with(cx, |view, _| assert_eq!(view.model.offer.offer_id, 0));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn escape_dismisses_the_offer(cx: &mut TestAppContext) {
+        let (view, cx) = add_window(cx);
+        cx.update(|_, cx| super::super::actions::init(cx));
+        draw(cx);
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |view, _| assert_eq!(view.model.offer.offer_id, 0));
     }
 
     #[gpui_kit::test]

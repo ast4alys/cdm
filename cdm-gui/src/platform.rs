@@ -53,11 +53,11 @@ pub(crate) fn main_window_titlebar() -> gpui_kit::TitlebarOptions {
     }
 }
 
-pub(crate) fn main_window_decorations(cx: &App, tiling: bool) -> gpui_kit::WindowDecorations {
+pub(crate) fn preferred_window_decorations(cx: &App, tiling: bool) -> gpui_kit::WindowDecorations {
     #[cfg(target_os = "linux")]
     {
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-        linux_main_window_decorations(cx.compositor_name(), &desktop, tiling)
+        linux_window_decorations(cx.compositor_name(), &desktop, tiling)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -67,7 +67,7 @@ pub(crate) fn main_window_decorations(cx: &App, tiling: bool) -> gpui_kit::Windo
 }
 
 #[cfg(target_os = "linux")]
-fn linux_main_window_decorations(
+fn linux_window_decorations(
     compositor: &str,
     desktop: &str,
     tiling: bool,
@@ -442,7 +442,8 @@ pub(crate) fn browser_offer_window_options(
     preferred: Size<Pixels>,
     margin: Pixels,
 ) -> gpui_kit::WindowOptions {
-    let compact = cfg!(any(target_os = "linux", windows)) && !is_tiling_session();
+    let tiling = is_tiling_session();
+    let compact = cfg!(any(target_os = "linux", windows)) && !tiling;
     let owner = cx.active_window().and_then(|handle| {
         handle
             .update(cx, |_, window, cx| window.display(cx))
@@ -476,15 +477,19 @@ pub(crate) fn browser_offer_window_options(
         } else {
             gpui_kit::WindowKind::Normal
         },
-        is_resizable: !compact,
         // GPUI can disable its resize handles here. Linux compositor-level
         // resizing is still possible because the backend sends no fixed-size hints.
-        window_decorations: (cfg!(target_os = "linux") && compact)
-            .then_some(gpui_kit::WindowDecorations::Client),
+        is_resizable: !compact,
+        window_decorations: Some(preferred_window_decorations(cx, tiling)),
         focus: true,
         show: true,
         ..Default::default()
     }
+}
+
+pub(crate) fn draws_browser_offer_titlebar(window: &gpui_kit::Window) -> bool {
+    // Resizable Linux offers use the tiling layout with a Cancel button in the footer.
+    !window.is_resizable() && has_linux_client_frame(window)
 }
 
 pub(crate) fn is_tiling_session() -> bool {
@@ -679,8 +684,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn main_window_requests_client_decorations_on_gnome_wayland() {
-        use super::linux_main_window_decorations;
+    fn requests_client_decorations_on_gnome_wayland() {
+        use super::linux_window_decorations;
         use gpui_kit::WindowDecorations::{Client, Server};
 
         for (compositor, desktop, tiling, expected) in [
@@ -695,7 +700,7 @@ mod tests {
             ("X11", "i3", true, Server),
         ] {
             assert_eq!(
-                linux_main_window_decorations(compositor, desktop, tiling),
+                linux_window_decorations(compositor, desktop, tiling),
                 expected,
                 "{compositor}, {desktop}, tiling={tiling}"
             );

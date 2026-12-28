@@ -63,7 +63,9 @@ pub fn run() {
                 WindowOptions {
                     window_bounds: Some(bounds),
                     titlebar: Some(crate::platform::main_window_titlebar()),
-                    window_decorations: Some(crate::platform::main_window_decorations(cx, tiling)),
+                    window_decorations: Some(crate::platform::preferred_window_decorations(
+                        cx, tiling,
+                    )),
                     window_min_size: Some(minimum_size),
                     ..Default::default()
                 },

@@ -45,6 +45,7 @@ pub(super) const SETTINGS_NUMBER: f32 = 80.;
 pub(crate) const FONT_FAMILY: &str = "Inter";
 pub(crate) const MONO_FONT_FAMILY: &str = "JetBrains Mono";
 pub(super) const BODY_SIZE: f32 = 13.;
+pub(super) const TITLE_LINE_HEIGHT: f32 = 24.;
 
 #[derive(Clone, Copy)]
 pub(super) enum Text {
@@ -60,7 +61,7 @@ pub(super) enum Text {
 impl Text {
     pub(super) fn style<T: Styled>(self, element: T) -> T {
         let (size, line, weight) = match self {
-            Self::Title => (18., 24., FontWeight::SEMIBOLD),
+            Self::Title => (18., TITLE_LINE_HEIGHT, FontWeight::SEMIBOLD),
             Self::Section => (14., 20., FontWeight::SEMIBOLD),
             Self::Action => (BODY_SIZE, 20., FontWeight::MEDIUM),
             Self::Body => (BODY_SIZE, 20., FontWeight::NORMAL),
