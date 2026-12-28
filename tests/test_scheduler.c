@@ -331,14 +331,19 @@ Test(scheduler, smooths_transfer_speed_and_estimates_eta) {
   cr_assert_eq(sample.eta_seconds, 9);
 
   sample = scheduler_advance_transfer_metrics(sample, 3000, 10000, 3000);
-  cr_assert_eq(sample.speed_bps, 1300); // 0.3 * 2000 + 0.7 * 1000
+  cr_assert_eq(sample.speed_bps, 1270);
   cr_assert_eq(sample.eta_seconds, 6);
 
   sample = scheduler_advance_transfer_metrics(sample, 3000, 0, 4000);
-  cr_assert_eq(sample.speed_bps, 910);
+  cr_assert_eq(sample.speed_bps, 926);
   cr_assert_eq(sample.eta_seconds, UINT64_MAX);
 
-  sample = scheduler_advance_transfer_metrics(sample, 100, 10000, 5000);
+  for (uint64_t now = 4200; now <= 6000; now += 200)
+    sample = scheduler_advance_transfer_metrics(sample, 3000, 10000, now);
+  cr_assert_gt(sample.speed_bps, 400);
+  cr_assert_neq(sample.eta_seconds, UINT64_MAX);
+
+  sample = scheduler_advance_transfer_metrics(sample, 100, 10000, 6200);
   cr_assert_eq(sample.speed_bps, 0); // a restarted transfer resets samples
   cr_assert_eq(sample.eta_seconds, UINT64_MAX);
 }

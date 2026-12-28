@@ -4,7 +4,7 @@
 //! product rules the C buffers enforced (row capacities and the numeric-only
 //! filter) plus the stable debug selectors the UI tests use.
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::{Context, Div, Entity, Window, div, prelude::*};
 
 /// Component text input with a stable debug selector for UI tests.
@@ -12,7 +12,7 @@ pub(super) fn input_widget(id: &'static str, state: &Entity<InputState>) -> Div 
     div()
         .debug_selector(move || id.to_string())
         .w_full()
-        .child(Input::new(state).id(id).w_full())
+        .child(super::components::input(id, state).w_full())
 }
 
 /// Create a single-line component input seeded with `value`.
@@ -67,6 +67,84 @@ fn truncate_utf8(text: String, max_bytes: usize) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+pub(super) fn destination_controls(
+    path: impl IntoElement,
+    browse: impl IntoElement,
+    stacked: bool,
+) -> Div {
+    div()
+        .flex()
+        .w_full()
+        .gap(gpui_kit::px(super::tokens::GAP))
+        .when(stacked, |row| row.flex_col().items_start())
+        .when(!stacked, |row| row.items_center())
+        .child(div().w_full().flex_1().min_w_0().child(path))
+        .child(browse)
+}
+
+pub(super) fn pick_folder(
+    prompt: &'static str,
+    focus: gpui_kit::FocusHandle,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+    complete: impl FnOnce(Option<String>, &mut Window, &mut gpui_kit::App) + 'static,
+) {
+    let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(prompt.into()),
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let choice = receiver
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|paths| paths.into_iter().next())
+                .and_then(|path| path.into_os_string().into_string().ok());
+            let _ = cx.update(|window, cx| {
+                focus.focus(window, cx);
+                complete(choice, window, cx);
+            });
+        })
+        .detach();
+}
+
+pub(super) fn download_fields(
+    url: impl IntoElement,
+    destination: impl IntoElement,
+    url_error: Option<&str>,
+    destination_error: Option<&str>,
+    cx: &gpui_kit::App,
+) -> Div {
+    use super::{components, tokens::*};
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(INSET))
+        .child(components::field("URL", url, url_error, cx))
+        .child(components::field(
+            "Save to",
+            destination,
+            destination_error,
+            cx,
+        ))
+}
+
+pub(super) fn download_footer(cancel: impl IntoElement, download: impl IntoElement) -> Div {
+    use super::tokens::*;
+    div()
+        .flex()
+        .justify_end()
+        .items_center()
+        .flex_shrink_0()
+        .gap(gpui_kit::px(GAP))
+        .child(cancel)
+        .child(download)
 }
 
 #[cfg(test)]

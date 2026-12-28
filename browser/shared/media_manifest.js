@@ -32,17 +32,20 @@ globalThis.CdmMediaManifest = (() => {
     const value = headers.find(header =>
       String(header.name || "").toLowerCase() === "content-disposition")?.value;
     if (typeof value !== "string" || value.length > 8192) return "";
-    // RFC 5987 takes precedence. Only UTF-8 is accepted; malformed encodings
-    // fail closed instead of turning percent bytes into a misleading filename.
-    const extended = /(?:^|;)\s*filename\*\s*=\s*(?:UTF-8|utf-8)'[^']*'((?:[^;\\]|\\.)*)/.exec(value);
-    if (extended) {
-      try { return cleanFilename(decodeURIComponent(extended[1].trim())); }
-      catch (_) { return ""; }
+    let plain = "", extended = "";
+    const parameters = /;\s*([^\s;=]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))/g;
+    for (const [, key, quoted, token] of value.matchAll(parameters)) {
+      const name = (quoted?.replace(/\\(.)/g, "$1") ?? token).trim();
+      if (key.toLowerCase() === "filename") plain = cleanFilename(name);
+      if (key.toLowerCase() === "filename*") {
+        const encoded = /^UTF-8'[^']*'(.*)$/i.exec(name)?.[1];
+        if (encoded !== undefined) {
+          try { extended = cleanFilename(decodeURIComponent(encoded)); }
+          catch (_) { /* Use the regular filename when the encoding is invalid. */ }
+        }
+      }
     }
-    const quoted = /(?:^|;)\s*filename\s*=\s*"((?:[^"\\]|\\.)*)"/.exec(value);
-    if (quoted) return cleanFilename(quoted[1].replace(/\\(.)/g, "$1"));
-    const plain = /(?:^|;)\s*filename\s*=\s*([^;]*)/.exec(value);
-    return plain ? cleanFilename(plain[1].trim()) : "";
+    return extended || plain;
   }
 
   function responseFilename(url, headers = []) {

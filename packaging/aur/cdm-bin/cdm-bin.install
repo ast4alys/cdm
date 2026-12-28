@@ -1,6 +1,6 @@
 post_install() {
   mkdir -p /usr/share/cdm
-  printf 'pacman\n' > /usr/share/cdm/install-source
+  printf 'aur\n' > /usr/share/cdm/install-source
   chmod 0644 /usr/share/cdm/install-source
 }
 

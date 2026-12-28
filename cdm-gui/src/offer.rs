@@ -18,7 +18,6 @@ pub enum OfferPhase {
 #[derive(Clone, Debug)]
 pub struct OfferModel {
     pub offer: BrowserOffer,
-    pub context_flags: u32,
     pub media_kind: BrowserMediaKind,
     pub media_info: Option<BrowserMediaInfo>,
     pub filename: String,
@@ -40,18 +39,21 @@ pub struct OfferModel {
 impl OfferModel {
     pub fn new(
         offer: BrowserOffer,
-        context_flags: u32,
         media_kind: BrowserMediaKind,
         media_info: Option<BrowserMediaInfo>,
         default_folder: String,
     ) -> Self {
-        let filename = crate::platform::sanitize_suggested_filename(&normalized_filename(
+        let mut filename = crate::platform::sanitize_suggested_filename(&normalized_filename(
             &offer.filename,
             media_kind,
         ));
+        if matches!(media_kind, BrowserMediaKind::None | BrowserMediaKind::Video)
+            && provisional_filename(&filename)
+        {
+            filename.clear();
+        }
         let mut model = Self {
             offer,
-            context_flags,
             media_kind,
             media_info: None,
             filename,
@@ -129,8 +131,29 @@ impl OfferModel {
             .is_some_and(|info| info.offer_version == 3)
     }
 
+    pub fn filename_editable(&self) -> bool {
+        let Some((_, authority_and_path)) = self.offer.url.split_once("://") else {
+            return true;
+        };
+        let authority = authority_and_path
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        !["drive.google.com", "drive.usercontent.google.com"]
+            .iter()
+            .any(|drive_host| host.eq_ignore_ascii_case(drive_host))
+    }
+
     pub fn edit_filename(&mut self, filename: String) {
-        if filename != self.filename {
+        if self.filename_editable() && filename != self.filename {
             self.filename_edited = true;
             self.filename = filename;
         }
@@ -157,11 +180,28 @@ impl OfferModel {
         self.phase == OfferPhase::Review && self.offer.offer_id != 0
     }
 
+    pub fn resolving_filename(&self) -> bool {
+        self.auto_filename() && self.filename.is_empty()
+    }
+
+    pub fn destination_input(&self) -> Result<String, String> {
+        let filename = if self.resolving_filename() {
+            if filename_valid(&self.offer.filename) {
+                &self.offer.filename
+            } else {
+                "download"
+            }
+        } else {
+            &self.filename
+        };
+        join_path(&self.folder, filename)
+    }
+
     pub fn validate(&self) -> Result<String, String> {
         if !is_http_url(&self.offer.url) {
             return Err("The download URL is not valid.".into());
         }
-        join_path(&self.folder, &self.filename)
+        self.destination_input()
     }
 
     pub fn confirm_started(&mut self, outcome: AddOutcome, destination: String) -> bool {
@@ -191,6 +231,13 @@ impl OfferModel {
         true
     }
 
+    pub fn apply_progress_snapshot(&mut self, progress: BrowserProgress) {
+        if progress.download_id == self.download_id {
+            self.rich_progress = None;
+            self.apply_legacy_progress(progress);
+        }
+    }
+
     pub fn apply_legacy_progress(&mut self, progress: BrowserProgress) {
         if progress.download_id != self.download_id {
             return;
@@ -200,13 +247,19 @@ impl OfferModel {
             if let Some(filename) = Path::new(&progress.dest_path)
                 .file_name()
                 .and_then(|name| name.to_str())
+                && (!self.resolving_filename()
+                    || !provisional_filename(filename)
+                    || progress.status.eq_ignore_ascii_case("DONE"))
             {
                 self.filename = filename.to_string();
             }
         }
-        if progress.status.eq_ignore_ascii_case("CANCELED")
-            || (progress.status.eq_ignore_ascii_case("DONE") && !self.is_done())
-        {
+        if self.rich_progress.as_ref().is_some_and(|rich| {
+            use crate::model::Status;
+            rich.bytes_received != progress.bytes_received
+                || rich.total_bytes != progress.total_bytes
+                || Status::parse(&rich.status) != Status::parse(&progress.status)
+        }) {
             self.rich_progress = None;
         }
         self.progress = progress;
@@ -254,36 +307,35 @@ impl OfferModel {
                 || self.progress.status.eq_ignore_ascii_case("FINISHING"))
     }
 
-    pub fn progress_fraction(&self) -> f32 {
+    pub fn progress_fraction(&self) -> Option<f32> {
         if self.is_done() {
-            return 1.0;
+            return Some(1.0);
+        }
+        let received = self.bytes_received();
+        let total = self.total_bytes();
+        if total > 0 {
+            return Some((received as f64 / total as f64).min(1.0) as f32);
         }
         if let Some(progress) = &self.rich_progress
             && progress.progress.is_finite()
-            && progress.progress >= 0.0
+            && progress.progress > 0.0
         {
-            return progress.progress;
-        }
-        let received = self.bytes_received();
-        if self.total_bytes() > 0 {
-            return (received as f64 / self.total_bytes() as f64).min(1.0) as f32;
+            return Some(progress.progress.min(0.99));
         }
         let hinted_total = self.hinted_total_bytes();
         if hinted_total > received {
-            return (received as f64 / hinted_total as f64).min(0.99) as f32;
+            return Some((received as f64 / hinted_total as f64).min(0.99) as f32);
         }
-        // Older daemons can send an ETA based on an estimate while omitting
-        // the progress fraction. Use the same remaining-byte approximation.
+        // Some daemons can estimate remaining time without sending a fraction.
         if let Some(progress) = &self.rich_progress
             && received > 0
             && progress.speed_bps > 0
-            && progress.eta_seconds > 0
-            && progress.eta_seconds != UNKNOWN_ETA
+            && (1..UNKNOWN_ETA).contains(&progress.eta_seconds)
         {
             let remaining = progress.speed_bps as f64 * progress.eta_seconds as f64;
-            return (received as f64 / (received as f64 + remaining)).min(0.99) as f32;
+            return Some((received as f64 / (received as f64 + remaining)).min(0.99) as f32);
         }
-        -1.0
+        None
     }
 
     pub fn bytes_received(&self) -> u64 {
@@ -307,30 +359,29 @@ impl OfferModel {
             .unwrap_or(0)
     }
 
-    pub fn eta_seconds(&self) -> u64 {
-        let eta = self
+    pub fn active_eta_seconds(&self) -> Option<u64> {
+        if crate::model::Status::parse(self.status()) != crate::model::Status::Active
+            || self.is_finishing()
+        {
+            return None;
+        }
+        let received = self.bytes_received();
+        let total = self.total_bytes();
+        let hint = self.hinted_total_bytes();
+        let estimate = self
             .rich_progress
             .as_ref()
             .map_or(UNKNOWN_ETA, |progress| progress.eta_seconds);
-        if eta != UNKNOWN_ETA {
-            return eta;
-        }
-
-        let speed = self.speed_bps();
-        if speed == 0 {
-            return UNKNOWN_ETA;
-        }
-        let total = self.total_bytes();
-        let received = self.bytes_received();
-        if total > 0 {
-            return total.saturating_sub(received).div_ceil(speed);
-        }
-
-        let hinted_total = self.hinted_total_bytes();
-        if hinted_total > received {
-            return (hinted_total - received).div_ceil(speed);
-        }
-        UNKNOWN_ETA
+        crate::model::transfer_eta_seconds(
+            if total == 0 && hint > received {
+                hint
+            } else {
+                total
+            },
+            received,
+            self.speed_bps(),
+            estimate,
+        )
     }
 
     fn hinted_total_bytes(&self) -> u64 {
@@ -353,6 +404,21 @@ impl OfferModel {
             .filter(|error| !error.is_empty())
             .or_else(|| (!self.progress.error.is_empty()).then_some(self.progress.error.as_str()))
     }
+}
+
+fn provisional_filename(filename: &str) -> bool {
+    let filename = filename.trim();
+    let stem = filename
+        .strip_suffix(')')
+        .and_then(|name| name.rsplit_once('('))
+        .filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(filename, |(stem, _)| stem);
+    stem.is_empty()
+        || ["download", "file", "index"]
+            .iter()
+            .any(|generic| stem.eq_ignore_ascii_case(generic))
 }
 
 pub fn filename_valid(filename: &str) -> bool {
@@ -381,7 +447,7 @@ pub fn normalized_filename(filename: &str, kind: BrowserMediaKind) -> String {
 }
 
 pub fn join_path(folder: &str, filename: &str) -> Result<String, String> {
-    if folder.is_empty() {
+    if folder.trim().is_empty() {
         return Err("Choose a destination folder.".into());
     }
     if !filename_valid(filename) {
@@ -421,7 +487,6 @@ mod tests {
                 filename: "master.m3u8".into(),
                 ..BrowserOffer::default()
             },
-            0,
             BrowserMediaKind::Hls,
             None,
             crate::platform::test_download_directory().into(),
@@ -458,7 +523,6 @@ mod tests {
                 filename: "Indian Winter Struggles | HardToonz 1440p.mp4".into(),
                 ..BrowserOffer::default()
             },
-            0,
             BrowserMediaKind::Video,
             None,
             crate::platform::test_download_directory().into(),
@@ -547,7 +611,7 @@ mod tests {
         });
         assert_eq!(model.bytes_received(), 50);
         assert_eq!(model.speed_bps(), 25);
-        assert_eq!(model.eta_seconds(), 2);
+        assert_eq!(model.active_eta_seconds(), None);
         assert!(model.is_done());
         assert_eq!(model.filename, "file.ts");
     }

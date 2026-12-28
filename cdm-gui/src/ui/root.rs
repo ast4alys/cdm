@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -10,18 +10,19 @@ use crate::model::{
     StatusFilter, Tab, TransferControl, default_download_folder,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex,
+    ActiveTheme as _, StyledExt as _, TITLE_BAR_HEIGHT, TitleBar, VirtualListScrollHandle,
+    WindowExt as _, h_flex,
     input::{InputEvent, InputState},
     notification::Notification,
 };
 use gpui_kit::{
-    ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, Render, ScrollStrategy,
-    Subscription, Window, div, prelude::*,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable as _, Render, ScrollStrategy,
+    Subscription, Window, WindowButton, div, prelude::*,
 };
 
 use super::commands::{RowCommand, command_enabled};
 use super::sidebar::SidebarTarget;
-use super::{actions, dialogs, sidebar, statusbar, table, theme_bridge, toolbar};
+use super::{actions, dialogs, sidebar, statusbar, table, theme_bridge, tokens::*, toolbar};
 
 /// Fast poll cadence for listener events; snapshots refresh less often.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -38,9 +39,14 @@ pub struct RootView {
     pub(crate) daemon: Option<DaemonClient>,
     pending_controls: HashMap<u32, PendingControl>,
     storage_refreshing: bool,
+    telemetry: crate::model::telemetry::Telemetry,
     /// Search field state. The component owns editing, IME, selection, and the
     /// clear button; changes are mirrored into the model filter.
     search_input: Entity<InputState>,
+    pub(super) search_expanded: bool,
+    pub(super) drawer_open: bool,
+    pub(super) drawer_trigger: FocusHandle,
+    pub(super) types_open: bool,
     _search_subscription: Subscription,
     pub(crate) dialog_error: Option<String>,
     pub(crate) settings: crate::config::UiSettings,
@@ -48,16 +54,22 @@ pub struct RootView {
     /// with saves so a concurrent edit is rejected instead of overwritten.
     pub(crate) config_version: u64,
     pub(crate) settings_open: bool,
+    pub(super) settings_view: Option<Entity<super::settings::SettingsDialog>>,
+    pub(super) settings_original: Option<crate::config::UiSettings>,
     pub(crate) settings_message: Option<String>,
-    /// Theme saved before the dialog opened, so Cancel restores the live look
-    /// instead of keeping an unsaved preview.
-    pub(crate) saved_theme: String,
     /// Last OS appearance seen by the window observer. `ui.theme = system`
     /// resolves against this value.
     pub(crate) system_is_dark: bool,
     pub(crate) browser_confirm: Option<dialogs::BrowserConfirmState>,
     /// Focus target for the navigable download list.
     pub(crate) list_focus: FocusHandle,
+    pub(super) row_menu_focus: FocusHandle,
+    pub(super) row_cursor: Option<u32>,
+    list_row_height: f32,
+    pub(super) url_drag_over: bool,
+    pub(super) hovered_row: Option<u32>,
+    selection_anchor: Option<u32>,
+    extended_selection: HashSet<u32>,
     /// Scroll position of the virtualized download list, retained across
     /// progress and snapshot notifications.
     pub(crate) list_scroll: VirtualListScrollHandle,
@@ -76,10 +88,11 @@ pub struct RootView {
     pub(crate) update_banner_dismissed: Option<String>,
     /// Whether the first frame has reported window scale and rem metrics.
     window_metrics_logged: bool,
+    tiling_session: bool,
 }
 
 impl RootView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, tiling_session: bool) -> Self {
         let live = !cfg!(test);
         let system_is_dark = theme_bridge::appearance_is_dark(window.appearance());
         let (mut model, mut daemon) = if live {
@@ -97,7 +110,6 @@ impl RootView {
             config_version = version;
         }
         model.default_folder = settings.default_directory.clone();
-        let saved_theme = settings.theme.clone();
         tracing::info!(
             version = env!("CDM_VERSION"),
             daemon_connected = daemon.is_some(),
@@ -106,11 +118,8 @@ impl RootView {
         if daemon.is_none() {
             tracing::warn!("startup could not connect to the daemon; retrying in the background");
         }
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search downloads…")
-                .clean_on_escape()
-        });
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search downloads…"));
         let search_subscription = cx.subscribe_in(
             &search_input,
             window,
@@ -125,25 +134,39 @@ impl RootView {
             daemon,
             pending_controls: HashMap::new(),
             storage_refreshing: false,
+            telemetry: Default::default(),
             search_input,
+            search_expanded: false,
+            drawer_open: false,
+            drawer_trigger: cx.focus_handle(),
+            types_open: false,
             _search_subscription: search_subscription,
             dialog_error: None,
             settings,
             config_version,
             settings_open: false,
+            settings_view: None,
+            settings_original: None,
             settings_message: None,
-            saved_theme,
             system_is_dark,
             browser_confirm: None,
             list_focus: cx.focus_handle(),
+            row_menu_focus: cx.focus_handle(),
+            row_cursor: None,
+            list_row_height: ROW,
+            url_drag_over: false,
+            hovered_row: None,
+            selection_anchor: None,
+            extended_selection: HashSet::new(),
             list_scroll: VirtualListScrollHandle::new(),
             sidebar_focus: cx.focus_handle(),
-            sidebar_target: SidebarTarget::Status(Tab::All),
+            sidebar_target: SidebarTarget::Status(StatusFilter::All),
             delete_confirm_id: None,
             details: None,
             live,
             update_banner_dismissed: None,
             window_metrics_logged: false,
+            tiling_session,
         };
         view.apply_theme(cx);
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -220,10 +243,15 @@ impl RootView {
 
     /// Move keyboard focus into the search field for the Focus Search shortcut.
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        toolbar::focus_search_input(&self.search_input, window, cx);
+        self.search_expanded = true;
+        self.clear_selection();
+        self.search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
     }
 
     pub(crate) fn set_status_filter(&mut self, status: StatusFilter, cx: &mut Context<Self>) {
+        self.model.downloads.filter.set_tab(Tab::All);
         self.model.downloads.filter.set_status(status);
         self.collection_changed(cx);
     }
@@ -237,10 +265,25 @@ impl RootView {
         self.collection_changed(cx);
     }
 
-    /// Reset section refinements without clearing the sidebar tab or search.
-    pub(crate) fn reset_download_filters(&mut self, cx: &mut Context<Self>) {
-        self.model.downloads.filter.reset_refinements();
+    pub(super) fn clear_queue_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.downloads.filter.set_search("");
+        self.model
+            .downloads
+            .filter
+            .set_file_type(FileTypeFilter::AllTypes);
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.collection_changed(cx);
+    }
+
+    pub(super) fn toggle_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer_open = !self.drawer_open;
+        if self.drawer_open {
+            self.sidebar_focus.focus(window, cx);
+        } else {
+            self.drawer_trigger.focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_sort(&mut self, sort: DownloadSort, cx: &mut Context<Self>) {
@@ -251,6 +294,9 @@ impl RootView {
 
     fn collection_changed(&mut self, cx: &mut Context<Self>) {
         self.model.downloads.sync_selection();
+        self.extended_selection.clear();
+        self.selection_anchor = None;
+        self.row_cursor = self.model.downloads.selected_id();
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -271,7 +317,7 @@ impl RootView {
         if filter.status() == StatusFilter::Queued || !filter.matches(&downloads.rows()[0]) {
             let clear_search = !filter.search().is_empty();
             downloads.filter = Default::default();
-            self.sidebar_target = SidebarTarget::Status(Tab::All);
+            self.sidebar_target = SidebarTarget::Status(StatusFilter::All);
             if clear_search {
                 self.search_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -294,7 +340,39 @@ impl RootView {
     }
 
     fn on_escape(&mut self, _: &actions::Escape, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_overlay(window, cx);
+        let client_width = f32::from(window.viewport_size().width);
+        let compact = client_width
+            - if client_width >= DRAWER_AT {
+                SIDEBAR
+            } else {
+                0.
+            }
+            < COMPACT_AT;
+        if window.has_active_dialog(cx) {
+            self.dismiss_overlay(window, cx);
+        } else if self.drawer_open && client_width < DRAWER_AT {
+            self.toggle_drawer(window, cx);
+        } else if self.settings_open {
+            self.cancel_settings(window, cx);
+        } else if compact && self.search_expanded {
+            self.search_expanded = false;
+            self.list_focus.focus(window, cx);
+            cx.notify();
+        } else if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            && !self.model.downloads.filter.search().is_empty()
+        {
+            self.model.downloads.filter.set_search("");
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.collection_changed(cx);
+        } else {
+            self.clear_selection();
+            cx.notify();
+        }
     }
 
     /// Toggle the selected row between pause and resume. Which command applies
@@ -305,7 +383,11 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.model.selected_row().cloned() else {
+        let Some(row) = self
+            .focused_row_id()
+            .and_then(|id| self.model.downloads.row(id))
+            .cloned()
+        else {
             return;
         };
         let command = if command_enabled(Some(&row), RowCommand::Pause) {
@@ -332,19 +414,18 @@ impl RootView {
 
     /// Every sidebar destination in keyboard order.
     fn sidebar_targets(&self) -> Vec<SidebarTarget> {
-        vec![
-            SidebarTarget::Status(Tab::All),
-            SidebarTarget::Status(Tab::Downloading),
-            SidebarTarget::Status(Tab::Completed),
-            SidebarTarget::Settings,
-        ]
+        sidebar::STATUSES
+            .into_iter()
+            .map(SidebarTarget::Status)
+            .chain(std::iter::once(SidebarTarget::Settings))
+            .collect()
     }
 
     /// Keep the keyboard cursor valid.
     fn normalize_sidebar_target(&mut self) {
         let targets = self.sidebar_targets();
         if !targets.contains(&self.sidebar_target) {
-            self.sidebar_target = SidebarTarget::Status(Tab::All);
+            self.sidebar_target = SidebarTarget::Status(StatusFilter::All);
         }
     }
 
@@ -357,8 +438,18 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_target = target;
+        let drawer = self.drawer_open && f32::from(window.viewport_size().width) < DRAWER_AT;
+        if drawer {
+            self.toggle_drawer(window, cx);
+        }
         match target {
-            SidebarTarget::Status(tab) => self.model.downloads.filter.set_tab(tab),
+            SidebarTarget::Status(status) => {
+                if self.settings_open {
+                    self.leave_settings(status, window, cx);
+                    return;
+                }
+                self.set_status_filter(status, cx);
+            }
             SidebarTarget::Settings => {
                 self.sidebar_focus.focus(window, cx);
                 self.open_settings(window, cx);
@@ -366,85 +457,165 @@ impl RootView {
             }
         }
         self.model.downloads.sync_selection();
-        self.sidebar_focus.focus(window, cx);
+        if !drawer {
+            self.sidebar_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
-    /// Select `row_id` and hand keyboard focus to the list, so arrows continue
-    /// from the clicked row.
+    fn clear_selection(&mut self) {
+        self.model.downloads.select(None);
+        self.extended_selection.clear();
+        self.selection_anchor = None;
+    }
+
+    pub(super) fn focused_row_id(&self) -> Option<u32> {
+        self.row_cursor.or(self.model.downloads.selected_id())
+    }
+
+    pub(super) fn is_row_selected(&self, id: u32) -> bool {
+        self.model.downloads.selected_id() == Some(id) || self.extended_selection.contains(&id)
+    }
+
+    pub(super) fn selected_ids(&self) -> Vec<u32> {
+        self.model
+            .visible_downloads()
+            .into_iter()
+            .filter(|row| self.is_row_selected(row.id))
+            .map(|row| row.id)
+            .collect()
+    }
+
     pub(crate) fn select_row(&mut self, row_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_selection();
+        self.row_cursor = Some(row_id);
+        self.selection_anchor = Some(row_id);
         self.model.downloads.select(Some(row_id));
         self.list_focus.focus(window, cx);
         cx.notify();
     }
 
-    /// Select the visible row at `index`, clamped to the current result set,
-    /// and keep it in view. `usize::MAX` selects the last row.
+    pub(super) fn toggle_row_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .focused_row_id()
+            .or_else(|| self.model.visible_downloads().first().map(|row| row.id))
+        else {
+            return;
+        };
+        self.row_cursor = Some(id);
+        if self.is_row_selected(id) {
+            self.extended_selection.remove(&id);
+            if self.model.downloads.selected_id() == Some(id) {
+                self.model.downloads.select(None);
+            }
+        } else {
+            self.extended_selection.insert(id);
+        }
+        self.selection_anchor = Some(id);
+        self.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn extend_selection_to(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = self
+            .selection_anchor
+            .or(self.focused_row_id())
+            .unwrap_or(id);
+        let ids: Vec<_> = self
+            .model
+            .visible_downloads()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let Some(end) = ids.iter().position(|&value| value == id) else {
+            return;
+        };
+        let start = ids.iter().position(|&value| value == anchor).unwrap_or(end);
+        self.model.downloads.select(None);
+        self.extended_selection = ids[start.min(end)..=start.max(end)]
+            .iter()
+            .copied()
+            .collect();
+        self.selection_anchor = Some(ids[start]);
+        self.select_list_index(end, window, cx);
+    }
+
     pub(crate) fn select_list_index(
         &mut self,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = {
-            let rows = self.model.visible_downloads();
-            if rows.is_empty() {
-                None
-            } else {
-                let index = index.min(rows.len() - 1);
-                Some((index, rows[index].id))
-            }
-        };
-        match target {
-            Some((index, id)) => {
-                self.model.downloads.select(Some(id));
-                self.list_scroll
-                    .scroll_to_item(index, ScrollStrategy::Nearest);
-            }
-            None => self.model.downloads.select(None),
+        let rows = self.model.visible_downloads();
+        let index = index.min(rows.len().saturating_sub(1));
+        self.row_cursor = rows.get(index).map(|row| row.id);
+        if self.row_cursor.is_some() {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
         }
         self.list_focus.focus(window, cx);
         cx.notify();
     }
 
-    /// Move the selection by `delta` visible rows. With no selection, Down
-    /// starts at the first row and Up starts at the last one.
-    pub(crate) fn step_list(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let target = {
-            let rows = self.model.visible_downloads();
-            if rows.is_empty() {
-                None
-            } else {
-                let current = self
-                    .model
-                    .downloads
-                    .selected_id()
-                    .and_then(|id| rows.iter().position(|row| row.id == id));
-                let index = match current {
-                    Some(index) => (index as isize + delta).clamp(0, rows.len() as isize - 1),
-                    None if delta < 0 => rows.len() as isize - 1,
-                    None => 0,
-                } as usize;
-                Some((index, rows[index].id))
-            }
-        };
-        match target {
-            Some((index, id)) => {
-                self.model.downloads.select(Some(id));
-                self.list_scroll
-                    .scroll_to_item(index, ScrollStrategy::Nearest);
-            }
-            None => self.model.downloads.select(None),
+    fn stepped_index(&self, delta: isize) -> Option<usize> {
+        let rows = self.model.visible_downloads();
+        if rows.is_empty() {
+            return None;
         }
-        self.list_focus.focus(window, cx);
-        cx.notify();
+        let current = self
+            .focused_row_id()
+            .and_then(|id| rows.iter().position(|row| row.id == id));
+        Some(match current {
+            Some(index) => index.saturating_add_signed(delta).min(rows.len() - 1),
+            None if delta < 0 => rows.len() - 1,
+            None => 0,
+        })
+    }
+
+    pub(crate) fn step_list(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.stepped_index(delta) {
+            self.select_list_index(index, window, cx);
+        }
+    }
+
+    pub(super) fn extend_list(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self
+            .stepped_index(delta)
+            .and_then(|index| self.model.visible_downloads().get(index).map(|row| row.id));
+        if let Some(id) = id {
+            self.extend_selection_to(id, window, cx);
+        }
+    }
+
+    pub(super) fn open_focused_row_menu(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focused_row_id().is_some() {
+            self.row_menu_focus.dispatch_action(
+                &gpui_kit::component::menu::ShowContextMenu,
+                window,
+                cx,
+            );
+        }
     }
 
     /// Enter/double-click behavior: open a completed download, otherwise show
     /// its request details. The preview/test model never launches a desktop
     /// opener.
     pub(crate) fn activate_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.model.selected_row().cloned() else {
+        let Some(row) = self
+            .focused_row_id()
+            .and_then(|id| self.model.downloads.row(id))
+            .cloned()
+        else {
             return;
         };
         if row.status.is_done() {
@@ -452,6 +623,7 @@ impl RootView {
                 crate::platform::open_path(&row.dest_path);
             }
         } else {
+            self.model.downloads.select(Some(row.id));
             self.show_details(row.id, window, cx);
         }
         cx.notify();
@@ -540,12 +712,34 @@ impl RootView {
         }
     }
 
+    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+        let response = self.daemon.as_mut().map(DaemonClient::update_apply);
+        if let Some(status) = self.model.update.as_mut() {
+            status.progress = 0;
+            let error = match response {
+                Some(Ok(value)) if value["ok"].as_bool() == Some(true) => None,
+                Some(Ok(value)) => Some(
+                    value["error"]
+                        .as_str()
+                        .unwrap_or("The daemon could not start the update.")
+                        .to_string(),
+                ),
+                Some(Err(error)) => Some(error.to_string()),
+                None => Some("Reconnect to the daemon and try again.".into()),
+            };
+            status.phase = if error.is_some() {
+                "failed"
+            } else {
+                "checking"
+            }
+            .into();
+            status.error = error.unwrap_or_default();
+        }
+        cx.notify();
+    }
+
     /// Ask the daemon to run an update check. The GUI never touches the
     /// network itself; the daemon owns policy and the manifest fetch.
-    ///
-    /// Settings → Updates shows the result inline while the dialog is open.
-    /// A check started from the banner reports through a transient
-    /// notification instead, so the result is never silent in the main window.
     pub(crate) fn check_for_updates(
         &mut self,
         force: bool,
@@ -557,8 +751,16 @@ impl RootView {
             .as_mut()
             .map(|daemon| daemon.update_check(force));
         let (message, failed) = match result {
+            Some(Ok(value)) if value["ok"].as_bool() == Some(false) => (
+                value["error"]
+                    .as_str()
+                    .unwrap_or("The daemon could not check for updates.")
+                    .to_string(),
+                true,
+            ),
             Some(Ok(value)) => {
                 self.adopt_update_status(&value);
+                self.update_banner_dismissed = None;
                 let message = self
                     .model
                     .update
@@ -615,11 +817,33 @@ impl RootView {
                     if scheduled && this.daemon.is_none() {
                         this.try_connect(cx);
                     }
+                    let position = this.queue_position();
                     let (repaint, refresh) = this.pump_events(cx);
                     if scheduled || refresh {
                         this.refresh_snapshot();
                     }
+                    if scheduled
+                        && this
+                            .model
+                            .update
+                            .as_ref()
+                            .is_some_and(|status| status.installing())
+                    {
+                        this.refresh_update_status();
+                    }
+                    if this
+                        .model
+                        .update
+                        .as_ref()
+                        .is_some_and(|status| status.phase == "restarting")
+                    {
+                        cx.quit();
+                        return;
+                    }
                     this.reconcile_controls();
+                    if scheduled || repaint || refresh {
+                        this.restore_queue_position(position);
+                    }
                     if scheduled || repaint || refresh {
                         cx.notify();
                     }
@@ -630,6 +854,42 @@ impl RootView {
             }
         })
         .detach();
+    }
+
+    pub(super) fn queue_position(&self) -> (Option<(usize, u32)>, Option<usize>) {
+        let offset = f32::from(-self.list_scroll.offset().y).max(0.);
+        let index = (offset / self.list_row_height) as usize;
+        let rows = self.model.visible_downloads();
+        (
+            rows.get(index).map(|row| (index, row.id)),
+            self.focused_row_id()
+                .and_then(|id| rows.iter().position(|row| row.id == id)),
+        )
+    }
+
+    pub(super) fn restore_queue_position(
+        &mut self,
+        (anchor, focus): (Option<(usize, u32)>, Option<usize>),
+    ) {
+        let rows = self.model.visible_downloads();
+        if let Some((old_index, id)) = anchor
+            && let Some(index) = rows.iter().position(|row| row.id == id)
+            && old_index != index
+        {
+            let mut offset = self.list_scroll.offset();
+            offset.y -= gpui_kit::px((index as f32 - old_index as f32) * self.list_row_height);
+            self.list_scroll.set_offset(offset);
+        }
+        if let Some(id) = self.row_cursor
+            && !rows.iter().any(|row| row.id == id)
+        {
+            self.row_cursor = focus.and_then(|index| {
+                rows.get(index.min(rows.len().saturating_sub(1)))
+                    .map(|row| row.id)
+            });
+        }
+        self.extended_selection
+            .retain(|id| rows.iter().any(|row| row.id == *id));
     }
 
     pub(super) fn refresh_storage(&mut self, cx: &mut Context<Self>) {
@@ -703,29 +963,49 @@ impl RootView {
 
         let mut repaint = false;
         let mut refresh = false;
+        let now = Instant::now();
         for event in events {
+            if let DaemonEvent::Progress(progress) = event {
+                repaint |= self
+                    .telemetry
+                    .receive(&mut self.model.downloads, progress, now);
+                continue;
+            }
             repaint = true;
             match event {
                 DaemonEvent::Connected => {
                     self.model.connected = true;
                     refresh = true;
                 }
-                DaemonEvent::Disconnected => self.model.connected = false,
+                DaemonEvent::Disconnected => {
+                    self.model.connected = false;
+                    self.telemetry.clear();
+                }
                 DaemonEvent::Status {
                     id,
                     status,
                     progress,
                 } => {
-                    self.model
-                        .downloads
-                        .apply_status_update(id, status.as_deref(), progress);
+                    if self.model.downloads.row(id).is_some_and(|row| row.has_v2) {
+                        if let Some(status) = status.as_deref().filter(|status| !status.is_empty())
+                        {
+                            let status = Status::parse(status);
+                            if status != Status::Active {
+                                self.telemetry.remove(id);
+                            }
+                            self.model.downloads.apply_optimistic(id, status);
+                        }
+                    } else {
+                        self.model
+                            .downloads
+                            .apply_status_update(id, status.as_deref(), progress);
+                    }
                     refresh |= id == 0;
                 }
-                DaemonEvent::Progress(progress) => {
-                    self.model.downloads.apply_progress_v2(&progress);
-                }
+                DaemonEvent::Progress(_) => unreachable!("handled before immediate events"),
                 DaemonEvent::HistoryChanged => refresh = true,
                 DaemonEvent::Removed(id) => {
+                    self.telemetry.remove(id);
                     self.model.downloads.remove_row(id);
                 }
                 DaemonEvent::CategoriesChanged => {
@@ -757,6 +1037,7 @@ impl RootView {
                 DaemonEvent::QueuesChanged => {}
             }
         }
+        repaint |= self.telemetry.flush(&mut self.model.downloads, now);
         self.model.downloads.sync_selection();
         (repaint, refresh)
     }
@@ -895,9 +1176,7 @@ impl RootView {
     /// that reaches the window root first.
     pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
-            if self.settings_open {
-                self.close_settings(cx);
-            } else if self.browser_confirm.is_some() {
+            if self.browser_confirm.is_some() {
                 self.close_browser_confirm(cx);
             } else if self
                 .model
@@ -936,57 +1215,62 @@ impl RootView {
     }
 
     /// Open the platform folder picker and hand the chosen path to `on_pick`.
-    fn pick_folder(
+    pub(super) fn pick_folder(
         &mut self,
         prompt: &'static str,
+        focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, String) + 'static,
     ) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
         let view = cx.entity();
-        window
-            .spawn(cx, async move |cx| {
-                let Ok(Ok(Some(paths))) = receiver.await else {
-                    return;
-                };
-                let Some(path) = paths
-                    .into_iter()
-                    .next()
-                    .and_then(|path| path.to_str().map(str::to_string))
-                else {
-                    return;
-                };
+        super::forms::pick_folder(prompt, focus, window, cx, move |path, _, cx| {
+            if let Some(path) = path {
                 view.update(cx, |this, cx| {
                     on_pick(this, path);
                     cx.notify();
                 });
-            })
-            .detach();
-    }
-
-    /// Pick the Add-download destination folder.
-    pub(crate) fn pick_add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder("Choose download folder", window, cx, |this, path| {
-            let add = &mut this.model.downloads.dialogs.add;
-            add.folder = path;
-            add.folder_explicit = true;
+            }
         });
     }
 
-    /// Pick the default download directory in Settings.
-    pub(crate) fn pick_settings_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick_add_folder(
+        &mut self,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick_folder("Choose download folder", focus, window, cx, |this, path| {
+            if this
+                .model
+                .downloads
+                .dialogs
+                .is_open(crate::model::Dialog::AddDownload)
+            {
+                let add = &mut this.model.downloads.dialogs.add;
+                add.folder = path;
+                add.folder_explicit = true;
+            } else if let Some(offer) = &mut this.browser_confirm {
+                offer.folder = path;
+            }
+        });
+    }
+
+    pub(crate) fn pick_settings_directory(
+        &mut self,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pick_folder(
             "Choose default download directory",
+            focus,
             window,
             cx,
             |this, path| {
-                this.settings.default_directory = path;
+                if this.settings_open {
+                    this.settings.default_directory = path;
+                }
             },
         );
     }
@@ -1037,6 +1321,37 @@ fn connect_live() -> (AppModel, Option<DaemonClient>) {
     }
 }
 
+fn main_title_bar(window: &Window, cx: &gpui_kit::App) -> TitleBar {
+    use gpui_kit::assets::IconName;
+
+    // GNOME's button layout can omit minimize and maximize. Fill in supported
+    // controls that GPUI Kit's title bar leaves out of the desktop layout.
+    let missing = crate::platform::missing_client_window_buttons(window, cx);
+    let maximized = window.is_maximized();
+    let buttons = missing.into_iter().map(|button| {
+        let (label, icon) = match button {
+            WindowButton::Minimize => ("Minimize", IconName::WindowMinimize),
+            WindowButton::Maximize if maximized => ("Restore", IconName::WindowRestore),
+            WindowButton::Maximize => ("Maximize", IconName::WindowMaximize),
+            WindowButton::Close => ("Close", IconName::WindowClose),
+        };
+        super::components::icon_target(button.id(), icon, label, true).on_click(
+            move |_, window, _| match button {
+                WindowButton::Minimize => window.minimize_window(),
+                WindowButton::Maximize => window.zoom_window(),
+                WindowButton::Close => window.remove_window(),
+            },
+        )
+    });
+    TitleBar::new().child(
+        h_flex()
+            .size_full()
+            .justify_between()
+            .child(Text::Action.style(div()).child("CDM"))
+            .child(h_flex().children(buttons)),
+    )
+}
+
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // GPUI Kit's Root applies the theme's base font as the window rem
@@ -1050,10 +1365,19 @@ impl Render for RootView {
                 "window metrics"
             );
         }
+        let client_width = f32::from(window.viewport_size().width);
+        let has_sidebar = client_width >= DRAWER_AT;
+        let main_width = if has_sidebar {
+            client_width - SIDEBAR
+        } else {
+            client_width
+        };
+        self.list_row_height = table::row_height(main_width);
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let font_family = cx.theme().font_family.clone();
         let font_size = cx.theme().font_size;
+        let draws_title_bar = crate::platform::draws_main_titlebar(window, self.tiling_session);
         div()
             .relative()
             .size_full()
@@ -1075,6 +1399,9 @@ impl Render for RootView {
             .on_action(cx.listener(Self::on_sidebar_activate))
             .on_action(cx.listener(Self::on_toggle_pause))
             .on_action(cx.listener(Self::on_delete_selected))
+            .when(draws_title_bar, |shell| {
+                shell.child(main_title_bar(window, cx))
+            })
             .child(
                 h_flex()
                     .id("workspace")
@@ -1082,35 +1409,64 @@ impl Render for RootView {
                     .flex_1()
                     .min_h_0()
                     .debug_selector(|| "workspace".to_string())
-                    .child(sidebar::sidebar(
-                        &self.model,
-                        &self.sidebar_focus,
-                        self.sidebar_target,
-                        window,
-                        cx,
-                    ))
+                    .when(has_sidebar, |workspace| {
+                        workspace.child(sidebar::sidebar(self, false, window, cx))
+                    })
                     .child(
                         div()
                             .v_flex()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(toolbar::topbar(self, &self.search_input, cx))
-                            .children(super::update::update_banner(
-                                &self.model,
-                                self.update_banner_dismissed.as_deref(),
-                                cx,
-                            ))
-                            .child(toolbar::section_header(&self.model, cx))
-                            .child(table::download_list(
-                                &self.model,
-                                &self.list_focus,
-                                &self.list_scroll,
-                                window,
-                                cx,
-                            )),
+                            .children(self.settings_view.clone())
+                            .when(self.settings_view.is_none(), |pane| {
+                                pane.child(toolbar::topbar(
+                                    self,
+                                    &self.search_input,
+                                    main_width,
+                                    client_width,
+                                    cx,
+                                ))
+                                .children(super::update::update_banner(
+                                    &self.model,
+                                    self.update_banner_dismissed.as_deref(),
+                                    cx,
+                                ))
+                                .child(table::download_list(
+                                    &self.model,
+                                    &self.list_focus,
+                                    &self.list_scroll,
+                                    main_width,
+                                    self.url_drag_over && cx.has_active_drag(),
+                                    cx,
+                                ))
+                            }),
                     ),
             )
-            .child(statusbar::status_bar(&self.model, cx))
+            .child(statusbar::status_bar(&self.model, client_width, cx))
+            .when(!has_sidebar && self.drawer_open, |shell| {
+                shell.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(draws_title_bar, |drawer| drawer.top(TITLE_BAR_HEIGHT))
+                        .flex()
+                        .child(
+                            div()
+                                .id("navigation-scrim")
+                                .absolute()
+                                .inset_0()
+                                .bg(cx.theme().overlay)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_drawer(window, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .child(sidebar::sidebar(self, true, window, cx)),
+                        ),
+                )
+            })
     }
 }

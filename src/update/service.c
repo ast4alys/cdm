@@ -4,9 +4,16 @@
 #include "service.h"
 
 #include "../platform/thread.h"
+#include "../platform/file_io.h"
+#include "../platform/paths.h"
+#include "../platform/spawn.h"
+#include "../platform/update.h"
+#include "apply.h"
+#include "helper.h"
 #include "../vendor/cJSON.h"
 #include "checker.h"
 #include "manifest.h"
+#include "signature.h"
 #include "version.h"
 
 #include <stdio.h>
@@ -66,7 +73,7 @@ const char *const *cdm_update_platform_formats(const char *os) {
   static const char *const linux_formats[] = {"appimage", "tarball", "zip",
                                               NULL};
   static const char *const macos_formats[] = {"zip", "dmg", NULL};
-  static const char *const windows_formats[] = {"zip", "msi", NULL};
+  static const char *const windows_formats[] = {"setup", NULL};
   static const char *const any_format[] = {NULL};
   if (!os)
     return any_format;
@@ -119,11 +126,48 @@ static void fill_install_source(CdmUpdateResult *result) {
   result->managed = cdm_install_source_is_managed(result->install_source);
 }
 
+static const char *install_format(CdmInstallSource source) {
+#ifdef _WIN32
+  return source == CDM_INSTALL_SOURCE_MSI ? "setup" : NULL;
+#else
+  if (source == CDM_INSTALL_SOURCE_APPIMAGE)
+    return "appimage";
+  if (source == CDM_INSTALL_SOURCE_PORTABLE)
+    return "tarball";
+  return NULL;
+#endif
+}
+
+static void feed_urls(const DownloadManagerConfig *config, char *primary,
+                      char *fallback) {
+  fallback[0] = '\0';
+  if (config->update_base_url[0]) {
+    copy_text(primary, CDM_UPDATE_URL_MAX, config->update_base_url);
+    return;
+  }
+  cdm_update_default_url(config->update_channel, fallback, CDM_UPDATE_URL_MAX);
+  cdm_update_platform_url(config->update_channel, cdm_update_platform_name(),
+                         cdm_update_arch_name(), primary, CDM_UPDATE_URL_MAX);
+}
+
+static bool state_matches_feed(const DownloadManagerConfig *config,
+                               const CdmUpdateState *state) {
+  char primary[CDM_UPDATE_URL_MAX], fallback[CDM_UPDATE_URL_MAX];
+  feed_urls(config, primary, fallback);
+  return state->feed_url[0] &&
+         (strcmp(primary, state->feed_url) == 0 ||
+          strcmp(fallback, state->feed_url) == 0);
+}
+
 static void fill_from_state(const DownloadManagerConfig *config,
                             const char *current_version,
                             const CdmUpdateState *state,
                             CdmUpdateResult *result) {
   result->last_check = state->last_check;
+  if (!state_matches_feed(config, state)) {
+    result->decision = CDM_UPDATE_UP_TO_DATE;
+    return;
+  }
   result->latest_rollout = state->latest_rollout;
   result->kill_switch = state->latest_kill_switch;
   copy_text(result->latest_version, sizeof(result->latest_version),
@@ -157,6 +201,18 @@ static void fill_from_state(const DownloadManagerConfig *config,
   };
   result->decision = cdm_update_decide(&policy);
   result->available = result->decision == CDM_UPDATE_UPDATE;
+  const char *format = install_format(result->install_source);
+  result->can_apply = result->available && format &&
+                      strcmp(format, state->latest_asset_format) == 0 &&
+                      state->latest_asset_signature[0];
+#ifndef _WIN32
+  if (result->can_apply && result->install_source == CDM_INSTALL_SOURCE_APPIMAGE)
+    result->can_apply = getenv("APPIMAGE") && getenv("APPIMAGE")[0];
+  if (result->can_apply && result->install_source == CDM_INSTALL_SOURCE_PORTABLE) {
+    char root[CDM_UPDATE_APPLY_PATH_MAX];
+    result->can_apply = cdm_update_install_root(root, sizeof(root));
+  }
+#endif
 }
 
 void cdm_update_status_snapshot(const DownloadManagerConfig *config,
@@ -177,13 +233,14 @@ void cdm_update_status_snapshot(const DownloadManagerConfig *config,
   (void)cdm_update_state_load(NULL, &state);
   (void)cdm_update_state_ensure_salt(&state);
   fill_from_state(config, current_version, &state, result);
+  result->ok = true;
 
   if (!cdm_update_mode_online(config->update_mode)) {
     result->decision = CDM_UPDATE_DISABLED;
     result->available = false;
     copy_text(result->message, sizeof(result->message),
               cdm_update_decision_message(result->decision));
-  } else if (!state.latest_version[0]) {
+  } else if (!result->latest_version[0]) {
     result->decision = CDM_UPDATE_UP_TO_DATE;
     result->available = false;
     copy_text(result->message, sizeof(result->message),
@@ -192,6 +249,18 @@ void cdm_update_status_snapshot(const DownloadManagerConfig *config,
     copy_text(result->message, sizeof(result->message),
               cdm_update_decision_message(result->decision));
   }
+#ifdef _WIN32
+  if (result->available) {
+    char status[1024];
+    cdm_path_state_file("update-error", status, sizeof(status));
+    char *saved_error = file_read_bounded(status, sizeof(result->error) - 1);
+    if (saved_error) {
+      copy_text(result->phase, sizeof(result->phase), "failed");
+      copy_text(result->error, sizeof(result->error), saved_error);
+      free(saved_error);
+    }
+  }
+#endif
 }
 
 static void fill_decision_message(CdmUpdateResult *result) {
@@ -234,10 +303,14 @@ static bool check_run_locked(const DownloadManagerConfig *config,
     return true;
   }
 
+  const char *source = cdm_install_source_name(result->install_source);
+  bool cache_matches = state_matches_feed(config, &state) &&
+                       strcmp(source, state.asset_source) == 0;
   int64_t now = (int64_t)time(NULL);
-  if (!force && !cdm_update_should_check(
-                    config->update_mode, config->update_check_interval_hours,
-                    state.install_salt, now, state.last_check)) {
+  if (!force && (!state.feed_url[0] || cache_matches) &&
+      !cdm_update_should_check(config->update_mode,
+                               config->update_check_interval_hours,
+                               state.install_salt, now, state.last_check)) {
     fill_from_state(config, current_version, &state, result);
     result->ok = true;
     result->decision = CDM_UPDATE_INTERVAL_PENDING;
@@ -245,11 +318,9 @@ static bool check_run_locked(const DownloadManagerConfig *config,
     return true;
   }
 
-  char url[CDM_UPDATE_URL_MAX];
-  if (config->update_base_url[0])
-    copy_text(url, sizeof(url), config->update_base_url);
-  else
-    cdm_update_default_url(config->update_channel, url, sizeof(url));
+  char primary[CDM_UPDATE_URL_MAX], fallback[CDM_UPDATE_URL_MAX];
+  feed_urls(config, primary, fallback);
+  const char *url = primary;
 
   char user_agent[256];
   snprintf(user_agent, sizeof(user_agent), "cdm/%s (%s; %s; %s)",
@@ -266,31 +337,35 @@ static bool check_run_locked(const DownloadManagerConfig *config,
   char etag[CDM_UPDATE_ETAG_MAX] = {0};
   char error[256] = {0};
   result->checked = true;
+  const char *validator = !force && cache_matches && strcmp(url, state.feed_url) == 0 &&
+                                  state.latest_version[0] ? state.etag : NULL;
   CdmUpdateFetchResult fetched =
-      cdm_update_fetch(url, state.etag, user_agent, config, body,
+      cdm_update_fetch(url, validator, user_agent, config, body,
                        CDM_UPDATE_MANIFEST_MAX_BYTES + 1, &body_size, etag,
                        sizeof(etag), error, sizeof(error));
+  if (fetched == CDM_UPDATE_FETCH_NOT_FOUND && fallback[0]) {
+    url = fallback;
+    validator = !force && cache_matches && strcmp(url, state.feed_url) == 0 &&
+                          state.latest_version[0] ? state.etag : NULL;
+    fetched = cdm_update_fetch(url, validator, user_agent, config, body,
+                               CDM_UPDATE_MANIFEST_MAX_BYTES + 1, &body_size,
+                               etag, sizeof(etag), error, sizeof(error));
+  }
 
   state.last_check = now;
-  (void)cdm_update_state_ensure_salt(&state);
-  if (fetched == CDM_UPDATE_FETCH_OK ||
-      fetched == CDM_UPDATE_FETCH_NOT_MODIFIED) {
-    copy_text(state.etag, sizeof(state.etag), etag);
-    copy_text(state.channel, sizeof(state.channel), config->update_channel);
-  }
-  (void)cdm_update_state_save(NULL, &state);
   result->last_check = now;
 
-  if (fetched == CDM_UPDATE_FETCH_ERROR ||
-      fetched == CDM_UPDATE_FETCH_TOO_LARGE ||
-      fetched == CDM_UPDATE_FETCH_INSECURE) {
+  if (fetched != CDM_UPDATE_FETCH_OK &&
+      (fetched != CDM_UPDATE_FETCH_NOT_MODIFIED || !validator || !validator[0])) {
     copy_text(result->error, sizeof(result->error),
-              error[0] ? error : "unknown error");
+              error[0] ? error : "unexpected update feed response");
+    (void)cdm_update_state_save(NULL, &state);
     free(body);
     return false;
   }
 
   if (fetched == CDM_UPDATE_FETCH_NOT_MODIFIED) {
+    (void)cdm_update_state_save(NULL, &state);
     result->not_modified = true;
     fill_from_state(config, current_version, &state, result);
     result->ok = true;
@@ -306,32 +381,41 @@ static bool check_run_locked(const DownloadManagerConfig *config,
     return true;
   }
 
-  CdmUpdateManifest manifest;
-  if (!cdm_update_manifest_parse(body, body_size, &manifest, error,
-                                 sizeof(error))) {
-    copy_text(result->error, sizeof(result->error), error);
+  CdmUpdateManifest *manifest = malloc(sizeof(*manifest));
+  if (!manifest || !cdm_update_fetch_signature(url, user_agent, config, body,
+                                               body_size, error, sizeof(error)) ||
+      !cdm_update_manifest_parse(body, body_size, manifest, error, sizeof(error))) {
+    copy_text(result->error, sizeof(result->error),
+              manifest ? error : "out of memory");
+    (void)cdm_update_state_save(NULL, &state);
+    free(manifest);
     free(body);
     return false;
   }
   free(body);
+  copy_text(state.feed_url, sizeof(state.feed_url), url);
+  copy_text(state.asset_source, sizeof(state.asset_source), source);
+  copy_text(state.etag, sizeof(state.etag), etag);
 
   copy_text(state.latest_version, sizeof(state.latest_version),
-            manifest.version);
-  copy_text(state.channel, sizeof(state.channel), manifest.channel);
+            manifest->version);
+  copy_text(state.channel, sizeof(state.channel), manifest->channel);
   copy_text(state.latest_notes_url, sizeof(state.latest_notes_url),
-            manifest.notes_url);
+            manifest->notes_url);
   copy_text(state.latest_min_supported, sizeof(state.latest_min_supported),
-            manifest.min_supported);
-  state.latest_rollout = manifest.rollout;
-  state.latest_kill_switch = manifest.kill_switch;
+            manifest->min_supported);
+  state.latest_rollout = manifest->rollout;
+  state.latest_kill_switch = manifest->kill_switch;
   state.latest_asset_url[0] = '\0';
   state.latest_asset_format[0] = '\0';
   state.latest_asset_sha256[0] = '\0';
   state.latest_asset_signature[0] = '\0';
   state.latest_asset_size = 0;
+  const char *format = install_format(result->install_source);
+  const char *const install_formats[] = {format, NULL};
   const CdmUpdateAsset *asset = cdm_update_manifest_select_asset(
-      &manifest, cdm_update_platform_name(), cdm_update_arch_name(),
-      cdm_update_platform_formats(cdm_update_platform_name()));
+      manifest, cdm_update_platform_name(), cdm_update_arch_name(),
+      format ? install_formats : cdm_update_platform_formats(cdm_update_platform_name()));
   if (asset) {
     copy_text(state.latest_asset_url, sizeof(state.latest_asset_url),
               asset->url);
@@ -344,42 +428,25 @@ static bool check_run_locked(const DownloadManagerConfig *config,
     state.latest_asset_size = asset->size;
   }
   /* A download belongs to one release; a newer manifest invalidates it. */
-  if (strcmp(state.downloaded_version, manifest.version) != 0) {
+  if (strcmp(state.downloaded_version, manifest->version) != 0) {
     state.downloaded_version[0] = '\0';
     state.downloaded_path[0] = '\0';
   }
 
-  CdmUpdatePolicy policy = {
-      .mode = config->update_mode,
-      .channel = config->update_channel,
-      .manifest_channel = manifest.channel,
-      .check_interval_hours = config->update_check_interval_hours,
-      .pinned_version = config->update_pinned_version,
-      .current_version = current_version,
-      .latest_version = manifest.version,
-      .min_supported = manifest.min_supported,
-      .skipped_version = state.skipped_version,
-      .rollout = manifest.rollout,
-      .kill_switch = manifest.kill_switch,
-      .install_salt = state.install_salt,
-  };
-  result->decision = cdm_update_decide(&policy);
-  result->available = result->decision == CDM_UPDATE_UPDATE;
-  result->latest_rollout = manifest.rollout;
-  result->kill_switch = manifest.kill_switch;
-  copy_text(result->latest_version, sizeof(result->latest_version),
-            manifest.version);
-  copy_text(result->notes_url, sizeof(result->notes_url), manifest.notes_url);
-  copy_text(result->asset_url, sizeof(result->asset_url),
-            asset ? asset->url : "");
+  fill_from_state(config, current_version, &state, result);
+  free(manifest);
 
   if (result->decision == CDM_UPDATE_UPDATE &&
-      strcmp(state.notified_version, manifest.version) != 0) {
+      strcmp(state.notified_version, state.latest_version) != 0) {
     copy_text(state.notified_version, sizeof(state.notified_version),
-              manifest.version);
+              state.latest_version);
     result->notify = true;
   }
-  (void)cdm_update_state_save(NULL, &state);
+  if (!cdm_update_state_save(NULL, &state)) {
+    copy_text(result->error, sizeof(result->error), "could not store verified update metadata");
+    result->available = result->can_apply = result->notify = false;
+    return false;
+  }
 
   result->ok = true;
   fill_decision_message(result);
@@ -393,6 +460,197 @@ bool cdm_update_check_run(const DownloadManagerConfig *config,
   dm_mutex_lock(&g_check_mutex);
   bool ok = check_run_locked(config, current_version, force, result);
   dm_mutex_unlock(&g_check_mutex);
+  return ok;
+}
+
+typedef struct {
+  CdmUpdatePhaseCallback report;
+  void *context;
+  unsigned long long size;
+  unsigned percentage;
+} UpdateProgress;
+
+static void download_progress(unsigned long long bytes, void *context) {
+  UpdateProgress *progress = context;
+  unsigned percentage = (unsigned)(bytes * 100 / progress->size);
+  if (percentage != progress->percentage) {
+    progress->percentage = percentage;
+    progress->report("downloading", percentage, progress->context);
+  }
+}
+
+static bool install_locked(const DownloadManagerConfig *config,
+                           const char *current_version,
+                           const CdmUpdateInstallOptions *options,
+                           CdmUpdatePhaseCallback report, void *context,
+                           CdmUpdateResult *result) {
+  cdm_update_result_init(result);
+  fill_install_source(result);
+  const char *format = install_format(result->install_source);
+  if (!cdm_update_apply_allowed(result->install_source, result->error,
+                                sizeof(result->error)))
+    return false;
+  if (!format) {
+    copy_text(result->error, sizeof(result->error),
+              "automatic installation is unavailable for this install source");
+    return false;
+  }
+#ifdef _WIN32
+  char failure_path[1024];
+  cdm_path_state_file("update-error", failure_path, sizeof(failure_path));
+  (void)file_remove(failure_path);
+#endif
+  report("checking", 0, context);
+  if (!check_run_locked(config, current_version, true, result))
+    return false;
+  if (!result->available) {
+    copy_text(result->error, sizeof(result->error), result->message);
+    return false;
+  }
+
+  CdmUpdateState state;
+  if (!cdm_update_state_load(NULL, &state) ||
+      !state_matches_feed(config, &state) ||
+      strcmp(state.latest_asset_format, format) != 0 ||
+      !state.latest_asset_size || !state.latest_asset_signature[0]) {
+    copy_text(result->error, sizeof(result->error),
+              "the signed feed has no compatible signed update asset");
+    return false;
+  }
+  if (!cdm_update_verify_digest_hex(state.latest_asset_sha256,
+                                    state.latest_asset_signature, result->error,
+                                    sizeof(result->error)))
+    return false;
+  char restart_exe[CDM_UPDATE_APPLY_PATH_MAX];
+#ifndef _WIN32
+  char root[CDM_UPDATE_APPLY_PATH_MAX] = {0};
+  char backup[sizeof(state.previous_path)];
+  if (!options->download_only) {
+    if (result->install_source == CDM_INSTALL_SOURCE_APPIMAGE) {
+      const char *target = getenv("APPIMAGE");
+      if (!target || !file_resolve_existing(target, restart_exe, sizeof(restart_exe)) ||
+          snprintf(backup, sizeof(backup), "%s.previous", restart_exe) >=
+              (int)sizeof(backup)) {
+        copy_text(result->error, sizeof(result->error), "could not locate the installed AppImage");
+        return false;
+      }
+    } else {
+      bool valid = options->root
+                       ? cdm_update_install_root_valid(options->root)
+                       : cdm_update_install_root(root, sizeof(root));
+      if (!valid || snprintf(restart_exe, sizeof(restart_exe), "%s/current/bin/cdm",
+                             options->root ? options->root : root) >=
+                        (int)sizeof(restart_exe)) {
+        copy_text(result->error, sizeof(result->error), "no versioned portable install was found");
+        return false;
+      }
+    }
+  }
+#else
+  get_self_exe_path(restart_exe, sizeof(restart_exe));
+  if (!restart_exe[0]) {
+    copy_text(result->error, sizeof(result->error), "could not locate the installed cdm executable");
+    return false;
+  }
+#endif
+
+  char directory[CDM_UPDATE_APPLY_PATH_MAX];
+  char state_dir[1024];
+  cdm_path_dir(CDM_PATH_STATE, state_dir, sizeof(state_dir));
+  char destination[sizeof(state.downloaded_path)];
+  const char *filename = strcmp(format, "setup") == 0 ? "cdm-setup.exe" :
+                         strcmp(format, "appimage") == 0 ? "cdm.AppImage" : "cdm.tar.gz";
+  if (snprintf(directory, sizeof(directory), "%s/updates/%s", state_dir,
+               state.latest_version) >= (int)sizeof(directory) ||
+      snprintf(destination, sizeof(destination), "%s/%s", directory, filename) >=
+          (int)sizeof(destination) || file_ensure_directory(directory) != 0) {
+    copy_text(result->error, sizeof(result->error), "could not prepare the update download directory");
+    return false;
+  }
+
+  char detail[256] = {0};
+  bool verified = false;
+  if (file_path_exists(destination)) {
+    report("verifying", 0, context);
+    verified = cdm_update_verify_file(destination, state.latest_asset_size,
+                                      state.latest_asset_sha256,
+                                      state.latest_asset_signature, detail, sizeof(detail));
+  }
+  if (!verified) {
+    report("downloading", 0, context);
+    UpdateProgress progress = {.report = report, .context = context,
+                               .size = state.latest_asset_size};
+    if (cdm_update_download_with_progress(state.latest_asset_url, destination,
+            state.latest_asset_size, config, result->error, sizeof(result->error),
+            download_progress, &progress) != CDM_UPDATE_FETCH_OK)
+      return false;
+    report("verifying", 0, context);
+    if (!cdm_update_verify_file(destination, state.latest_asset_size,
+                                state.latest_asset_sha256,
+                                state.latest_asset_signature, detail, sizeof(detail))) {
+      snprintf(result->error, sizeof(result->error), "Update verification failed: %.220s", detail);
+      (void)file_remove(destination);
+      return false;
+    }
+  }
+  copy_text(state.downloaded_path, sizeof(state.downloaded_path), destination);
+  copy_text(state.downloaded_version, sizeof(state.downloaded_version), state.latest_version);
+  if (options->download_only) {
+    if (!cdm_update_state_save(NULL, &state)) {
+      copy_text(result->error, sizeof(result->error), "could not save the verified download status");
+      return false;
+    }
+    return true;
+  }
+
+  report("applying", 0, context);
+#ifdef _WIN32
+  return cdm_platform_update_spawn_setup(
+      destination, restart_exe, state.latest_asset_size, state.latest_asset_sha256,
+      state.latest_asset_signature, options->wait_pid, result->error, sizeof(result->error));
+#else
+  if (result->install_source == CDM_INSTALL_SOURCE_APPIMAGE) {
+    if (!cdm_platform_update_replace_file(restart_exe, destination, backup,
+                                          result->error, sizeof(result->error)))
+      return false;
+    copy_text(state.previous_path, sizeof(state.previous_path), backup);
+    copy_text(state.previous_version, sizeof(state.previous_version),
+              state.installed_version[0] ? state.installed_version : current_version);
+  } else {
+    const char *install_root = options->root ? options->root : root;
+    if (cdm_update_apply_archive(destination, install_root, state.latest_version,
+                                state.latest_asset_size, state.latest_asset_sha256,
+                                state.latest_asset_signature, result->error,
+                                sizeof(result->error)) != CDM_UPDATE_APPLY_OK)
+      return false;
+    state.previous_path[0] = '\0';
+    (void)cdm_platform_update_previous(install_root, state.previous_version,
+                                       sizeof(state.previous_version));
+  }
+  copy_text(state.installed_version, sizeof(state.installed_version), state.latest_version);
+  if (!cdm_update_state_save(NULL, &state)) {
+    copy_text(result->error, sizeof(result->error), "update installed, but its rollback status could not be saved");
+    return false;
+  }
+  if (options->restart &&
+      cdm_update_spawn_restart(restart_exe, options->wait_pid, options->reopen) != 0) {
+    copy_text(result->error, sizeof(result->error), "update installed, but the restart helper could not start");
+    return false;
+  }
+  return true;
+#endif
+}
+
+bool cdm_update_install(const DownloadManagerConfig *config,
+                        const char *current_version,
+                        const CdmUpdateInstallOptions *options,
+                        CdmUpdatePhaseCallback report, void *context,
+                        CdmUpdateResult *result) {
+  ensure_check_mutex();
+  dm_mutex_lock(&g_check_mutex);
+  bool ok = install_locked(config, current_version, options, report, context, result);
+  dm_mutex_unlock(&g_check_mutex);
+  result->ok = ok;
   return ok;
 }
 
@@ -411,10 +669,9 @@ char *cdm_update_result_json(const CdmUpdateResult *result) {
             cJSON_AddBoolToObject(root, "managed", result->managed) &&
             cJSON_AddBoolToObject(root, "kill_switch",
                                   result->kill_switch) &&
-            /* Applying is a CLI action in this phase; the daemon's IPC
-             * download/apply messages stay reserved until the GUI routes an
-             * Install action through them. */
-            cJSON_AddBoolToObject(root, "can_apply", false) &&
+            cJSON_AddBoolToObject(root, "can_apply", result->can_apply) &&
+            cJSON_AddStringToObject(root, "phase", result->phase) &&
+            cJSON_AddNumberToObject(root, "progress", result->progress) &&
             cJSON_AddStringToObject(
                 root, "install_source",
                 cdm_install_source_name(result->install_source)) &&

@@ -57,6 +57,16 @@ bool cdm_platform_update_replace_file(const char *target, const char *new_file,
 bool cdm_platform_update_restore_file(const char *target, const char *backup,
                                       char *error, size_t error_size);
 
+#ifdef _WIN32
+bool cdm_platform_update_spawn_setup(const char *setup, const char *installed,
+                                      unsigned long long size, const char *sha256,
+                                      const char *signature, unsigned long wait_pid,
+                                      char *error, size_t error_size);
+int cdm_platform_update_run_setup(const char *setup, const char *installed,
+                                   unsigned long long size, const char *verification,
+                                   unsigned long wait_pid);
+#endif
+
 #if defined(__APPLE__)
 /**
  * Replace a macOS `.app` bundle with a staged bundle.

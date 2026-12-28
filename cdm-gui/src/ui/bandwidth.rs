@@ -4,17 +4,18 @@ use gpui_kit::component::{
     ActiveTheme as _, IndexPath,
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     label::Label,
     select::{SearchableVec, Select, SelectEvent, SelectState},
     v_flex,
 };
-use gpui_kit::{Context, Entity, Render, Subscription, WeakEntity, Window, div, prelude::*, rems};
+use gpui_kit::{Context, Entity, Render, Subscription, WeakEntity, Window, div, prelude::*, px};
 
 use crate::model::bandwidth::{BandwidthLimit, SpeedUnit};
 
 use super::RootView;
 use super::forms::{new_input, sync_input};
+use super::{components, tokens::*};
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
@@ -137,7 +138,7 @@ impl Render for BandwidthControl {
 
         v_flex()
             .w_full()
-            .gap_2()
+            .gap(px(GAP))
             .child(
                 div()
                     .debug_selector(|| "bandwidth-toggle".to_string())
@@ -154,22 +155,21 @@ impl Render for BandwidthControl {
                 form.child(
                     h_flex()
                         .w_full()
-                        .gap_2()
+                        .gap(px(GAP))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .debug_selector(|| "bandwidth-amount".to_string())
                                 .child(
-                                    Input::new(&self.amount)
-                                        .id("bandwidth-amount")
+                                    components::input("bandwidth-amount", &self.amount)
                                         .aria_label("Speed limit amount")
                                         .w_full(),
                                 ),
                         )
                         .child(
                             div()
-                                .w(rems(6.))
+                                .w(px(SETTINGS_NUMBER))
                                 .flex_shrink_0()
                                 .debug_selector(|| "bandwidth-unit".to_string())
                                 .child(
@@ -186,15 +186,15 @@ impl Render for BandwidthControl {
                     div()
                         .debug_selector(|| "bandwidth-error".to_string())
                         .child(
-                            Label::new(error.message())
-                                .text_sm()
+                            Text::Help
+                                .style(Label::new(error.message()))
                                 .text_color(cx.theme().danger),
                         ),
                 )
             })
             .child(
-                Label::new(self.scope.hint(draft.enabled))
-                    .text_sm()
+                Text::Help
+                    .style(Label::new(self.scope.hint(draft.enabled)))
                     .text_color(cx.theme().muted_foreground),
             )
     }

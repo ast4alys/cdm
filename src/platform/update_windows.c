@@ -25,9 +25,15 @@
 #ifdef _WIN32
 
 #include "update.h"
+#include "file_io.h"
+#include "file_io_windows.h"
+#include "paths.h"
+#include "../update/apply.h"
 
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
 #include <string.h>
 #include <windows.h>
 
@@ -421,6 +427,212 @@ bool cdm_platform_update_restore_file(const char *target, const char *backup,
     return false;
   }
   return true;
+}
+
+static bool start_process(const wchar_t *application, wchar_t *command,
+                          HANDLE *process) {
+  STARTUPINFOW start = {.cb = sizeof(start)};
+  PROCESS_INFORMATION info;
+  if (!CreateProcessW(application, command, NULL, NULL, FALSE,
+                      CREATE_NO_WINDOW, NULL, NULL, &start, &info))
+    return false;
+  CloseHandle(info.hThread);
+  if (process)
+    *process = info.hProcess;
+  else
+    CloseHandle(info.hProcess);
+  return true;
+}
+
+static void remove_runner(const wchar_t *directory) {
+  wchar_t path[4096];
+  if (swprintf(path, _countof(path), L"%ls\\*", directory) < 0)
+    return;
+  WIN32_FIND_DATAW entry;
+  HANDLE search = FindFirstFileW(path, &entry);
+  if (search != INVALID_HANDLE_VALUE) {
+    do {
+      if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+          swprintf(path, _countof(path), L"%ls\\%ls", directory, entry.cFileName) >= 0)
+        DeleteFileW(path);
+    } while (FindNextFileW(search, &entry));
+    FindClose(search);
+  }
+  RemoveDirectoryW(directory);
+}
+
+static bool copy_runtime(const wchar_t *installed, const wchar_t *directory,
+                         const wchar_t *runner) {
+  if (!CopyFileW(installed, runner, TRUE))
+    return false;
+  const wchar_t *slash = wcsrchr(installed, L'\\');
+  wchar_t from[4096], to[4096];
+  if (!slash || swprintf(from, _countof(from), L"%.*ls\\*.dll",
+                        (int)(slash - installed), installed) < 0)
+    return false;
+
+  WIN32_FIND_DATAW entry;
+  HANDLE search = FindFirstFileW(from, &entry);
+  if (search == INVALID_HANDLE_VALUE)
+    return GetLastError() == ERROR_FILE_NOT_FOUND;
+  bool ok = true;
+  do {
+    if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+      continue;
+    ok = swprintf(from, _countof(from), L"%.*ls\\%ls",
+                  (int)(slash - installed), installed, entry.cFileName) >= 0 &&
+         swprintf(to, _countof(to), L"%ls\\%ls", directory, entry.cFileName) >= 0 &&
+         CopyFileW(from, to, TRUE);
+  } while (ok && FindNextFileW(search, &entry));
+  ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
+  FindClose(search);
+  return ok;
+}
+
+bool cdm_platform_update_spawn_setup(const char *setup, const char *installed,
+                                      unsigned long long size, const char *sha256,
+                                      const char *signature, unsigned long wait_pid,
+                                      char *error, size_t error_size) {
+  char absolute[4096];
+  wchar_t *setup_path = file_absolute_path(setup, absolute, sizeof(absolute))
+                            ? file_wide_path(absolute) : NULL;
+  wchar_t *exe_path = file_wide_path(installed);
+  wchar_t *proof = file_wide_path(signature);
+  wchar_t *digest = file_wide_path(sha256);
+  bool ok = false;
+  if (setup_path && exe_path && proof && digest) {
+    wchar_t directory[4096], runner[4096], command[12288];
+    wchar_t *slash = wcsrchr(setup_path, L'\\');
+    wchar_t *other = wcsrchr(setup_path, L'/');
+    if (other && (!slash || other > slash))
+      slash = other;
+    if (slash && swprintf(directory, _countof(directory),
+          L"%.*ls\\runner-%lu-%llu", (int)(slash - setup_path), setup_path,
+          GetCurrentProcessId(), GetTickCount64()) >= 0 &&
+        swprintf(runner, _countof(runner), L"%ls\\cdm-update.exe", directory) >= 0 &&
+        CreateDirectoryW(directory, NULL)) {
+      if (copy_runtime(exe_path, directory, runner) &&
+          swprintf(command, _countof(command),
+                   L"\"%ls\" update-helper --setup \"%ls\" \"%ls\" %llu \"%ls:%ls\" %lu",
+                   runner, setup_path, exe_path, size, digest, proof, wait_pid) >= 0)
+        ok = start_process(runner, command, NULL);
+      if (!ok)
+        remove_runner(directory);
+    }
+  }
+  free(setup_path);
+  free(exe_path);
+  free(proof);
+  free(digest);
+  if (!ok)
+    set_error(error, error_size, "could not start the Windows update helper");
+  return ok;
+}
+
+static bool wait_for_exit(DWORD pid) {
+  HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!parent)
+    return GetLastError() == ERROR_INVALID_PARAMETER;
+  bool exited = WaitForSingleObject(parent, 120000) == WAIT_OBJECT_0;
+  CloseHandle(parent);
+  return exited;
+}
+
+static BOOL CALLBACK close_desktop_window(HWND window, LPARAM argument) {
+  const wchar_t *gui = (const wchar_t *)argument;
+  DWORD pid = 0;
+  if (!GetWindowThreadProcessId(window, &pid))
+    return TRUE;
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process)
+    return TRUE;
+  wchar_t path[4096];
+  DWORD length = _countof(path);
+  bool installed_gui = QueryFullProcessImageNameW(process, 0, path, &length) &&
+                       _wcsicmp(path, gui) == 0;
+  CloseHandle(process);
+  if (installed_gui)
+    PostMessageW(window, WM_CLOSE, 0, 0);
+  return TRUE;
+}
+
+static bool wait_for_desktop(wchar_t *exe) {
+  const wchar_t *slash = wcsrchr(exe, L'\\');
+  wchar_t gui[4096];
+  if (!slash || swprintf(gui, _countof(gui), L"%.*ls\\cdm-gui.exe",
+                         (int)(slash - exe), exe) < 0)
+    return false;
+  EnumWindows(close_desktop_window, (LPARAM)gui);
+  for (unsigned i = 0; i < 150; i++) {
+    HANDLE file = CreateFileW(gui, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+      CloseHandle(file);
+      return true;
+    }
+    if (GetLastError() == ERROR_FILE_NOT_FOUND)
+      return true;
+    Sleep(100);
+  }
+  return false;
+}
+
+int cdm_platform_update_run_setup(const char *setup, const char *installed,
+                                   unsigned long long size, const char *verification,
+                                   unsigned long wait_pid) {
+  char error[256] = {0};
+  char digest[65];
+  const char *signature = strlen(verification) > 65 && verification[64] == ':'
+                              ? verification + 65 : "";
+  snprintf(digest, sizeof(digest), "%.64s", verification);
+  wchar_t *setup_path = file_wide_path(setup);
+  wchar_t *exe = file_wide_path(installed);
+  wchar_t command[8192];
+  bool daemon_exited = !wait_pid || wait_for_exit(wait_pid);
+  HANDLE guard = setup_path
+      ? CreateFileW(setup_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL)
+      : INVALID_HANDLE_VALUE;
+  BY_HANDLE_FILE_INFORMATION info;
+  HANDLE process = NULL;
+  if (!daemon_exited) {
+    set_error(error, sizeof(error), "cdm did not shut down before setup");
+  } else if (!exe || !wait_for_desktop(exe)) {
+    set_error(error, sizeof(error), "close other cdm windows and retry the update");
+  } else if (guard == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(guard, &info) ||
+             (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+    set_error(error, sizeof(error), "could not reopen the verified setup file");
+  } else if (!signature[0]) {
+    set_error(error, sizeof(error), "the setup has no signature");
+  } else if (cdm_update_verify_file(setup, size, digest, signature, error, sizeof(error))) {
+    if (swprintf(command, _countof(command), L"\"%ls\" /quiet /norestart", setup_path) < 0 ||
+        !start_process(setup_path, command, &process))
+      set_error_windows(error, sizeof(error), "could not launch setup", GetLastError());
+  }
+  if (process) {
+    DWORD exit_code = ERROR_INSTALL_FAILURE;
+    if (WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0)
+      (void)GetExitCodeProcess(process, &exit_code);
+    CloseHandle(process);
+    if (exit_code != ERROR_SUCCESS)
+      set_error_windows(error, sizeof(error), "Windows setup returned an error", exit_code);
+  }
+  if (guard != INVALID_HANDLE_VALUE)
+    CloseHandle(guard);
+
+  char status[1024];
+  cdm_path_state_file("update-error", status, sizeof(status));
+  if (error[0])
+    (void)file_write_replace(status, error, strlen(error));
+  else
+    (void)file_remove(status);
+  if (daemon_exited && exe &&
+      swprintf(command, _countof(command), L"\"%ls\" gui", exe) >= 0)
+    (void)start_process(exe, command, NULL);
+  free(setup_path);
+  free(exe);
+  return error[0] ? 1 : 0;
 }
 
 #endif /* _WIN32 */

@@ -24,6 +24,9 @@ typedef struct {
   bool checked;     /* A network request was attempted. */
   bool not_modified;/* The feed answered 304. */
   bool available;   /* The policy decision is CDM_UPDATE_UPDATE. */
+  bool can_apply;
+  char phase[16];
+  unsigned progress;
   bool notify;      /* This process should notify about `latest_version`. */
   bool managed;     /* A package manager owns the installation. */
   bool kill_switch; /* The release feed paused this release. */
@@ -67,6 +70,24 @@ bool cdm_update_check_run(const DownloadManagerConfig *config,
                           const char *current_version, bool force,
                           CdmUpdateResult *result);
 
+typedef struct {
+  const char *root;
+  unsigned long wait_pid;
+  bool download_only;
+  bool restart;
+  bool reopen;
+} CdmUpdateInstallOptions;
+
+typedef void (*CdmUpdatePhaseCallback)(const char *phase, unsigned progress,
+                                       void *context);
+
+/** Recheck the signed feed, verify the asset, and apply through the platform adapter. */
+bool cdm_update_install(const DownloadManagerConfig *config,
+                        const char *current_version,
+                        const CdmUpdateInstallOptions *options,
+                        CdmUpdatePhaseCallback report, void *context,
+                        CdmUpdateResult *result);
+
 /** JSON status object; caller frees with cdm_update_result_json_free(). */
 char *cdm_update_result_json(const CdmUpdateResult *result);
 
@@ -86,7 +107,7 @@ const char *cdm_update_arch_name(void);
  * NULL-terminated self-update format preference for an OS.
  *
  * Linux prefers AppImage then portable tarball; macOS prefers a zipped app
- * bundle then a DMG; Windows prefers a zip bundle then an MSI. Pass the result
+ * bundle then a DMG; Windows uses the setup executable. Pass the result
  * to cdm_update_manifest_select_asset(). An unknown OS yields an empty list,
  * which accepts any format.
  */

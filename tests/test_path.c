@@ -127,6 +127,8 @@ Test(path, parses_content_disposition_filenames) {
        "quarter; one.txt"},
       {"attachment; filename=plain.txt; filename*=UTF-8''caf%C3%A9.txt",
        "caf\xC3\xA9.txt"},
+      {"attachment; filename=\" DM Book.pdf \"", "DM Book.pdf"},
+      {"attachment; FILENAME*=Utf-8''%20DM%20Book.pdf%20", "DM Book.pdf"},
       {"inline; filename*=UTF-8'en'%E2%82%AC-rates.csv",
        "\xE2\x82\xAC-rates.csv"},
       {"attachment; filename*=UTF-8''bad%GG; filename=fallback.txt",

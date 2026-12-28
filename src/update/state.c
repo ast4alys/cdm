@@ -6,14 +6,14 @@
 #include "../platform/paths.h"
 #include "../vendor/cJSON.h"
 
-#include <errno.h>
-#include <fcntl.h>
+#include "../platform/file_io.h"
+#include "../platform/thread.h"
+
+#include <openssl/rand.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define CDM_UPDATE_STATE_MAX_BYTES (64 * 1024)
 
@@ -41,36 +41,10 @@ static bool copy_bounded(char *out, size_t out_size, const cJSON *item) {
 }
 
 static bool read_state_file(const char *path, CdmUpdateState *state) {
-  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0)
+  size_t length = 0;
+  char *buffer = file_read_bounded_sized(path, CDM_UPDATE_STATE_MAX_BYTES, &length);
+  if (!buffer)
     return false;
-  struct stat info;
-  if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
-      info.st_size > CDM_UPDATE_STATE_MAX_BYTES) {
-    close(fd);
-    return false;
-  }
-  size_t length = (size_t)info.st_size;
-  char *buffer = malloc(length + 1);
-  if (!buffer) {
-    close(fd);
-    return false;
-  }
-  size_t used = 0;
-  while (used < length) {
-    ssize_t got = read(fd, buffer + used, length - used);
-    if (got < 0 && errno == EINTR)
-      continue;
-    if (got <= 0) {
-      free(buffer);
-      close(fd);
-      return false;
-    }
-    used += (size_t)got;
-  }
-  close(fd);
-  buffer[length] = '\0';
-
   cJSON *root = cJSON_ParseWithLength(buffer, length + 1);
   free(buffer);
   if (!cJSON_IsObject(root)) {
@@ -96,6 +70,9 @@ static bool read_state_file(const char *path, CdmUpdateState *state) {
     }
   }
 
+  cJSON *feed = cJSON_GetObjectItemCaseSensitive(root, "feed_url");
+  if (feed && !copy_bounded(parsed.feed_url, sizeof(parsed.feed_url), feed))
+    ok = false;
   cJSON *etag = cJSON_GetObjectItemCaseSensitive(root, "etag");
   if (etag && !copy_bounded(parsed.etag, sizeof(parsed.etag), etag))
     ok = false;
@@ -120,6 +97,9 @@ static bool read_state_file(const char *path, CdmUpdateState *state) {
   if (minimum &&
       !copy_bounded(parsed.latest_min_supported,
                     sizeof(parsed.latest_min_supported), minimum))
+    ok = false;
+  cJSON *asset_source = cJSON_GetObjectItemCaseSensitive(root, "asset_source");
+  if (asset_source && !copy_bounded(parsed.asset_source, sizeof(parsed.asset_source), asset_source))
     ok = false;
   cJSON *asset_format =
       cJSON_GetObjectItemCaseSensitive(root, "latest_asset_format");
@@ -242,18 +222,6 @@ bool cdm_update_state_load(const char *path, CdmUpdateState *state) {
   return read_state_file(path, state);
 }
 
-static bool ensure_parent(const char *path) {
-  char directory[1024];
-  snprintf(directory, sizeof(directory), "%s", path);
-  char *slash = strrchr(directory, '/');
-  if (!slash)
-    return true; /* Relative filename: the current directory exists. */
-  if (slash == directory)
-    return true;
-  *slash = '\0';
-  return cdm_path_create(directory) == 0;
-}
-
 bool cdm_update_state_save(const char *path, const CdmUpdateState *state) {
   if (!state)
     return false;
@@ -262,30 +230,32 @@ bool cdm_update_state_save(const char *path, const CdmUpdateState *state) {
     cdm_update_state_default_path(default_path, sizeof(default_path));
     path = default_path;
   }
-  if (!path || !path[0] || !ensure_parent(path))
+  char directory[4096];
+  if (!path[0] || snprintf(directory, sizeof(directory), "%s", path) >=
+                      (int)sizeof(directory))
     return false;
-
-  char temporary[1200];
-  int written = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
-  if (written < 0 || (size_t)written >= sizeof(temporary))
-    return false;
-
-  int fd = mkstemp(temporary);
-  if (fd < 0)
-    return false;
-  bool ok = fchmod(fd, S_IRUSR | S_IWUSR) == 0;
-  FILE *file = ok ? fdopen(fd, "wb") : NULL;
-  if (!file) {
-    close(fd);
-    unlink(temporary);
-    return false;
+  char *separator = strrchr(directory, '/');
+#ifdef _WIN32
+  char *backslash = strrchr(directory, '\\');
+  if (backslash && (!separator || backslash > separator))
+    separator = backslash;
+#endif
+  if (separator && separator > directory) {
+#ifdef _WIN32
+    if (separator == directory + 2 && directory[1] == ':')
+      ++separator;
+#endif
+    *separator = '\0';
+    if (file_ensure_directory(directory) != 0)
+      return false;
   }
 
   cJSON *root = cJSON_CreateObject();
-  ok = root && cJSON_AddNumberToObject(root, "schema",
+  bool ok = root && cJSON_AddNumberToObject(root, "schema",
                                        CDM_UPDATE_STATE_SCHEMA) &&
        cJSON_AddNumberToObject(root, "last_check",
                                (double)state->last_check) &&
+       cJSON_AddStringToObject(root, "feed_url", state->feed_url) &&
        cJSON_AddStringToObject(root, "etag", state->etag) &&
        cJSON_AddStringToObject(root, "latest_version",
                                state->latest_version) &&
@@ -296,6 +266,7 @@ bool cdm_update_state_save(const char *path, const CdmUpdateState *state) {
                                state->latest_asset_url) &&
        cJSON_AddStringToObject(root, "latest_min_supported",
                                state->latest_min_supported) &&
+       cJSON_AddStringToObject(root, "asset_source", state->asset_source) &&
        cJSON_AddStringToObject(root, "latest_asset_format",
                                state->latest_asset_format) &&
        cJSON_AddNumberToObject(root, "latest_asset_size",
@@ -326,34 +297,9 @@ bool cdm_update_state_save(const char *path, const CdmUpdateState *state) {
                                state->previous_path);
   char *text = ok ? cJSON_PrintUnformatted(root) : NULL;
   cJSON_Delete(root);
-  ok = ok && text && fputs(text, file) != EOF && fputc('\n', file) != EOF &&
-       fflush(file) == 0 && fsync(fileno(file)) == 0;
-  if (text)
-    cJSON_free(text);
-  if (fclose(file) != 0)
-    ok = false;
-  if (ok)
-    ok = rename(temporary, path) == 0;
-  if (!ok) {
-    unlink(temporary);
-    return false;
-  }
-
-  char directory[1024];
-  snprintf(directory, sizeof(directory), "%s", path);
-  char *slash = strrchr(directory, '/');
-  if (slash) {
-    if (slash == directory)
-      slash[1] = '\0';
-    else
-      *slash = '\0';
-    int dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dirfd >= 0) {
-      (void)fsync(dirfd);
-      close(dirfd);
-    }
-  }
-  return true;
+  ok = text && file_write_replace(path, text, strlen(text));
+  cJSON_free(text);
+  return ok;
 }
 
 uint32_t cdm_update_state_ensure_salt(CdmUpdateState *state) {
@@ -363,15 +309,8 @@ uint32_t cdm_update_state_ensure_salt(CdmUpdateState *state) {
     return state->install_salt;
 
   uint32_t salt = 0;
-  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  if (fd >= 0) {
-    ssize_t got = read(fd, &salt, sizeof(salt));
-    close(fd);
-    if (got != (ssize_t)sizeof(salt))
-      salt = 0;
-  }
-  if (salt == 0) {
-    uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 16);
+  if (RAND_bytes((unsigned char *)&salt, sizeof(salt)) != 1 || salt == 0) {
+    uint64_t seed = (uint64_t)time(NULL) ^ (dm_current_process_id() << 16);
     seed ^= seed >> 33;
     seed *= 0xff51afd7ed558ccdULL;
     salt = (uint32_t)(seed ^ (seed >> 32));

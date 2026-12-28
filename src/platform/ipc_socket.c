@@ -855,7 +855,6 @@ static void send_json_reply(IpcConnection client_fd, const char *json) {
     ipc_write_exact(client_fd, json, length);
 }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 /* Update checks run on a short-lived worker so a slow feed never blocks the
  * scheduler tick or another IPC command. A duplicated socket keeps the reply
  * valid even if the client disconnects and its fd is reused. */
@@ -865,6 +864,77 @@ typedef struct {
 } UpdateCheckJob;
 
 static _Atomic bool g_update_check_active = false;
+static atomic_uint g_update_check_workers;
+static _Atomic bool g_update_install_active = false;
+static _Atomic(const char *) g_update_phase = "";
+static atomic_uint g_update_progress;
+static atomic_int_fast64_t g_update_restart_at;
+static char g_update_error[256];
+
+static void update_status(DownloadManagerConfig *config, CdmUpdateResult *result) {
+  config_get(config);
+  cdm_update_status_snapshot(config, CDM_VERSION, result);
+  const char *phase = atomic_load(&g_update_phase);
+  if (phase[0])
+    snprintf(result->phase, sizeof(result->phase), "%s", phase);
+  result->progress = atomic_load(&g_update_progress);
+  if (strcmp(phase, "failed") == 0) {
+    dm_mutex_lock(&g_client_mutex);
+    snprintf(result->error, sizeof(result->error), "%s", g_update_error);
+    dm_mutex_unlock(&g_client_mutex);
+  }
+}
+
+static void update_progress(const char *phase, unsigned progress, void *context) {
+  (void)context;
+  atomic_store(&g_update_progress, progress);
+  atomic_store(&g_update_phase, phase);
+}
+
+static int update_install_worker(void *arg) {
+  bool download_only = arg != NULL;
+  DownloadManagerConfig config;
+  config_get(&config);
+  CdmUpdateInstallOptions options = {.download_only = download_only,
+                                     .restart = !download_only,
+                                     .reopen = !download_only,
+                                     .wait_pid = (unsigned long)dm_current_process_id()};
+  CdmUpdateResult result;
+  bool ok = cdm_update_install(&config, CDM_VERSION, &options,
+                                update_progress, NULL, &result);
+  dm_mutex_lock(&g_client_mutex);
+  snprintf(g_update_error, sizeof(g_update_error), "%s", result.error);
+  dm_mutex_unlock(&g_client_mutex);
+  const char *phase = ok ? (download_only ? "downloaded" : "restarting") : "failed";
+  update_progress(phase, 0, NULL);
+  update_status(&config, &result);
+  char *json = cdm_update_result_json(&result);
+  if (json)
+    ipc_broadcast_update_available(json);
+  cdm_update_result_json_free(json);
+  if (ok && !download_only)
+    /* Let polling clients observe the handoff before closing IPC. */
+    atomic_store(&g_update_restart_at, dm_monotonic_ms() + 750);
+  atomic_store(&g_update_install_active, false);
+  return 0;
+}
+
+static bool start_update_install(bool download_only) {
+  bool expected = false;
+  if (strcmp(atomic_load(&g_update_phase), "restarting") == 0 ||
+      !atomic_compare_exchange_strong(&g_update_install_active, &expected, true))
+    return false;
+  update_progress("checking", 0, NULL);
+  dm_thread_t thread;
+  if (dm_thread_create(&thread, update_install_worker,
+                       download_only ? &g_update_install_active : NULL) != 0) {
+    update_progress("", 0, NULL);
+    atomic_store(&g_update_install_active, false);
+    return false;
+  }
+  dm_thread_detach(&thread);
+  return true;
+}
 
 static void announce_update(const CdmUpdateResult *result, const char *json) {
   if (!result->available || !result->notify)
@@ -892,14 +962,15 @@ static int update_check_worker(void *arg) {
   CdmUpdateResult result;
   (void)cdm_update_check_run(&config, CDM_VERSION, job->force, &result);
   char *json = cdm_update_result_json(&result);
-  /* The persisted check is complete before clients can receive its reply. */
+  /* Publish the completed check before another request can start. */
+  announce_update(&result, json);
   atomic_store(&g_update_check_active, false);
   if (json)
     send_json_reply(job->client_fd, json);
-  announce_update(&result, json);
   cdm_update_result_json_free(json);
   ipc_client_disconnect(job->client_fd);
   free(job);
+  atomic_fetch_sub(&g_update_check_workers, 1);
   return 0;
 }
 
@@ -916,7 +987,9 @@ static bool start_update_check(IpcConnection client_fd, bool force) {
   job->client_fd = client_fd;
   job->force = force;
   dm_thread_t thread;
+  atomic_fetch_add(&g_update_check_workers, 1);
   if (dm_thread_create(&thread, update_check_worker, job) != 0) {
+    atomic_fetch_sub(&g_update_check_workers, 1);
     atomic_store(&g_update_check_active, false);
     free(job);
     return false;
@@ -925,7 +998,6 @@ static bool start_update_check(IpcConnection client_fd, bool force) {
   return true;
 }
 
-#endif
 static bool queue_ipc_valid(const Queue *queue) {
   return queue && queue->priority >= 0 && queue->priority <= 1000 &&
          queue->max_concurrent >= 0 && queue->max_concurrent <= 64 &&
@@ -1118,7 +1190,6 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
 typedef struct {
   IpcConnection client_fd;
   uint32_t offer_id, offer_version, media_kind;
-  bool probe_filename;
   char url[IPC_MAX_URL_LEN];
   RequestOptions context;
 } MediaInfoJob;
@@ -1276,24 +1347,6 @@ static void media_info_dash(cJSON *root, const DashManifest *manifest) {
 static int media_info_worker(void *argument) {
   MediaInfoJob *job = argument;
   unsigned char *buffer = NULL;
-  if (job->probe_filename) {
-    const RequestOptions *options = &job->context;
-    RequestContext context = {
-        .cookie = options->cookie,
-        .referrer = options->referrer,
-        .user_agent = options->user_agent[0] ? options->user_agent : NULL,
-        .extra_headers = options->extra_headers,
-        .sensitive = options->browser_context,
-    };
-    FileInfo info;
-    char filename[512];
-    cJSON *root = media_info_envelope(job->offer_id, job->offer_version, "automatic");
-    if (root && curl_client_head(job->url, &context, &info) == 0 &&
-        path_filename_from_disposition(info.content_disposition, filename, sizeof(filename)))
-      cJSON_AddStringToObject(root, "filename", filename);
-    media_info_json_reply(job->client_fd, root);
-    goto finished;
-  }
   buffer = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
   if (!buffer) {
     media_info_simple(job->client_fd, job->offer_id, job->offer_version,
@@ -1383,8 +1436,7 @@ static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
     media_info_simple(client_fd, offer_id, 0, "error", "Offer not found");
     return;
   }
-  bool probe_filename = slot->offer.state == IPC_BROWSER_WAITING && browser_http_file_offer(slot);
-  if (slot->offer_version < 3 && !probe_filename) {
+  if (slot->offer_version < 3) {
     media_info_simple(client_fd, offer_id, slot->offer_version, "automatic", NULL);
     return;
   }
@@ -1397,11 +1449,8 @@ static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
   job->offer_id = offer_id;
   job->offer_version = slot->offer_version;
   job->media_kind = slot->media_kind;
-  job->probe_filename = probe_filename;
   snprintf(job->url, sizeof(job->url), "%s", slot->offer.url);
   job->context = slot->context;
-  if (probe_filename && !job->context.referrer[0])
-    strcpy(job->context.referrer, slot->offer.referrer);
   job->client_fd = retain_connection(client_fd);
   if (!ipc_connection_valid(job->client_fd)) {
     browser_clear(job, sizeof(*job));
@@ -1427,7 +1476,7 @@ static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
  * using its original layout, including the zero sentinel for legacy clients. */
 static bool reject_deferred_request(IpcConnection client, const MsgHeader *header) {
   enum {
-    REPLY_RESULT, REPLY_JSON, REPLY_ZERO, REPLY_ADD,
+    REPLY_RESULT, REPLY_ZERO, REPLY_ADD,
     REPLY_OFFER, REPLY_FORMAT
   } reply;
   switch (header->type) {
@@ -1443,12 +1492,6 @@ static bool reject_deferred_request(IpcConnection client, const MsgHeader *heade
     break;
   case MSG_BROWSER_FORMAT_INFO_V1:
     reply = REPLY_FORMAT;
-    break;
-  case MSG_UPDATE_STATUS_V1:
-  case MSG_UPDATE_CHECK_V1:
-  case MSG_UPDATE_DOWNLOAD_V1:
-  case MSG_UPDATE_APPLY_V1:
-    reply = REPLY_JSON;
     break;
   case MSG_REFRESH_URL:
     reply = REPLY_RESULT;
@@ -1468,11 +1511,6 @@ static bool reject_deferred_request(IpcConnection client, const MsgHeader *heade
             header->type);
 
   switch (reply) {
-  case REPLY_JSON:
-    send_json_reply(client,
-        "{\"ok\":false,\"code\":\"unsupported\","
-        "\"error\":\"Command is unsupported in the Windows lifecycle build\"}");
-    break;
   case REPLY_OFFER: {
     IpcBrowserOffer response = {0};
     ipc_write_exact(client, &response, sizeof(response));
@@ -1909,12 +1947,10 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
       g_config_broadcast_pending = true;
     break;
   }
-#ifndef CDM_WINDOWS_LIFECYCLE
   case MSG_UPDATE_STATUS_V1: {
     DownloadManagerConfig config;
-    config_get(&config);
     CdmUpdateResult result;
-    cdm_update_status_snapshot(&config, CDM_VERSION, &result);
+    update_status(&config, &result);
     char *json = cdm_update_result_json(&result);
     send_json_reply(client_fd, json);
     cdm_update_result_json_free(json);
@@ -1954,7 +1990,7 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     }
     IpcConnection worker_fd = retain_connection(client_fd);
     if (!ipc_connection_valid(worker_fd) || !start_update_check(worker_fd, force)) {
-      if (worker_fd >= 0)
+      if (ipc_connection_valid(worker_fd))
         ipc_client_disconnect(worker_fd);
       send_json_reply(
           client_fd,
@@ -1964,11 +2000,12 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
   }
   case MSG_UPDATE_DOWNLOAD_V1:
   case MSG_UPDATE_APPLY_V1:
-    send_json_reply(
-        client_fd,
-        "{\"ok\":false,\"code\":\"not_available\",\"error\":\"verified download and apply are not available in this build\"}");
+    if (start_update_install(hdr->type == MSG_UPDATE_DOWNLOAD_V1))
+      send_json_reply(client_fd, "{\"ok\":true}");
+    else
+      send_json_reply(client_fd,
+          "{\"ok\":false,\"error\":\"an update is already running or could not start\"}");
     break;
-#endif
   case MSG_IMPORT_JSON_V1: {
     char payload[IPC_MAX_PATH_LEN];
     if (ipc_read_exact(client_fd, payload, hdr->length) != 0)
@@ -2608,6 +2645,17 @@ static bool poll_windows_clients(void) {
 #endif
 
 void ipc_server_poll(int timeout_ms) {
+  int64_t restart_at = atomic_load(&g_update_restart_at);
+  if (restart_at && dm_monotonic_ms() >= restart_at) {
+    atomic_store(&g_update_restart_at, 0);
+#ifdef _WIN32
+    if (ipc_server_request_shutdown() != 0)
+      LOG_ERROR("Could not stop the daemon for the update");
+#else
+    (void)kill(getpid(), SIGTERM);
+#endif
+  }
+
   browser_expire_offers();
 #ifdef _WIN32
   ULONGLONG deadline = GetTickCount64() + (timeout_ms > 0 ? timeout_ms : 0);
@@ -2698,6 +2746,10 @@ void ipc_server_poll(int timeout_ms) {
 }
 
 void ipc_server_stop(void) {
+  while (atomic_load(&g_update_check_workers) || atomic_load(&g_update_install_active))
+    dm_thread_sleep_ms(20);
+  update_progress("", 0, NULL);
+  atomic_store(&g_update_restart_at, 0);
 #ifdef _WIN32
   if (g_win_endpoint)
     ipc_win_request_shutdown(g_win_endpoint);
@@ -3469,6 +3521,7 @@ static void browser_broadcast_offer(const IpcBrowserOffer *offer) {
 
 void ipc_broadcast_status(uint32_t download_id, const char *status,
                           float progress) {
+  call_once(&g_client_mutex_once, initialize_client_mutex);
   const char *text = status ? status : "";
   size_t status_len = strlen(text);
   size_t payload_len =

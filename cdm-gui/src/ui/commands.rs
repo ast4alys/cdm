@@ -5,8 +5,9 @@
 //! entry points, and the list key bindings dispatch through the same policy,
 //! so a command cannot be enabled in one surface and disabled in another.
 
+use super::dialogs::{destination_path, optional};
 use crate::ipc::AddOptions;
-use crate::model::{DownloadRow, Status};
+use crate::model::{DownloadRow, DraftError, Status};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{AppContext as _, Context, Window};
@@ -164,6 +165,132 @@ fn command(
 }
 
 impl RootView {
+    /// Validates the draft, enqueues it through the daemon, then resets the
+    /// form. In preview mode (no daemon) it falls back to a local row.
+    pub(crate) fn submit_add_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .model
+            .downloads
+            .dialogs
+            .is_open(crate::model::Dialog::AddDownload)
+        {
+            return;
+        }
+        match self.model.downloads.dialogs.add.validate() {
+            Ok(speed_limit) => {
+                let add = &self.model.downloads.dialogs.add;
+                let url = add.url.clone();
+                let dest_path = destination_path(&add.folder, &url);
+                let auto = !add.folder_explicit;
+                let options = AddOptions {
+                    cookie: optional(&add.cookie),
+                    referrer: optional(&add.referrer),
+                    extra_headers: optional(&add.headers),
+                    expected_sha256: optional(&add.sha256),
+                    speed_limit_bps: speed_limit,
+                    queue_id: add.queue_id,
+                    auto_directory: auto,
+                    ..Default::default()
+                };
+
+                let outcome = self
+                    .daemon
+                    .as_mut()
+                    .map(|daemon| daemon.add_download(&url, &dest_path, &options, true));
+                match outcome {
+                    Some(Ok(outcome)) if outcome.is_duplicate() => {
+                        self.dialog_error =
+                            Some("This URL is already in the download queue.".to_string());
+                    }
+                    Some(Ok(outcome)) if outcome.result.is_ok() => {
+                        if outcome.id != 0 {
+                            self.show_new_download(outcome.id, url, dest_path, window, cx);
+                        }
+                        self.finish_add_success();
+                        window.close_dialog(cx);
+                    }
+                    Some(Ok(_)) => {
+                        self.dialog_error = Some("The daemon rejected the download.".to_string());
+                    }
+                    Some(Err(_)) => {
+                        self.model.connected = false;
+                        self.dialog_error = Some("Could not reach the daemon.".to_string());
+                    }
+                    None if self.live => {
+                        self.dialog_error = Some("Could not reach the daemon.".to_string());
+                    }
+                    None => {
+                        let id = self.next_local_id();
+                        self.show_new_download(id, url, dest_path, window, cx);
+                        self.finish_add_success();
+                        window.close_dialog(cx);
+                    }
+                }
+            }
+            Err(DraftError::InvalidSpeedLimit(_)) => {
+                self.model.downloads.dialogs.add.advanced = true;
+                self.dialog_error = None;
+            }
+            Err(error) => {
+                self.dialog_error = Some(error.message().to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_add_success(&mut self) {
+        let default_folder = self.model.default_folder.clone();
+        self.model.downloads.dialogs.add.reset(default_folder);
+        self.model.downloads.dialogs.close();
+        self.dialog_error = None;
+    }
+
+    pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = match self.settings.to_request_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.settings_message = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+
+        let Some(daemon) = self.daemon.as_mut() else {
+            self.settings_message = Some(
+                "The daemon is not connected; settings were not saved. Try again when it reconnects."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let request = crate::config::config_request(self.config_version, config);
+        match daemon.config_set(&request) {
+            Ok(response) => match crate::config::parse_config_response(&response) {
+                Ok((version, settings)) => {
+                    self.config_version = version;
+                    self.settings = settings;
+                    self.apply_theme(cx);
+                    self.model.default_folder = self.settings.default_directory.clone();
+                    // `draw_settings()` adopts the saved directory for the
+                    // next Add and clears the explicit-folder flag.
+                    let add = &mut self.model.downloads.dialogs.add;
+                    add.folder = self.settings.default_directory.clone();
+                    add.folder_explicit = false;
+                    self.settings_open = false;
+                    self.settings_view = None;
+                    self.settings_original = None;
+                    self.settings_message = None;
+                    self.list_focus.focus(window, cx);
+                }
+                Err(error) => self.settings_message = Some(error),
+            },
+            Err(error) => {
+                self.settings_message = Some(format!("Could not save settings: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
     /// Run one command for `row_id`. Shared by the toolbar, the `...` menu,
     /// the right-click menu, and the list keyboard bindings; commands the
     /// policy disables are ignored even if a caller reaches this directly.
@@ -187,6 +314,8 @@ impl RootView {
             cx.notify();
             return;
         }
+        self.row_cursor = Some(row_id);
+        let position = self.queue_position();
         match command {
             RowCommand::Open => {
                 crate::platform::open_path(&row.dest_path);
@@ -249,6 +378,7 @@ impl RootView {
                 self.open_delete_confirm(row_id, window, cx);
             }
         }
+        self.restore_queue_position(position);
         cx.notify();
     }
 
@@ -270,6 +400,20 @@ impl RootView {
             }
             _ => {}
         }
+    }
+}
+
+pub(super) fn confirm_browser_offer(
+    client: &mut crate::ipc::IpcClient,
+    model: &crate::offer::OfferModel,
+    destination: &str,
+    selection: &crate::ipc::browser::MediaSelection,
+) -> crate::ipc::Result<crate::ipc::AddOutcome> {
+    let id = model.offer.offer_id;
+    if model.is_v3() {
+        client.browser_confirm_media(id, destination, selection)
+    } else {
+        client.browser_confirm(id, destination, model.auto_filename())
     }
 }
 
@@ -379,7 +523,7 @@ mod tests {
 
         let row = cx.debug_bounds("download-2").expect("row is rendered");
         cx.simulate_click(row.center(), gpui_kit::Modifiers::none());
-        cx.update(|window, cx| window.press("space", cx));
+        cx.update(|window, cx| window.press("ctrl-p", cx));
         assert_eq!(
             view.read_with(cx, |view, _| view
                 .model
@@ -391,7 +535,7 @@ mod tests {
             Status::Paused
         );
 
-        cx.update(|window, cx| window.press("space", cx));
+        cx.update(|window, cx| window.press("ctrl-p", cx));
         assert_eq!(
             view.read_with(cx, |view, _| view
                 .model

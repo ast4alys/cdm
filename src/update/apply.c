@@ -4,23 +4,26 @@
 #include "apply.h"
 
 #include "../platform/paths.h"
+#include "../platform/file_io.h"
 #include "../platform/sha256.h"
 #include "../platform/spawn.h"
 #include "../platform/update.h"
 #include "version.h"
 
 #include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #define CDM_TAR_BLOCK 512
 #define CDM_TAR_MAX_ENTRIES 8192
@@ -28,24 +31,9 @@
 #define CDM_TAR_MAX_TOTAL_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define CDM_TAR_COPY_BUFFER 65536
 
-typedef struct {
-  FILE *file;
-  pid_t child;
-} ArchiveStream;
-
 static void set_error(char *error, size_t error_size, const char *message) {
   if (error && error_size)
     snprintf(error, error_size, "%s", message);
-}
-
-static bool failpoint_hit(const char *name) {
-#ifdef CDM_ENABLE_TEST_FAILPOINTS
-  const char *value = getenv("CDM_UPDATE_FAILPOINT");
-  return value && value[0] && strcmp(value, name) == 0;
-#else
-  (void)name;
-  return false;
-#endif
 }
 
 bool cdm_update_apply_allowed(CdmInstallSource source, char *error,
@@ -63,10 +51,15 @@ bool cdm_update_apply_allowed(CdmInstallSource source, char *error,
     }
     return false;
   }
+#ifdef _WIN32
+  if (source == CDM_INSTALL_SOURCE_MSI)
+    return true;
+#else
   if (source == CDM_INSTALL_SOURCE_PORTABLE ||
       source == CDM_INSTALL_SOURCE_APPIMAGE ||
       source == CDM_INSTALL_SOURCE_APP_BUNDLE)
     return true;
+#endif
   if (source == CDM_INSTALL_SOURCE_SOURCE) {
     set_error(error, error_size,
               "this is a source build; update with "
@@ -95,15 +88,19 @@ bool cdm_update_sha256_file(const char *path,
     return false;
   }
 
-  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) {
-    set_error(error, error_size, "could not open the downloaded asset");
-    return false;
-  }
+#ifdef _WIN32
+  FILE *file = file_fopen(path, "rb");
+#else
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   struct stat info;
-  if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+  FILE *file = fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode)
+                   ? fdopen(fd, "rb")
+                   : NULL;
+  if (!file && fd >= 0)
     close(fd);
-    set_error(error, error_size, "the downloaded asset is not a regular file");
+#endif
+  if (!file) {
+    set_error(error, error_size, "could not open the downloaded asset");
     return false;
   }
 
@@ -111,21 +108,13 @@ bool cdm_update_sha256_file(const char *path,
   sha256_init(&context);
   unsigned char buffer[CDM_TAR_COPY_BUFFER];
   unsigned long long total = 0;
-  bool ok = true;
-  for (;;) {
-    ssize_t got = read(fd, buffer, sizeof(buffer));
-    if (got < 0 && errno == EINTR)
-      continue;
-    if (got < 0) {
-      ok = false;
-      break;
-    }
-    if (got == 0)
-      break;
-    sha256_update(&context, buffer, (size_t)got);
-    total += (unsigned long long)got;
+  size_t got;
+  while ((got = fread(buffer, 1, sizeof(buffer), file)) != 0) {
+    sha256_update(&context, buffer, got);
+    total += got;
   }
-  close(fd);
+  bool ok = !ferror(file);
+  fclose(file);
   if (!ok) {
     set_error(error, error_size, "could not read the downloaded asset");
     return false;
@@ -181,6 +170,22 @@ bool cdm_update_verify_file(const char *path, unsigned long long expected_size,
   }
 
   return cdm_update_verify_digest_hex(digest, signature, error, error_size);
+}
+
+#ifndef _WIN32
+typedef struct {
+  FILE *file;
+  pid_t child;
+} ArchiveStream;
+
+static bool failpoint_hit(const char *name) {
+#ifdef CDM_ENABLE_TEST_FAILPOINTS
+  const char *value = getenv("CDM_UPDATE_FAILPOINT");
+  return value && value[0] && strcmp(value, name) == 0;
+#else
+  (void)name;
+  return false;
+#endif
 }
 
 /* Archive reading -------------------------------------------------------- */
@@ -951,3 +956,5 @@ bool cdm_update_install_root(char *out, size_t out_size) {
   }
   return cdm_update_find_install_root(NULL, out, out_size);
 }
+
+#endif /* !_WIN32 */

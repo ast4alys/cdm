@@ -12,13 +12,9 @@
 #include "../platform/thread.h"
 #include "../platform/update.h"
 #include "../update/apply.h"
-#include "../update/checker.h"
-#include "../update/helper.h"
-#include "../update/manifest.h"
-#include "../update/policy.h"
 #include "../update/service.h"
 #include "../update/state.h"
-#include "../update/version.h"
+#include <curl/curl.h>
 #include "../utils/config.h"
 #include "../utils/i18n.h"
 #include "../utils/log.h"
@@ -1168,7 +1164,6 @@ static const char *arch_name(void) {
 
 /* Update commands -------------------------------------------------------- */
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 static void format_epoch(int64_t epoch, char *out, size_t out_size) {
   if (!out || out_size == 0)
     return;
@@ -1247,6 +1242,9 @@ static void print_daemon_update_status(const cJSON *root) {
   update_state_path(state_path, sizeof(state_path));
   printf("state: %s (%s)\n", state_path,
          file_path_exists(state_path) ? "present" : "missing");
+  const char *error = update_json_string(root, "error");
+  if (error[0])
+    printf("update error: %s\n", error);
   if (strcmp(update_json_string(root, "mode"), "off") == 0)
     puts("automatic checks are disabled");
 }
@@ -1271,7 +1269,10 @@ static int print_daemon_update_check(const cJSON *root) {
       printf("  %s\n", update_json_string(root, "update_command"));
     } else {
       printf("Release notes: %s\n", update_json_string(root, "notes_url"));
-      printf("Download: %s\n", update_json_string(root, "asset_url"));
+      if (update_json_bool(root, "can_apply"))
+        puts("Install with: cdm update apply");
+      else if (update_json_string(root, "asset_url")[0])
+        printf("Download: %s\n", update_json_string(root, "asset_url"));
     }
     return 0;
   }
@@ -1331,35 +1332,15 @@ static int run_update_status(void) {
   DownloadManagerConfig config;
   config_get(&config);
 
-  CdmInstallSource source = cdm_install_source_detect();
-  CdmUpdateState state;
-  char state_path[1024];
-  update_state_path(state_path, sizeof(state_path));
-  bool have_state = cdm_update_state_load(state_path, &state);
-
-  char last_check[64];
-  format_epoch(state.last_check, last_check, sizeof(last_check));
-
-  printf("cdm %s\n", CDM_VERSION);
-  printf("install source: %s (%s)\n", cdm_install_source_name(source),
-         cdm_install_source_is_managed(source) ? "package-managed"
-                                                : "self-managed");
-  const char *command = cdm_install_source_update_command(source);
-  if (command[0])
-    printf("update command: %s\n", command);
-  printf("channel: %s\n", config.update_channel);
-  printf("mode: %s\n", config.update_mode);
-  printf("last check: %s\n", last_check);
-  if (state.latest_version[0])
-    printf("latest known: %s\n", state.latest_version);
-  else
-    puts("latest known: none");
-  if (state.latest_kill_switch)
-    puts("release feed: updates for this release are paused");
-  printf("state: %s (%s)\n", state_path, have_state ? "present" : "missing");
-  if (config.update_mode[0] &&
-      strcmp(config.update_mode, "off") == 0)
-    puts("automatic checks are disabled");
+  CdmUpdateResult result;
+  cdm_update_status_snapshot(&config, CDM_VERSION, &result);
+  char *json = cdm_update_result_json(&result);
+  cJSON *root = json ? cJSON_Parse(json) : NULL;
+  cdm_update_result_json_free(json);
+  if (!root)
+    return 1;
+  print_daemon_update_status(root);
+  cJSON_Delete(root);
   return 0;
 }
 
@@ -1386,310 +1367,24 @@ static int run_update_check(int argc, char **argv) {
   if (via_daemon >= 0)
     return via_daemon;
 
-  CdmUpdateState state;
-  char state_path[1024];
-  update_state_path(state_path, sizeof(state_path));
-  (void)cdm_update_state_load(state_path, &state);
-  cdm_update_state_ensure_salt(&state);
-
-  time_t now = time(NULL);
-  if (!force &&
-      !cdm_update_should_check(config.update_mode,
-                               config.update_check_interval_hours,
-                               state.install_salt, (int64_t)now,
-                               state.last_check)) {
-    int64_t next = cdm_update_next_check_time(
-        config.update_mode, config.update_check_interval_hours,
-        state.install_salt, state.last_check);
-    char when[64];
-    format_epoch(next, when, sizeof(when));
-    printf("Update check skipped; next check at %s.\n", when);
-    return 0;
-  }
-
-  char url[CDM_UPDATE_URL_MAX];
-  if (config.update_base_url[0])
-    snprintf(url, sizeof(url), "%s", config.update_base_url);
-  else
-    cdm_update_default_url(config.update_channel, url, sizeof(url));
-
-  char user_agent[256];
-  snprintf(user_agent, sizeof(user_agent), "cdm/%s (%s; %s; %s)", CDM_VERSION,
-           platform_name(), arch_name(), config.update_channel);
-
-  char *body = malloc(CDM_UPDATE_MANIFEST_MAX_BYTES + 1);
-  if (!body) {
-    puts("Update check failed: out of memory.");
+  if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    fputs("Update check failed: could not initialize libcurl.\n", stderr);
     return 1;
   }
-  size_t body_size = 0;
-  char etag[CDM_UPDATE_ETAG_MAX] = {0};
-  char error[256] = {0};
-  CdmUpdateFetchResult fetched =
-      cdm_update_fetch(url, state.etag, user_agent, &config, body,
-                       CDM_UPDATE_MANIFEST_MAX_BYTES + 1, &body_size, etag,
-                       sizeof(etag), error, sizeof(error));
-
-  state.last_check = (int64_t)now;
-  (void)cdm_update_state_ensure_salt(&state);
-  if (fetched == CDM_UPDATE_FETCH_OK || fetched == CDM_UPDATE_FETCH_NOT_MODIFIED) {
-    snprintf(state.etag, sizeof(state.etag), "%s", etag);
-    snprintf(state.channel, sizeof(state.channel), "%.7s",
-             config.update_channel);
-  }
-  bool saved = cdm_update_state_save(state_path, &state);
-  if (!saved)
-    fprintf(stderr, "cdm: could not save update state to %s\n", state_path);
-
-  if (fetched == CDM_UPDATE_FETCH_ERROR ||
-      fetched == CDM_UPDATE_FETCH_TOO_LARGE ||
-      fetched == CDM_UPDATE_FETCH_INSECURE) {
-    fprintf(stderr, "Update check failed: %s\n", error[0] ? error : "unknown error");
-    free(body);
+  CdmUpdateResult result;
+  (void)cdm_update_check_run(&config, CDM_VERSION, force, &result);
+  curl_global_cleanup();
+  char *json = cdm_update_result_json(&result);
+  cJSON *root = json ? cJSON_Parse(json) : NULL;
+  cdm_update_result_json_free(json);
+  if (!root)
     return 1;
-  }
-
-  if (fetched == CDM_UPDATE_FETCH_NOT_MODIFIED) {
-    if (state.latest_kill_switch)
-      printf("Release %s is paused by the update feed.\n",
-             state.latest_version);
-    else if (state.latest_version[0] &&
-        cdm_semver_compare_strings(CDM_VERSION, state.latest_version) >= 0)
-      printf("cdm %s is up to date.\n", CDM_VERSION);
-    else if (state.latest_version[0])
-      printf("A newer release %s is still available.\n", state.latest_version);
-    else
-      printf("cdm %s is up to date (manifest not modified).\n", CDM_VERSION);
-    free(body);
-    return 0;
-  }
-
-  CdmUpdateManifest manifest;
-  if (!cdm_update_manifest_parse(body, body_size, &manifest, error,
-                                 sizeof(error))) {
-    fprintf(stderr, "Update check failed: %s\n", error);
-    free(body);
-    return 1;
-  }
-  free(body);
-
-  snprintf(state.latest_version, sizeof(state.latest_version), "%s",
-           manifest.version);
-  snprintf(state.channel, sizeof(state.channel), "%.7s", manifest.channel);
-  snprintf(state.latest_notes_url, sizeof(state.latest_notes_url), "%s",
-           manifest.notes_url);
-  snprintf(state.latest_min_supported, sizeof(state.latest_min_supported), "%s",
-           manifest.min_supported);
-  state.latest_rollout = manifest.rollout;
-  state.latest_kill_switch = manifest.kill_switch;
-  state.latest_asset_url[0] = '\0';
-  state.latest_asset_format[0] = '\0';
-  state.latest_asset_sha256[0] = '\0';
-  state.latest_asset_signature[0] = '\0';
-  state.latest_asset_size = 0;
-  const CdmUpdateAsset *asset = cdm_update_manifest_select_asset(
-      &manifest, platform_name(), arch_name(),
-      cdm_update_platform_formats(platform_name()));
-  if (asset) {
-    snprintf(state.latest_asset_url, sizeof(state.latest_asset_url), "%s",
-             asset->url);
-    snprintf(state.latest_asset_format, sizeof(state.latest_asset_format), "%s",
-             asset->format);
-    snprintf(state.latest_asset_sha256, sizeof(state.latest_asset_sha256), "%s",
-             asset->sha256);
-    snprintf(state.latest_asset_signature,
-             sizeof(state.latest_asset_signature), "%s", asset->signature);
-    state.latest_asset_size = asset->size;
-  }
-  if (strcmp(state.downloaded_version, manifest.version) != 0) {
-    state.downloaded_version[0] = '\0';
-    state.downloaded_path[0] = '\0';
-  }
-  (void)cdm_update_state_save(state_path, &state);
-
-  CdmUpdatePolicy policy = {
-      .mode = config.update_mode,
-      .channel = config.update_channel,
-      .manifest_channel = manifest.channel,
-      .check_interval_hours = config.update_check_interval_hours,
-      .pinned_version = config.update_pinned_version,
-      .current_version = CDM_VERSION,
-      .latest_version = manifest.version,
-      .min_supported = manifest.min_supported,
-      .skipped_version = state.skipped_version,
-      .rollout = manifest.rollout,
-      .kill_switch = manifest.kill_switch,
-      .install_salt = state.install_salt,
-  };
-  CdmUpdateDecision decision = cdm_update_decide(&policy);
-
-  CdmInstallSource source = cdm_install_source_detect();
-  switch (decision) {
-  case CDM_UPDATE_UPDATE: {
-    printf("A newer release %s is available (current %s).\n", manifest.version,
-           CDM_VERSION);
-    if (cdm_install_source_is_managed(source)) {
-      printf("cdm is installed by %s; use your package manager:\n",
-             cdm_install_source_name(source));
-      printf("  %s\n", cdm_install_source_update_command(source));
-    } else {
-      const char *asset_url = asset ? asset->url : manifest.notes_url;
-      printf("Release notes: %s\n", manifest.notes_url);
-      printf("Download: %s\n", asset_url);
-    }
-    break;
-  }
-  case CDM_UPDATE_UP_TO_DATE:
-    printf("cdm %s is up to date.\n", CDM_VERSION);
-    break;
-  case CDM_UPDATE_DISABLED:
-    puts("Updates are disabled (update.mode = \"off\").");
-    break;
-  case CDM_UPDATE_ROLLOUT_PENDING:
-    printf("Release %s is available but not yet offered to this installation.\n",
-           manifest.version);
-    break;
-  case CDM_UPDATE_PINNED:
-    printf("Release %s is available; update.pinned_version is set to %s.\n",
-           manifest.version, config.update_pinned_version);
-    break;
-  case CDM_UPDATE_SKIPPED:
-    printf("Release %s is skipped for this installation.\n", manifest.version);
-    break;
-  case CDM_UPDATE_UNSUPPORTED:
-    printf("This cdm is older than %s's minimum supported version (%s);"
-           " install the release manually.\n",
-           manifest.version, manifest.min_supported);
-    break;
-  case CDM_UPDATE_KILLED:
-    printf("Release %s is paused by the update feed.\n", manifest.version);
-    break;
-  case CDM_UPDATE_CHANNEL_MISMATCH:
-    fprintf(stderr, "Update metadata is for the %s channel, not %s.\n",
-            manifest.channel, config.update_channel);
-    return 1;
-  case CDM_UPDATE_INVALID:
-  default:
-    fprintf(stderr, "Update metadata is invalid.\n");
-    return 1;
-  }
-  return 0;
+  int rc = print_daemon_update_check(root);
+  cJSON_Delete(root);
+  return rc;
 }
 
-/* Verified download and apply ------------------------------------------- */
-
-static bool update_asset_name(const char *url, char *out, size_t out_size) {
-  const char *base = strrchr(url, '/');
-  base = base ? base + 1 : url;
-  size_t used = 0;
-  for (const char *p = base; *p && *p != '?' && *p != '#'; p++) {
-    unsigned char c = (unsigned char)*p;
-    if (isalnum(c) || c == '.' || c == '-' || c == '_') {
-      if (used + 1 < out_size)
-        out[used++] = (char)c;
-    } else if (used + 1 < out_size) {
-      out[used++] = '_';
-    }
-  }
-  out[used] = '\0';
-  if (used == 0)
-    snprintf(out, out_size, "asset");
-  return true;
-}
-
-static bool update_download_path(const CdmUpdateState *state, char *out,
-                                 size_t out_size) {
-  char state_dir[1024];
-  cdm_path_dir(CDM_PATH_STATE, state_dir, sizeof(state_dir));
-  char directory[1400];
-  if (snprintf(directory, sizeof(directory), "%s/updates/%s", state_dir,
-               state->latest_version) >= (int)sizeof(directory))
-    return false;
-  if (cdm_path_create(directory) != 0)
-    return false;
-  char name[160];
-  update_asset_name(state->latest_asset_url, name, sizeof(name));
-  if (snprintf(out, out_size, "%s/%s", directory, name) >= (int)out_size)
-    return false;
-  return true;
-}
-
-static int update_fetch_asset(const DownloadManagerConfig *config,
-                              CdmUpdateState *state, const char *state_path) {
-  if (!state->latest_version[0]) {
-    fputs("No release information yet; run `cdm update check` first.\n",
-          stderr);
-    return 1;
-  }
-  if (strcmp(state->latest_asset_format, "tarball") != 0 &&
-      strcmp(state->latest_asset_format, "appimage") != 0) {
-    fprintf(stderr, "The %s asset format is not supported for self-update.\n",
-            state->latest_asset_format[0] ? state->latest_asset_format
-                                          : "unknown");
-    return 1;
-  }
-  if (state->latest_asset_size == 0 || !state->latest_asset_sha256[0]) {
-    fputs("The manifest has no size or checksum for this asset.\n", stderr);
-    return 1;
-  }
-
-  char destination[1800];
-  if (!update_download_path(state, destination, sizeof(destination))) {
-    fputs("Could not prepare the update download directory.\n", stderr);
-    return 1;
-  }
-
-  char error[256] = {0};
-  if (file_path_exists(destination) &&
-      cdm_update_verify_file(destination, state->latest_asset_size,
-                             state->latest_asset_sha256,
-                             state->latest_asset_signature, error,
-                             sizeof(error))) {
-    snprintf(state->downloaded_version, sizeof(state->downloaded_version),
-             "%s", state->latest_version);
-    snprintf(state->downloaded_path, sizeof(state->downloaded_path), "%s",
-             destination);
-    if (!cdm_update_state_save(state_path, state))
-      fprintf(stderr, "cdm: could not save update state to %s\n", state_path);
-    printf("Using the existing verified download: %s\n", destination);
-    return 0;
-  }
-
-  if (!cdm_update_mode_online(config->update_mode)) {
-    fputs("Updates are disabled (update.mode = \"off\").\n", stderr);
-    return 1;
-  }
-
-  CdmUpdateFetchResult fetched =
-      cdm_update_download(state->latest_asset_url, destination,
-                          state->latest_asset_size, config, error,
-                          sizeof(error));
-  if (fetched != CDM_UPDATE_FETCH_OK) {
-    fprintf(stderr, "Update download failed: %s\n",
-            error[0] ? error : "unknown error");
-    return 1;
-  }
-  if (!cdm_update_verify_file(destination, state->latest_asset_size,
-                              state->latest_asset_sha256,
-                              state->latest_asset_signature, error,
-                              sizeof(error))) {
-    fprintf(stderr, "Update verification failed: %s\n",
-            error[0] ? error : "unknown error");
-    (void)file_remove(destination);
-    return 1;
-  }
-
-  snprintf(state->downloaded_version, sizeof(state->downloaded_version), "%s",
-           state->latest_version);
-  snprintf(state->downloaded_path, sizeof(state->downloaded_path), "%s",
-           destination);
-  if (!cdm_update_state_save(state_path, state))
-    fprintf(stderr, "cdm: could not save update state to %s\n", state_path);
-  printf("Downloaded cdm %s (size and SHA-256 verified): %s\n",
-         state->latest_version, destination);
-  return 0;
-}
-
+#ifndef _WIN32
 static const char *update_root_option(int argc, char **argv, const char *sub,
                                       bool *valid) {
   const char *root = NULL;
@@ -1699,25 +1394,6 @@ static const char *update_root_option(int argc, char **argv, const char *sub,
       root = argv[++i];
     } else {
       fprintf(stderr, "Usage: cdm update %s [--root PATH]\n", sub);
-      *valid = false;
-      return NULL;
-    }
-  }
-  return root;
-}
-
-static const char *update_apply_option(int argc, char **argv, bool *restart,
-                                       bool *valid) {
-  const char *root = NULL;
-  *restart = false;
-  *valid = true;
-  for (int i = 3; i < argc; i++) {
-    if (strcmp(argv[i], "--root") == 0 && i + 1 < argc && !root) {
-      root = argv[++i];
-    } else if (strcmp(argv[i], "--restart") == 0) {
-      *restart = true;
-    } else {
-      fputs("Usage: cdm update apply [--root PATH] [--restart]\n", stderr);
       *valid = false;
       return NULL;
     }
@@ -1737,179 +1413,17 @@ static bool resolve_update_root(const char *argument, char *out,
   return true;
 }
 
-static int run_update_download(int argc, char **argv) {
-  bool valid = true;
-  const char *root = update_root_option(argc, argv, "download", &valid);
-  (void)root; /* download does not need an install root */
-  if (!valid)
-    return 1;
-
-  DownloadManagerConfig config;
-  config_get(&config);
-  CdmInstallSource source = cdm_install_source_detect();
-  if (cdm_install_source_is_managed(source)) {
-    printf("cdm is installed by %s; use your package manager:\n  %s\n",
-           cdm_install_source_name(source),
-           cdm_install_source_update_command(source));
-    return 1;
-  }
-
-  CdmUpdateState state;
-  char state_path[1024];
-  update_state_path(state_path, sizeof(state_path));
-  (void)cdm_update_state_load(state_path, &state);
-  if (state.latest_kill_switch) {
-    fprintf(stderr, "Release %s is paused by the update feed; not downloading.\n",
-            state.latest_version);
-    return 1;
-  }
-  return update_fetch_asset(&config, &state, state_path);
-}
-
-static int run_update_apply(int argc, char **argv) {
-  bool valid = true;
-  bool restart = false;
-  const char *root_option =
-      update_apply_option(argc, argv, &restart, &valid);
-  if (!valid)
-    return 1;
-
-  DownloadManagerConfig config;
-  config_get(&config);
-  CdmInstallSource source = cdm_install_source_detect();
-  char refusal[256] = {0};
-  if (!cdm_update_apply_allowed(source, refusal, sizeof(refusal))) {
-    fprintf(stderr, "%s\n", refusal[0] ? refusal : "self-update is refused");
-    return 1;
-  }
-
-  CdmUpdateState state;
-  char state_path[1024];
-  update_state_path(state_path, sizeof(state_path));
-  (void)cdm_update_state_load(state_path, &state);
-  if (!state.latest_version[0]) {
-    fputs("No release information yet; run `cdm update check` first.\n",
-          stderr);
-    return 1;
-  }
-  if (state.latest_kill_switch) {
-    fprintf(stderr, "Release %s is paused by the update feed; not applying.\n",
-            state.latest_version);
-    return 1;
-  }
-
-  if (strcmp(state.downloaded_version, state.latest_version) != 0 ||
-      !state.downloaded_path[0]) {
-    int downloaded = update_fetch_asset(&config, &state, state_path);
-    if (downloaded != 0)
-      return downloaded;
-  }
-
-  char error[256] = {0};
-  char restart_exe[1600] = {0};
-  if (strcmp(state.latest_asset_format, "appimage") == 0) {
-    const char *target = getenv("APPIMAGE");
-    if (!target || !target[0]) {
-      fputs("This looks like an AppImage install, but $APPIMAGE is not set.\n",
-            stderr);
-      return 1;
-    }
-    char backup[1400];
-    if (snprintf(backup, sizeof(backup), "%s.previous", target) >=
-        (int)sizeof(backup)) {
-      fputs("The AppImage path is too long.\n", stderr);
-      return 1;
-    }
-    if (!cdm_platform_update_replace_file(target, state.downloaded_path, backup,
-                                          error, sizeof(error))) {
-      fprintf(stderr, "Could not install the update: %s\n", error);
-      return 1;
-    }
-    snprintf(state.previous_path, sizeof(state.previous_path), "%s", backup);
-    snprintf(state.previous_version, sizeof(state.previous_version), "%s",
-             state.installed_version[0] ? state.installed_version : CDM_VERSION);
-    snprintf(restart_exe, sizeof(restart_exe), "%s", target);
-  } else {
-    char root[1024];
-    if (!resolve_update_root(root_option, root, sizeof(root))) {
-      fputs("No versioned self-managed install was found; pass --root or set\n"
-            "CDM_UPDATE_INSTALL_ROOT to the directory containing "
-            "`current` and `versions`.\n",
-            stderr);
-      return 1;
-    }
-    CdmUpdateApplyStatus status = cdm_update_apply_archive(
-        state.downloaded_path, root, state.latest_version,
-        state.latest_asset_size, state.latest_asset_sha256,
-        state.latest_asset_signature, error, sizeof(error));
-    if (status == CDM_UPDATE_APPLY_VERIFY_FAILED) {
-      fprintf(stderr, "Update verification failed: %s\n", error);
-      return 1;
-    }
-    if (status != CDM_UPDATE_APPLY_OK) {
-      fprintf(stderr, "Could not install the update: %s\n",
-              error[0] ? error : "unknown error");
-      return 1;
-    }
-    snprintf(state.previous_version, sizeof(state.previous_version), "%s",
-             CDM_VERSION);
-    state.previous_path[0] = '\0';
-    snprintf(restart_exe, sizeof(restart_exe), "%s/current/bin/cdm", root);
-    char recorded[CDM_UPDATE_APPLY_VERSION_MAX];
-    char marker[1200];
-    if (snprintf(marker, sizeof(marker), "%s/.previous", root) <
-            (int)sizeof(marker) &&
-        file_path_exists(marker)) {
-      FILE *file = fopen(marker, "rb");
-      if (file) {
-        size_t got = fread(recorded, 1, sizeof(recorded) - 1, file);
-        fclose(file);
-        recorded[got] = '\0';
-        recorded[strcspn(recorded, "\r\n")] = '\0';
-        if (recorded[0])
-          snprintf(state.previous_version, sizeof(state.previous_version),
-                   "%s", recorded);
-      }
-    }
-  }
-
-  snprintf(state.installed_version, sizeof(state.installed_version), "%s",
-           state.latest_version);
-  if (!cdm_update_state_save(state_path, &state))
-    fprintf(stderr, "cdm: could not save update state to %s\n", state_path);
-
-  printf("Installed cdm %s.\n", state.latest_version);
-  if (state.previous_version[0])
-    printf("The previous version (%s) is retained for rollback.\n",
-           state.previous_version);
-  if (restart && restart_exe[0]) {
-    IpcProcessId daemon_pid = 0;
-    bool have_daemon = ipc_server_get_pid(&daemon_pid) > 0 && daemon_pid > 0;
-    if (cdm_update_spawn_restart(restart_exe,
-                                 have_daemon ? daemon_pid : 0) == 0) {
-      if (have_daemon) {
-#ifdef _WIN32
-        (void)ipc_server_request_shutdown();
-#else
-        (void)kill(daemon_pid, SIGTERM);
-#endif
-      }
-      puts("Restarting the daemon...");
-    } else {
-      fputs("Could not start the restart helper; restart cdm manually.\n",
-            stderr);
-    }
-  } else {
-    puts("Restart cdm (and the daemon) to run the new version.");
-  }
-  return 0;
-}
-
 static int run_update_rollback(int argc, char **argv) {
   bool valid = true;
   const char *root_option = update_root_option(argc, argv, "rollback", &valid);
   if (!valid)
     return 1;
+
+  char refusal[256];
+  if (!cdm_update_apply_allowed(cdm_install_source_detect(), refusal, sizeof(refusal))) {
+    fprintf(stderr, "%s\n", refusal);
+    return 1;
+  }
 
   CdmUpdateState state;
   char state_path[1024];
@@ -1974,6 +1488,134 @@ static int run_update_rollback(int argc, char **argv) {
   return 0;
 }
 
+#endif
+
+static cJSON *update_exchange(IpcConnection sock, MsgType type) {
+  char *json = config_exchange(sock, type, NULL);
+  cJSON *root = json ? cJSON_Parse(json) : NULL;
+  free(json);
+  return root;
+}
+
+static void print_update_phase(const char *phase, unsigned progress, void *context) {
+  (void)context;
+  if (strcmp(phase, "checking") == 0)
+    puts("Checking the signed update feed…");
+  else if (strcmp(phase, "downloading") == 0 && progress % 10 == 0)
+    printf("Downloading update (%u%%)\n", progress);
+  else if (strcmp(phase, "verifying") == 0)
+    puts("Verifying update…");
+  else if (strcmp(phase, "applying") == 0)
+    puts("Installing update…");
+}
+
+static int install_via_daemon(IpcConnection sock, bool download_only) {
+  cJSON *reply = update_exchange(sock, download_only ? MSG_UPDATE_DOWNLOAD_V1
+                                                      : MSG_UPDATE_APPLY_V1);
+  if (!update_json_bool(reply, "ok")) {
+    const char *error = update_json_string(reply, "error");
+    fprintf(stderr, "Update failed: %s\n", error[0] ? error : "daemon did not accept the update request");
+    cJSON_Delete(reply);
+    return 1;
+  }
+  cJSON_Delete(reply);
+
+  char previous_phase[16] = {0};
+  unsigned previous_progress = 0;
+  int64_t deadline = dm_monotonic_ms() + 600000;
+  while (dm_monotonic_ms() < deadline) {
+    reply = update_exchange(sock, MSG_UPDATE_STATUS_V1);
+    if (!reply)
+      break;
+    const char *phase = update_json_string(reply, "phase");
+    if (strcmp(phase, "restarting") == 0 || strcmp(phase, "downloaded") == 0) {
+      puts(download_only ? "Downloaded and verified the update." : "Update ready. Restarting cdm.");
+      cJSON_Delete(reply);
+      return 0;
+    }
+    if (strcmp(phase, "failed") == 0) {
+      fprintf(stderr, "Update failed: %s\n", update_json_string(reply, "error"));
+      cJSON_Delete(reply);
+      return 1;
+    }
+    unsigned progress = (unsigned)update_json_int(reply, "progress") / 10 * 10;
+    if (strcmp(phase, previous_phase) != 0 || progress != previous_progress) {
+      print_update_phase(phase, progress, NULL);
+      snprintf(previous_phase, sizeof(previous_phase), "%s", phase);
+      previous_progress = progress;
+    }
+    cJSON_Delete(reply);
+    dm_thread_sleep_ms(200);
+  }
+  fputs("Update status is no longer available. Run cdm update status to check the result.\n", stderr);
+  return 1;
+}
+
+static int run_update_install(int argc, char **argv, bool download_only) {
+  CdmUpdateInstallOptions options = {.download_only = download_only};
+  for (int i = 3; i < argc; i++) {
+#ifndef _WIN32
+    if (strcmp(argv[i], "--root") == 0 && !options.root && i + 1 < argc) {
+      options.root = argv[++i];
+      continue;
+    }
+    if (!download_only && strcmp(argv[i], "--restart") == 0) {
+      options.restart = true;
+      continue;
+    }
+#endif
+    fputs("Invalid update option.\n", stderr);
+    return 1;
+  }
+
+  uint16_t version;
+  IpcConnection sock = connect_update_daemon(&version);
+  if (ipc_connection_valid(sock)) {
+    int rc;
+    if (options.root && !download_only) {
+      fputs("Stop the daemon before applying to an explicit install root.\n", stderr);
+      rc = 1;
+    } else {
+      rc = install_via_daemon(sock, download_only);
+    }
+    ipc_client_disconnect(sock);
+    return rc;
+  }
+
+  IpcDaemonLock lock;
+  if (ipc_daemon_lock_acquire(&lock) != 0) {
+    fputs("Could not connect to the running daemon for the update.\n", stderr);
+    return 1;
+  }
+  options.wait_pid = (unsigned long)dm_current_process_id();
+  if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    ipc_daemon_lock_release(lock);
+    fputs("Update failed: could not initialize libcurl.\n", stderr);
+    return 1;
+  }
+  DownloadManagerConfig config;
+  config_get(&config);
+  CdmUpdateResult result;
+  bool ok = cdm_update_install(&config, CDM_VERSION, &options,
+                               print_update_phase, NULL, &result);
+  curl_global_cleanup();
+  ipc_daemon_lock_release(lock);
+  if (!ok) {
+    fprintf(stderr, "Update failed: %s\n", result.error);
+    return 1;
+  }
+  if (download_only)
+    printf("Downloaded and verified cdm %s.\n", result.latest_version);
+#ifdef _WIN32
+  else
+    printf("Verified cdm %s. Starting Windows setup.\n", result.latest_version);
+#else
+  else
+    printf("Installed cdm %s.\n", result.latest_version);
+#endif
+  return 0;
+}
+
 static int run_update(int argc, char **argv) {
   const char *sub = argc >= 3 ? argv[2] : "";
   if (strcmp(sub, "status") == 0 && argc == 3)
@@ -1981,12 +1623,17 @@ static int run_update(int argc, char **argv) {
   if (strcmp(sub, "check") == 0)
     return run_update_check(argc, argv);
   if (strcmp(sub, "download") == 0)
-    return run_update_download(argc, argv);
+    return run_update_install(argc, argv, true);
   if (strcmp(sub, "apply") == 0)
-    return run_update_apply(argc, argv);
+    return run_update_install(argc, argv, false);
+#ifndef _WIN32
   if (strcmp(sub, "rollback") == 0)
     return run_update_rollback(argc, argv);
+#endif
   fprintf(stderr,
+#ifdef _WIN32
+          "Usage: cdm update <status|check [--force]|download|apply>\n"
+#else
           "Usage: cdm update <status|check|download|apply|rollback> [options]\n"
           "  status           Show the install source, channel, and last check\n"
           "  check [--force]  Fetch the update manifest for the channel\n"
@@ -1994,11 +1641,12 @@ static int run_update(int argc, char **argv) {
           "  apply            Stage and activate a verified update\n"
           "                   (--root PATH for a bundle, --restart for the daemon)\n"
           "  rollback         Return to the previous version\n"
-          "apply and rollback accept --root PATH for a versioned bundle\n");
+          "apply and rollback accept --root PATH for a versioned bundle\n"
+#endif
+  );
   return 1;
 }
 
-#endif
 static void doctor_path(const char *label, const char *path) {
   printf("  %-12s %s (%s)\n", label, path,
          file_path_exists(path) ? "present" : "missing");
@@ -2191,11 +1839,8 @@ int run_cli(int argc, char **argv) {
     fclose(probe);
   }
 
-#ifndef CDM_WINDOWS_LIFECYCLE
-  /* Update checks are local: they read config and state, not the daemon. */
   if (argc >= 2 && strcmp(argv[1], "update") == 0)
     return run_update(argc, argv);
-#endif
 
   /* ---------- connect to daemon ---------- */
   uint16_t daemon_version = 1;

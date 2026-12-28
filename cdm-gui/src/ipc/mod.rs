@@ -1142,7 +1142,10 @@ impl IpcClient {
     }
 
     fn connect_with_stop(timeout: Duration, stop: Option<Arc<AtomicBool>>) -> Result<Self> {
-        let path = socket_path()?;
+        Self::connect_at(socket_path()?, timeout, stop)
+    }
+
+    fn connect_at(path: PathBuf, timeout: Duration, stop: Option<Arc<AtomicBool>>) -> Result<Self> {
         let (stream, version) = open_and_negotiate(&path, timeout, stop.clone())?;
         Ok(Self {
             stream,
@@ -1352,7 +1355,7 @@ impl IpcClient {
         self.read_json_reply()
     }
 
-    /// `MSG_UPDATE_DOWNLOAD_V1`: reserved until verified download lands.
+    /// `MSG_UPDATE_DOWNLOAD_V1`: start a verified download.
     pub fn update_download(&mut self) -> Result<Value> {
         if self.version < 19 {
             return Err(IpcError::Unsupported {
@@ -1365,7 +1368,7 @@ impl IpcClient {
         self.read_json_reply()
     }
 
-    /// `MSG_UPDATE_APPLY_V1`: reserved until verified apply lands.
+    /// `MSG_UPDATE_APPLY_V1`: start a verified installation.
     pub fn update_apply(&mut self) -> Result<Value> {
         if self.version < 19 {
             return Err(IpcError::Unsupported {

@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 
+from update_signing_fixture import sign_feed
+
 MSG_HELLO = 41
 MSG_RELOAD_CONFIG = 11
 MSG_SUBSCRIBE_V2 = 34
@@ -59,8 +61,11 @@ def make_server(feed: Feed):
             pass
 
         def do_GET(self) -> None:  # noqa: N802
-            feed.requests += 1
             body = feed.manifest()
+            if self.path.endswith(".sig"):
+                body = sign_feed(body)
+            else:
+                feed.requests += 1
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("ETag", f'"{feed.version}"')

@@ -45,7 +45,6 @@ static char g_old_daemon_log_path[1024] = {0};
 enum { TRAY_NONE, TRAY_PAUSE_ALL, TRAY_RESUME_ALL, TRAY_QUIT };
 static _Atomic int g_tray_request = TRAY_NONE;
 
-#ifndef CDM_WINDOWS_LIFECYCLE
 /* Update checks are daemon-owned and run on a separate, low-priority thread so
  * a slow feed never blocks scheduler_tick(). */
 static _Atomic bool g_update_stop = false;
@@ -115,7 +114,6 @@ static void stop_update_thread(void) {
   (void)dm_thread_join(&g_update_thread, NULL);
   g_update_thread_started = false;
 }
-#endif
 
 static void request_tray_action(void *user_data) {
   atomic_store(&g_tray_request, (int)(intptr_t)user_data);
@@ -452,9 +450,7 @@ int run_daemon(void) {
     ipc_daemon_lock_release(lock_fd);
     return 1;
   }
-#ifndef CDM_WINDOWS_LIFECYCLE
   start_update_thread();
-#endif
 
   signal(SIGINT, request_shutdown);
   signal(SIGTERM, request_shutdown);
@@ -507,9 +503,7 @@ int run_daemon(void) {
   LOG_INFO("Received shutdown signal, cleaning up");
   if (tray_started)
     tray_shutdown();
-#ifndef CDM_WINDOWS_LIFECYCLE
   stop_update_thread();
-#endif
   ipc_server_stop();
   scheduler_shutdown();
   db_close();

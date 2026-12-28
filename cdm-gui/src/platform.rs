@@ -34,24 +34,98 @@ pub(crate) fn main_window_geometry(
     preferred_size: Size<Pixels>,
     minimum_size: Size<Pixels>,
 ) -> (WindowBounds, Size<Pixels>) {
-    if cfg!(windows) {
-        use gpui_kit::{px, size};
+    let bounds = cx.primary_display().map_or_else(
+        || Bounds::centered(None, preferred_size, cx),
+        |display| window_bounds_in_work_area(display.visible_bounds(), preferred_size),
+    );
+    (
+        WindowBounds::Windowed(bounds),
+        minimum_size.min(&bounds.size),
+    )
+}
 
-        let preferred_size = size(px(1000.), px(640.));
-        let bounds = cx.primary_display().map_or_else(
-            || Bounds::centered(None, preferred_size, cx),
-            |display| window_bounds_in_work_area(display.visible_bounds(), preferred_size),
-        );
-        (
-            WindowBounds::Windowed(bounds),
-            minimum_size.min(&bounds.size),
-        )
-    } else {
-        (
-            WindowBounds::Windowed(Bounds::centered(None, preferred_size, cx)),
-            minimum_size,
-        )
+pub(crate) fn main_window_titlebar() -> gpui_kit::TitlebarOptions {
+    gpui_kit::TitlebarOptions {
+        title: Some("CDM".into()),
+        // GPUI Kit supplies the caption and Win32 hit regions on Windows.
+        appears_transparent: cfg!(windows),
+        ..Default::default()
     }
+}
+
+pub(crate) fn preferred_window_decorations(cx: &App, tiling: bool) -> gpui_kit::WindowDecorations {
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        linux_window_decorations(cx.compositor_name(), &desktop, tiling)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cx, tiling);
+        gpui_kit::WindowDecorations::Server
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_window_decorations(
+    compositor: &str,
+    desktop: &str,
+    tiling: bool,
+) -> gpui_kit::WindowDecorations {
+    use gpui_kit::WindowDecorations;
+
+    // Mutter needs the client to draw the frame on native Wayland windows.
+    if !tiling && compositor == "Wayland" && desktop.to_ascii_lowercase().contains("gnome") {
+        WindowDecorations::Client
+    } else {
+        WindowDecorations::Server
+    }
+}
+
+pub(crate) fn supports_negotiated_client_decorations() -> bool {
+    cfg!(target_os = "linux")
+}
+
+fn has_linux_client_frame(window: &gpui_kit::Window) -> bool {
+    supports_negotiated_client_decorations()
+        && matches!(
+            window.window_decorations(),
+            gpui_kit::Decorations::Client { .. }
+        )
+}
+
+pub(crate) fn draws_main_titlebar(window: &gpui_kit::Window, tiling: bool) -> bool {
+    !window.is_fullscreen() && (cfg!(windows) || (!tiling && has_linux_client_frame(window)))
+}
+
+pub(crate) fn missing_client_window_buttons(
+    _window: &gpui_kit::Window,
+    _cx: &App,
+) -> Vec<gpui_kit::WindowButton> {
+    #[cfg(target_os = "linux")]
+    if has_linux_client_frame(_window) {
+        use gpui_kit::{WindowButton, WindowButtonLayout};
+
+        let layout = _cx
+            .button_layout()
+            .unwrap_or_else(WindowButtonLayout::linux_default);
+        let supported = _window.window_controls();
+        return [
+            (WindowButton::Minimize, supported.minimize),
+            (WindowButton::Maximize, supported.maximize),
+            (WindowButton::Close, true),
+        ]
+        .into_iter()
+        .filter_map(|(button, supported)| {
+            (supported
+                && !layout.left.contains(&Some(button))
+                && !layout.right.contains(&Some(button)))
+            .then_some(button)
+        })
+        .collect();
+    }
+
+    Vec::new()
 }
 
 fn window_bounds_in_work_area(
@@ -367,32 +441,146 @@ fn spawn(opener: &str, target: &str) -> bool {
         .is_ok()
 }
 
-// GPUI Fast disables client-side resize gestures on Linux. The window manager
-// still controls native resize, maximize, and tiling.
-pub(crate) const FIT_BROWSER_OFFER_WINDOW: bool = cfg!(any(windows, target_os = "linux"));
-
-pub(crate) fn can_fit_browser_offer(
-    window: &gpui_kit::Window,
-    initial: Size<Pixels>,
-    requested: Size<Pixels>,
-) -> bool {
-    if !cfg!(target_os = "linux") {
-        return true;
+pub(crate) fn browser_offer_window_options(
+    cx: &mut App,
+    preferred: Size<Pixels>,
+    margin: Pixels,
+) -> gpui_kit::WindowOptions {
+    let tiling = is_tiling_session();
+    let compact = cfg!(any(target_os = "linux", windows)) && !tiling;
+    let owner = cx.active_window().and_then(|handle| {
+        handle
+            .update(cx, |_, window, cx| window.display(cx))
+            .ok()
+            .flatten()
+    });
+    let display = owner
+        .or_else(|| invoking_display(cx))
+        .or_else(|| cx.primary_display());
+    let display_id = display.as_ref().map(|display| display.id());
+    let bounds = display.map_or_else(
+        || Bounds::centered(None, preferred, cx),
+        |display| {
+            let area = display.visible_bounds();
+            let mut size = preferred.min(&area.size);
+            size.width = size
+                .width
+                .min((area.size.width - margin).max(gpui_kit::px(0.)));
+            window_bounds_in_work_area(area, size)
+        },
+    );
+    gpui_kit::WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some("Download with CDM".into()),
+            ..Default::default()
+        }),
+        kind: if compact {
+            gpui_kit::WindowKind::Dialog
+        } else {
+            gpui_kit::WindowKind::Normal
+        },
+        // GPUI can disable its resize handles here. Linux compositor-level
+        // resizing is still possible because the backend sends no fixed-size hints.
+        is_resizable: !compact,
+        window_decorations: Some(preferred_window_decorations(cx, tiling)),
+        focus: true,
+        show: true,
+        ..Default::default()
     }
-    if window.is_maximized()
-        || window.is_fullscreen()
-        || matches!(window.window_decorations(), gpui_kit::Decorations::Client { tiling } if tiling.is_tiled())
+}
+
+pub(crate) fn draws_browser_offer_titlebar(window: &gpui_kit::Window) -> bool {
+    // Resizable Linux offers use the tiling layout with a Cancel button in the footer.
+    !window.is_resizable() && has_linux_client_frame(window)
+}
+
+pub(crate) fn is_tiling_session() -> bool {
+    #[cfg(target_os = "linux")]
     {
-        return false;
+        tiling_session(
+            [
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_DESKTOP",
+                "DESKTOP_SESSION",
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok()),
+            [
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                "SWAYSOCK",
+                "I3SOCK",
+                "BSPWM_SOCKET",
+            ]
+            .into_iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
+        )
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
-    // With server-side decorations GPUI Fast does not expose tiled edges.
-    // Keep the compositor's viewport when it differs from our size requests.
-    let viewport = window.viewport_size();
-    [initial, requested].into_iter().any(|size| {
-        (viewport.width - size.width).abs() <= gpui_kit::px(1.)
-            && (viewport.height - size.height).abs() <= gpui_kit::px(1.)
-    })
+#[cfg(target_os = "linux")]
+fn tiling_session(desktops: impl IntoIterator<Item = impl AsRef<str>>, wm_marker: bool) -> bool {
+    wm_marker
+        || desktops.into_iter().any(|desktop| {
+            desktop.as_ref().split(':').any(|name| {
+                matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "hyprland"
+                        | "sway"
+                        | "swayfx"
+                        | "i3"
+                        | "bspwm"
+                        | "awesome"
+                        | "dwm"
+                        | "herbstluftwm"
+                        | "leftwm"
+                        | "niri"
+                        | "qtile"
+                        | "river"
+                        | "spectrwm"
+                        | "xmonad"
+                )
+            })
+        })
+}
+
+#[cfg(windows)]
+fn invoking_display(cx: &App) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+    let id = windows::invoking_display_id()?;
+    cx.displays().into_iter().find(|display| display.id() == id)
+}
+
+#[cfg(not(windows))]
+fn invoking_display(_: &App) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+    None
+}
+
+pub(crate) fn browser_offer_available_height(
+    window: &gpui_kit::Window,
+    cx: &App,
+    fraction: f32,
+) -> Pixels {
+    window
+        .display(cx)
+        .map_or(window.viewport_size().height, |display| {
+            let work = display.visible_bounds();
+            (work.size.height * fraction)
+                .min(work.bottom() - window.bounds().origin.y)
+                .max(gpui_kit::px(0.))
+                .floor()
+        })
+}
+
+pub(crate) fn can_fit_browser_offer(window: &gpui_kit::Window) -> bool {
+    !window.is_resizable()
+        && !window.is_maximized()
+        && !window.is_fullscreen()
+        && !matches!(window.window_decorations(), gpui_kit::Decorations::Client { tiling } if tiling.is_tiled())
 }
 
 /// Tell the native host that the GPUI native window exists. The descriptor is
@@ -460,9 +648,68 @@ pub(crate) fn test_download_directory() -> &'static str {
     }
 }
 
+/// Choose the most specific enumerated mount containing a destination.
+pub(crate) fn destination_volume<'a>(
+    destination: &str,
+    volumes: &'a [crate::model::StorageVolume],
+) -> Option<&'a crate::model::StorageVolume> {
+    let normalized = |value: &str| {
+        if cfg!(windows) {
+            value.replace('/', "\\").to_lowercase()
+        } else {
+            value.to_owned()
+        }
+    };
+    let destination = normalized(destination);
+    let path = std::path::Path::new(&destination);
+    volumes
+        .iter()
+        .filter(|volume| path.starts_with(normalized(volume.mount_point())))
+        .max_by_key(|volume| volume.mount_point().len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_web_url;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recognizes_tiling_sessions() {
+        use super::tiling_session;
+
+        for desktop in ["Hyprland", "sway", "i3", "BSPWM", "KDE:i3"] {
+            assert!(tiling_session([desktop], false), "{desktop}");
+        }
+        for desktop in ["GNOME", "ubuntu:GNOME", "KDE", "XFCE", ""] {
+            assert!(!tiling_session([desktop], false), "{desktop}");
+        }
+        assert!(tiling_session([""], true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn requests_client_decorations_on_gnome_wayland() {
+        use super::linux_window_decorations;
+        use gpui_kit::WindowDecorations::{Client, Server};
+
+        for (compositor, desktop, tiling, expected) in [
+            ("Wayland", "GNOME", false, Client),
+            ("Wayland", "ubuntu:GNOME", false, Client),
+            ("Wayland", "GNOME-Classic:GNOME", false, Client),
+            ("Wayland", "GNOME", true, Server),
+            ("Wayland", "KDE", false, Server),
+            ("Wayland", "Hyprland", true, Server),
+            ("Wayland", "sway", true, Server),
+            ("X11", "GNOME", false, Server),
+            ("X11", "i3", true, Server),
+        ] {
+            assert_eq!(
+                linux_window_decorations(compositor, desktop, tiling),
+                expected,
+                "{compositor}, {desktop}, tiling={tiling}"
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -486,11 +733,11 @@ mod tests {
         cx.update(|cx| {
             let minimum = size(px(900.), px(600.));
             let (bounds, actual_minimum) =
-                super::main_window_geometry(cx, size(px(1180.), px(760.)), minimum);
+                super::main_window_geometry(cx, size(px(1120.), px(700.)), minimum);
             let WindowBounds::Windowed(bounds) = bounds else {
                 panic!("the Windows main window must start in windowed mode");
             };
-            assert_eq!(bounds.size, size(px(1000.), px(640.)));
+            assert_eq!(bounds.size, size(px(1120.), px(700.)));
             assert_eq!(actual_minimum, minimum);
             if let Some(display) = cx.primary_display() {
                 let area = display.visible_bounds();

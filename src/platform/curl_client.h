@@ -37,7 +37,7 @@ typedef struct {
   uint64_t total_size; // 0 = unknown
   bool supports_ranges;
   bool strong_last_modified; // established by the streaming HTTP probe
-  char content_disposition[512]; // Empty if no usable header was received.
+  char content_disposition[4096]; // Room for a percent-encoded UTF-8 name and fallback.
   char etag[256]; // Raw ETag value, including quotes or W/ prefix.
   char last_modified[128]; // Raw Last-Modified date.
   char effective_url[2048]; // Final probe URL, copied before curl cleanup.

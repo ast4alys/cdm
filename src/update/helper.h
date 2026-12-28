@@ -26,7 +26,7 @@ int cdm_update_helper_main(int argc, char **argv);
  * Spawn the detached helper so `exe_path` starts as `cdm daemon` after the
  * process `wait_pid` exits. Returns 0 when the helper was started.
  */
-int cdm_update_spawn_restart(const char *exe_path, long wait_pid);
+int cdm_update_spawn_restart(const char *exe_path, unsigned long wait_pid, bool reopen);
 
 #ifdef __cplusplus
 }

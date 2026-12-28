@@ -1,84 +1,196 @@
-//! The virtualized download list: the product's main surface.
-//!
-//! Rows are heterogeneous rich rows (file marker, name and metadata, progress,
-//! status, and actions), so the list uses `v_virtual_list` rather than a data
-//! grid. Only the visible range is built each frame; selection is held by
-//! download ID in the model, so filtering and refresh never lose it.
+//! Virtualized transfer rows with a shared responsive column grid.
 
-use std::{fmt::Write as _, rc::Rc};
+use std::rc::Rc;
 
-use crate::model::{AppModel, DownloadRow, Status, format_bytes, format_eta};
+use crate::model::{AppModel, DownloadRow, FileTypeFilter, Status, StatusFilter};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, VirtualListScrollHandle,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    label::Label,
-    menu::DropdownMenu as _,
-    progress::Progress,
-    tag::Tag,
-    v_flex, v_virtual_list,
+    ActiveTheme as _, Icon, VirtualListScrollHandle, menu::DropdownMenu as _, tooltip::Tooltip,
+    v_virtual_list,
 };
 use gpui_kit::{
-    AnyElement, Context, FocusHandle, FontWeight, IntoElement, ParentElement, Pixels, Role,
-    Stateful, StatefulInteractiveElement as _, Styled, WeakEntity, Window, div, prelude::*, px,
-    rems, size,
+    AnyElement, Context, Div, FocusHandle, FontWeight, Pixels, Role, TextRun, WeakEntity, Window,
+    div, prelude::*, px, size,
 };
 
-use super::{RootView, actions, menu, tokens};
+use super::commands::{RowCommand, command_spec};
+use super::components::{
+    self, ButtonLabel as _,
+    format::{self, UNAVAILABLE},
+};
+use super::tokens::{self, *};
+use super::{RootView, actions, menu};
 
-/// Height of one list slot. It is fixed so the virtual list can lay out and
-/// scroll without measuring every item; the visible row surface is inset by
-/// the list's vertical rhythm, and all inner spacing uses rem-based steps.
-const ROW_SLOT_REMS: f32 = 5.5;
-const ROW_SURFACE_REMS: f32 = 5.0;
-const STATUS_LANE_REMS: f32 = 6.75;
-const ACTION_LANE_REMS: f32 = 2.0;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Density {
+    Wide,
+    Medium,
+    Compact,
+    Stacked,
+}
 
-/// The scrollable download list.
+#[derive(Clone, Copy)]
+struct Grid {
+    width: f32,
+    density: Density,
+}
+
+impl Grid {
+    fn new(width: f32) -> Self {
+        let density = if width >= TABLE_WIDE_AT {
+            Density::Wide
+        } else if width >= COMPACT_AT {
+            Density::Medium
+        } else if width >= NARROW_AT {
+            Density::Compact
+        } else {
+            Density::Stacked
+        };
+        Self { width, density }
+    }
+
+    fn row_height(self) -> f32 {
+        match self.density {
+            Density::Wide | Density::Medium => ROW,
+            Density::Compact => ROW_COMPACT,
+            Density::Stacked => ROW_STACKED,
+        }
+    }
+
+    fn progress(self) -> f32 {
+        if self.density == Density::Wide {
+            PROGRESS_WIDE
+        } else {
+            PROGRESS_COMPACT
+        }
+    }
+
+    fn filename_width(self) -> f32 {
+        let width = self.width - 2. * INSET;
+        let available = match self.density {
+            Density::Wide => (width
+                - (PROGRESS_WIDE
+                    + ETA_COLUMN
+                    + SPEED_COLUMN
+                    + SIZE_COLUMN
+                    + STATUS_COLUMN
+                    + ACTIONS_COLUMN
+                    + 6. * GAP))
+                .max(FILE_MIN),
+            Density::Medium => {
+                width
+                    - (PROGRESS_COMPACT
+                        + ETA_COLUMN
+                        + SPEED_COLUMN
+                        + STATUS_COLUMN
+                        + ACTIONS_COLUMN
+                        + 5. * GAP)
+            }
+            Density::Compact => {
+                width - (PROGRESS_COMPACT + STATUS_COLUMN + ACTIONS_COLUMN + 3. * GAP)
+            }
+            Density::Stacked => width - INLINE - GAP,
+        };
+        (available - ICON_FILE - GAP).max(0.)
+    }
+
+    fn has_telemetry_columns(self) -> bool {
+        matches!(self.density, Density::Wide | Density::Medium)
+    }
+
+    fn line(self) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .px(px(INSET))
+            .gap(px(GAP))
+            .min_w_0()
+    }
+
+    fn header(self, cx: &gpui_kit::App) -> Div {
+        self.line()
+            .h(px(HEADER))
+            .flex_shrink_0()
+            .border_b(px(STROKE))
+            .border_color(cx.theme().border)
+            .text_color(cx.theme().muted_foreground)
+            .child(Text::Column.style(div()).flex_1().min_w_0().child("File"))
+            .child(Text::Column.style(cell(self.progress())).child("Progress"))
+            .when(self.has_telemetry_columns(), |header| {
+                header
+                    .child(
+                        Text::Column
+                            .style(cell(ETA_COLUMN))
+                            .text_right()
+                            .child("ETA"),
+                    )
+                    .child(
+                        Text::Column
+                            .style(cell(SPEED_COLUMN))
+                            .text_right()
+                            .child("Speed"),
+                    )
+            })
+            .when(self.density == Density::Wide, |header| {
+                header.child(
+                    Text::Column
+                        .style(cell(SIZE_COLUMN))
+                        .text_right()
+                        .child("Size"),
+                )
+            })
+            .child(Text::Column.style(cell(STATUS_COLUMN)).child("Status"))
+            .child(cell(ACTIONS_COLUMN))
+    }
+}
+
+fn cell(width: f32) -> Div {
+    div().w(px(width)).flex_shrink_0().min_w_0()
+}
+
+pub(super) fn row_height(width: f32) -> f32 {
+    Grid::new(width).row_height()
+}
+
 pub(super) fn download_list(
     model: &AppModel,
     focus: &FocusHandle,
     scroll: &VirtualListScrollHandle,
-    window: &Window,
+    main_width: f32,
+    drag_over: bool,
     cx: &mut Context<RootView>,
-) -> Stateful<gpui_kit::Div> {
-    let rows = model.visible_downloads();
-    let visible: Vec<u32> = rows.iter().map(|row| row.id).collect();
-    let empty = visible.is_empty();
-    let selected = model.downloads.selected_id();
-    let row_height = rems(ROW_SLOT_REMS).to_pixels(window.rem_size());
-    let surface_height = rems(ROW_SURFACE_REMS).to_pixels(window.rem_size());
-    // The list only measures slot height; width comes from the container, so
-    // the zero-width placeholder is not product geometry.
-    let item_sizes = Rc::new(
-        visible
-            .iter()
-            .map(|_| size(px(0.), row_height))
-            .collect::<Vec<_>>(),
+) -> impl IntoElement {
+    let grid = Grid::new(main_width);
+    let ids: Rc<Vec<_>> = Rc::new(
+        model
+            .visible_downloads()
+            .into_iter()
+            .map(|row| row.id)
+            .collect(),
     );
-    let ids = Rc::new(visible);
+    let empty = ids.is_empty();
     let view = cx.entity().downgrade();
-    let focus_ring = cx.theme().ring;
-    let transparent_border = cx.theme().border.opacity(0.);
-
+    let item_sizes = Rc::new(vec![size(px(0.), px(grid.row_height())); ids.len()]);
+    let ring = cx.theme().ring;
     let list = v_virtual_list(
         cx.entity(),
         "download-list-items",
         item_sizes,
         move |this, range, window, cx| {
-            let view = view.clone();
             range
-                .filter_map(|ix| {
-                    let id = *ids.get(ix)?;
+                .filter_map(|index| {
+                    let id = *ids.get(index)?;
                     let row = this.model.downloads.row(id)?;
                     Some(row_view(
                         row,
                         this.pending_control(id),
-                        selected == Some(id),
-                        surface_height,
+                        this.is_row_selected(id),
+                        this.focused_row_id() == Some(id),
+                        grid,
+                        this.hovered_row == Some(id),
                         &view,
+                        &this.row_menu_focus,
                         window,
                         cx,
                     ))
@@ -91,359 +203,629 @@ pub(super) fn download_list(
 
     div()
         .id("download-list")
-        .v_flex()
+        .debug_selector(|| "download-list".into())
+        .relative()
+        .flex()
+        .flex_col()
         .flex_1()
         .min_h_0()
-        .border_1()
-        .border_color(transparent_border)
+        .bg(cx.theme().table)
         .track_focus(focus)
         .tab_stop(true)
         .key_context(actions::LIST_CONTEXT)
         .role(Role::List)
-        .focus_visible(move |style| style.border_color(focus_ring))
-        .debug_selector(|| "download-list".to_string())
-        .on_action(cx.listener(|this, _: &actions::ListNext, window, cx| {
-            this.step_list(1, window, cx);
-        }))
-        .on_action(cx.listener(|this, _: &actions::ListPrev, window, cx| {
-            this.step_list(-1, window, cx);
-        }))
+        .focus_visible(move |style| {
+            style.shadow(vec![gpui_kit::BoxShadow {
+                color: ring,
+                offset: gpui_kit::point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(FOCUS_STROKE),
+                inset: true,
+            }])
+        })
+        .on_action(
+            cx.listener(|this, _: &actions::ListNext, window, cx| this.step_list(1, window, cx)),
+        )
+        .on_action(
+            cx.listener(|this, _: &actions::ListPrev, window, cx| this.step_list(-1, window, cx)),
+        )
+        .on_action(
+            cx.listener(|this, _: &actions::ExtendListNext, window, cx| {
+                this.extend_list(1, window, cx)
+            }),
+        )
+        .on_action(
+            cx.listener(|this, _: &actions::ExtendListPrev, window, cx| {
+                this.extend_list(-1, window, cx)
+            }),
+        )
         .on_action(cx.listener(|this, _: &actions::ListFirst, window, cx| {
-            this.select_list_index(0, window, cx);
+            this.select_list_index(0, window, cx)
         }))
         .on_action(cx.listener(|this, _: &actions::ListLast, window, cx| {
-            this.select_list_index(usize::MAX, window, cx);
+            this.select_list_index(usize::MAX, window, cx)
         }))
         .on_action(cx.listener(|this, _: &actions::ListActivate, window, cx| {
-            this.activate_selected_row(window, cx);
+            this.activate_selected_row(window, cx)
         }))
-        .when(empty, |element| {
-            element.child(empty_state(model.connected, cx))
+        .on_action(
+            cx.listener(|this, _: &actions::ToggleSelection, window, cx| {
+                this.toggle_row_selection(window, cx)
+            }),
+        )
+        .on_action(cx.listener(|this, _: &actions::RowActions, window, cx| {
+            this.open_focused_row_menu(window, cx)
+        }))
+        .on_drag_move(
+            cx.listener(|this, event: &gpui_kit::DragMoveEvent<String>, _, cx| {
+                let hovered = event.bounds.contains(&event.event.position)
+                    && crate::model::is_http_url(event.drag(cx).trim());
+                if hovered != this.url_drag_over {
+                    this.url_drag_over = hovered;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_drop(cx.listener(|this, url: &String, window, cx| {
+            this.url_drag_over = false;
+            if crate::model::is_http_url(url.trim()) {
+                this.open_add_download_from_url(url, window, cx);
+            }
+            cx.notify();
+        }))
+        .when(empty, |element| element.child(empty_state(model, cx)))
+        .when(!empty, |element| {
+            element
+                .when(grid.density != Density::Stacked, |element| {
+                    element.child(grid.header(cx))
+                })
+                .child(div().flex_1().min_h_0().child(list))
         })
-        .when(!empty, |element| element.child(list))
+        .when(drag_over, |list| {
+            list.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border(px(FOCUS_STROKE))
+                    .border_color(ring)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Text::Section
+                            .style(div())
+                            .px(px(INSET))
+                            .py(px(GAP))
+                            .bg(cx.theme().table)
+                            .rounded(px(CONTROL_RADIUS))
+                            .child("Drop URL to add a download"),
+                    ),
+            )
+        })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_view(
     row: &DownloadRow,
     pending: Option<crate::model::TransferControl>,
     selected: bool,
-    row_height: Pixels,
+    focused: bool,
+    grid: Grid,
+    hovered: bool,
     view: &WeakEntity<RootView>,
+    menu_focus: &FocusHandle,
     window: &mut Window,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
-    let row_id = row.id;
-    let name = row.filename().to_string();
-    let meta = meta_line(row);
-    let extension = file_extension(row);
-    let selected_background = cx.theme().list_active;
-    let selected_border = cx.theme().list_active_border;
-    let transparent_border = cx.theme().border.opacity(0.0);
-    let hover_background = cx.theme().list_hover;
-    let hover_border = cx.theme().border.opacity(0.65);
-    let muted_foreground = cx.theme().muted_foreground;
-    let file_tint = file_kind(row).tint(cx);
-    let radius = cx.theme().radius;
-    let menu_view = view.clone();
-    let menu_label = format!("Actions for {name}");
-    // Stable per-row focus target for the actions button. The dropdown restores
-    // this handle on dismissal, so Escape returns focus to its trigger.
-    let trigger_focus = window
-        .use_keyed_state(("more-focus", row_id), cx, |_, cx| cx.focus_handle())
-        .read(cx)
-        .clone();
-    let menu_focus = trigger_focus.clone();
-
-    let row_element = h_flex()
-        .id(("download-row", row_id))
-        .w_full()
-        .min_w_0()
-        .h(row_height)
-        .my_0p5()
-        .mx_3()
-        .px_3()
-        .gap_3()
-        .rounded(radius)
-        .border_1()
-        .border_color(if selected {
-            selected_border
+    let id = row.id;
+    let theme = cx.theme();
+    let hover = theme.table_hover;
+    let selection = theme.selection;
+    let accent = theme.primary;
+    let foreground = theme.foreground;
+    let failure = theme.danger;
+    let muted = theme.muted_foreground;
+    let success = theme.success;
+    let group = format!("transfer-{id}");
+    let hover_intensity = components::motion_fraction(
+        gpui_kit::ElementId::from(("row-hover", id)),
+        hovered,
+        HOVER_DURATION,
+        window,
+        cx,
+    );
+    let name = file_cell(row, grid.filename_width(), window, cx);
+    let percent = percentage(row);
+    let speed = if row.status == Status::Active {
+        format::rate(row.speed_bps)
+    } else {
+        UNAVAILABLE.into()
+    };
+    let eta = row
+        .active_eta_seconds()
+        .map_or_else(|| UNAVAILABLE.into(), format::eta);
+    let size = if row.total_bytes > 0 {
+        format::bytes(row.total_bytes)
+    } else {
+        UNAVAILABLE.into()
+    };
+    let reason = (row.status == Status::Error).then(|| {
+        if row.error.is_empty() {
+            "Download failed".to_owned()
         } else {
-            transparent_border
-        })
+            row.error.clone()
+        }
+    });
+    let details = if row.status == Status::Active {
+        format!("{speed} · {eta}")
+    } else if row.total_bytes != 0 {
+        size.clone()
+    } else if row.bytes_received != 0 {
+        format::bytes(row.bytes_received)
+    } else {
+        UNAVAILABLE.into()
+    };
+    let badge = div()
+        .id(("status-pill", id))
+        .debug_selector(move || format!("status-{id}"))
+        .child(components::status_badge(row, pending, cx));
+    let progress_color = match row.status {
+        Status::Active => accent,
+        Status::Done => success,
+        _ => muted,
+    };
+    let progress = components::progress_track(
+        ("progress-track", id),
+        format!("Download progress for {}", row.filename()),
+        percent,
+        progress_color,
+        cx,
+    )
+    .debug_selector(move || format!("download-progress-{id}"));
+    let percentage = Text::Metric
+        .style(div())
+        .text_right()
+        .text_color(muted)
+        .child(percent.map_or_else(
+            || {
+                if row.bytes_received > 0 {
+                    format::bytes(row.bytes_received)
+                } else {
+                    UNAVAILABLE.into()
+                }
+            },
+            |p| format!("{p:.0}%"),
+        ));
+    let stacked = grid.density == Density::Stacked;
+    let actions = row_actions(
+        row,
+        pending,
+        stacked,
+        selected || focused,
+        group.clone(),
+        view,
+        window,
+        cx,
+    );
+
+    let content = if stacked {
+        div()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .h_full()
+            .child(grid.line().child(name).child(actions))
+            .child(grid.line().justify_between().child(badge).child(percentage))
+            .child(
+                grid.line()
+                    .child(cell(PROGRESS_COMPACT).child(progress))
+                    .child(
+                        Text::Metric
+                            .style(div())
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if reason.is_some() { failure } else { muted })
+                            .child(reason.unwrap_or(details)),
+                    ),
+            )
+    } else {
+        let file = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(name)
+            .when_some(reason, |file, reason| {
+                file.child(
+                    Text::Help
+                        .style(div())
+                        .pl(px(ICON_FILE + GAP))
+                        .text_color(failure)
+                        .truncate()
+                        .child(reason),
+                )
+            })
+            .when(
+                grid.density == Density::Compact && row.status != Status::Error,
+                |file| {
+                    file.child(
+                        Text::Metric
+                            .style(div())
+                            .pl(px(ICON_FILE + GAP))
+                            .text_color(muted)
+                            .truncate()
+                            .child(details),
+                    )
+                },
+            );
+        grid.line()
+            .h_full()
+            .child(file)
+            .child(
+                cell(grid.progress())
+                    .flex()
+                    .flex_col()
+                    .gap(px(MICRO))
+                    .child(percentage)
+                    .child(progress),
+            )
+            .when(grid.has_telemetry_columns(), |line| {
+                line.child(metric_cell(ETA_COLUMN, eta, muted))
+                    .child(metric_cell(SPEED_COLUMN, speed, muted))
+            })
+            .when(grid.density == Density::Wide, |line| {
+                line.child(metric_cell(SIZE_COLUMN, size, muted))
+            })
+            .child(cell(STATUS_COLUMN).child(badge))
+            .child(actions)
+    };
+    let row_element = div()
+        .id(("download-row", id))
+        .debug_selector(move || format!("download-{id}"))
+        .group(group)
+        .relative()
+        .w_full()
+        .h(px(grid.row_height()))
+        .overflow_hidden()
+        .when(focused, |element| element.track_focus(menu_focus))
         .role(Role::ListItem)
         .aria_selected(selected)
-        .debug_selector(move || format!("download-{row_id}"))
-        .when(selected, |element| element.bg(selected_background))
-        .when(!selected, |element| {
-            element.hover(move |style| style.bg(hover_background).border_color(hover_border))
+        .aria_label(row.filename().to_string())
+        .text_color(foreground)
+        .bg(hover.opacity(hover_intensity))
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            let previous = this.hovered_row;
+            if *hovered {
+                this.hovered_row = Some(id);
+            } else if previous == Some(id) {
+                this.hovered_row = None;
+            }
+            if previous != this.hovered_row {
+                cx.notify();
+            }
+        }))
+        .when(selected, |element| {
+            element.bg(selection).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(FOCUS_STROKE))
+                    .bg(accent),
+            )
         })
+        .when(
+            focused && menu_focus.contains_focused(window, cx)
+                || focused && window.last_input_was_keyboard(),
+            |element| {
+                element.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border(px(FOCUS_STROKE))
+                        .border_color(accent),
+                )
+            },
+        )
         .on_click(
             cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
-                this.select_row(row_id, window, cx);
+                if event.modifiers().shift {
+                    this.extend_selection_to(id, window, cx);
+                } else {
+                    this.select_row(id, window, cx);
+                }
                 if event.click_count() == 2 {
                     this.activate_selected_row(window, cx);
                 }
             }),
         )
-        .child(file_marker(extension, file_tint, radius))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .justify_center()
-                .gap_0p5()
-                .child(
-                    Label::new(name)
-                        .text_base()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate(),
-                )
-                .child(
-                    Label::new(meta)
-                        .id(("download-subtitle", row_id))
-                        .text_sm()
-                        .text_color(muted_foreground)
-                        .truncate(),
-                )
-                .when(shows_progress(row), |element| {
-                    element.child(progress_lane(row, cx))
-                }),
-        )
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .id(("status-pill", row_id))
-                        .debug_selector(move || format!("status-{row_id}"))
-                        .w(rems(STATUS_LANE_REMS))
-                        .flex()
-                        .justify_end()
-                        .flex_shrink_0()
-                        .child(status_tag(row, pending, cx)),
-                )
-                .child(
-                    div()
-                        .id(("more-slot", row_id))
-                        .debug_selector(move || format!("more-{row_id}"))
-                        .w(rems(ACTION_LANE_REMS))
-                        .flex()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new(("more", row_id))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Ellipsis)
-                                .tooltip("Download actions")
-                                .accessibility_label(menu_label)
-                                .track_focus(&trigger_focus)
-                                .dropdown_menu(move |menu, window, cx| {
-                                    menu::build_row_menu(
-                                        menu_view.clone(),
-                                        row_id,
-                                        menu,
-                                        window,
-                                        cx,
-                                    )
-                                    .action_context(menu_focus.clone())
-                                }),
-                        ),
-                ),
-        );
-
-    menu::attach_row_menu(row_element, view.clone(), row_id).into_any_element()
+        .child(content);
+    menu::attach_row_menu(row_element, view.clone(), id).into_any_element()
 }
 
-/// A category-tinted file marker. The extension stays readable while the soft
-/// fill makes media, archives, and installers distinguishable at a glance.
-fn file_marker(extension: String, tint: tokens::Tint, radius: Pixels) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .size(rems(2.75))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(radius)
-        .border_1()
-        .border_color(tint.border)
-        .bg(tint.background)
-        .text_color(tint.foreground)
-        .child(
-            Label::new(extension)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tint.foreground),
-        )
+pub(super) fn percentage(row: &DownloadRow) -> Option<f32> {
+    if row.status == Status::Done {
+        Some(100.)
+    } else if row.total_bytes > 0 && row.progress.is_finite() && row.progress >= 0. {
+        Some(row.progress.clamp(0., 1.) * 100.)
+    } else {
+        None
+    }
 }
 
-fn raw_file_extension(row: &DownloadRow) -> &str {
-    row.filename()
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.trim_matches('.'))
-        .unwrap_or_default()
+fn metric_cell(width: f32, value: String, color: gpui_kit::Hsla) -> Div {
+    Text::Metric
+        .style(cell(width))
+        .text_right()
+        .truncate()
+        .text_color(color)
+        .child(value)
 }
 
 fn file_kind(row: &DownloadRow) -> tokens::FileKind {
-    tokens::FileKind::from_extension(raw_file_extension(row))
+    let extension = row
+        .filename()
+        .rsplit_once('.')
+        .map_or("", |(_, extension)| extension);
+    tokens::FileKind::from_extension(extension)
 }
 
-fn file_extension(row: &DownloadRow) -> String {
-    let extension = raw_file_extension(row).to_ascii_uppercase();
-    if extension.is_empty() {
-        "FILE".to_string()
-    } else {
-        extension.chars().take(4).collect()
-    }
-}
-
-fn meta_line(row: &DownloadRow) -> String {
-    let total = format_bytes(row.total_bytes);
-    match &row.status {
-        Status::Active => {
-            let mut subtitle = format!(
-                "{} of {} · {}/s",
-                format_bytes(row.bytes_received),
-                total,
-                format_bytes(row.speed_bps)
-            );
-            if let Some(seconds) = row.active_eta_seconds() {
-                let _ = write!(subtitle, " · {} left", format_eta(seconds));
-            }
-            subtitle
-        }
-        Status::Paused => format!("{} of {} · paused", format_bytes(row.bytes_received), total),
-        Status::Done => {
-            if row.total_bytes == 0 {
-                "Completed".to_string()
-            } else {
-                format!("{total} · completed")
-            }
-        }
-        Status::Error => {
-            if !row.error.is_empty() {
-                row.error.clone()
-            } else if row.total_bytes == 0 {
-                "Failed".to_string()
-            } else {
-                format!("{total} · failed")
-            }
-        }
-        Status::Queued => {
-            if row.total_bytes == 0 {
-                "Queued".to_string()
-            } else {
-                format!("{total} · queued")
-            }
-        }
-        Status::Canceled => {
-            if row.total_bytes == 0 {
-                "Canceled".to_string()
-            } else {
-                format!("{total} · canceled")
-            }
-        }
-        Status::Unknown(value) => value.clone(),
-    }
-}
-
-/// Progress is meaningful only while a transfer is in flight. Finished and
-/// terminal rows omit the lane entirely instead of leaving a full/empty track.
-fn shows_progress(row: &DownloadRow) -> bool {
-    matches!(row.status, Status::Active | Status::Paused | Status::Queued)
-}
-
-fn progress_lane(row: &DownloadRow, cx: &Context<RootView>) -> impl IntoElement {
-    let id = row.id;
-    let label = format!("Download progress for {}", row.filename());
-    let tint = tokens::status_tint(&row.status, cx);
-    let progress = Progress::new(("download-progress", id))
-        .xsmall()
-        .loading(row.status == Status::Active && row.progress < 0.0)
-        .value(row.progress.clamp(0.0, 1.0) * 100.0)
-        .color(tint.foreground)
-        .accessibility_label(label);
-
+fn file_cell(row: &DownloadRow, width: f32, window: &Window, cx: &gpui_kit::App) -> Div {
+    let name = row.filename().replace(['\n', '\r'], " ");
+    let icon = match file_kind(row) {
+        tokens::FileKind::Media => IconName::Video,
+        tokens::FileKind::Archive | tokens::FileKind::Installer => IconName::Folder,
+        tokens::FileKind::Document => IconName::FileText,
+        tokens::FileKind::Other => IconName::File,
+    };
+    let color = cx.theme().foreground;
+    let measure = |label: &str| {
+        let mut font = gpui_kit::font(FONT_FAMILY);
+        font.weight = FontWeight::MEDIUM;
+        window
+            .text_system()
+            .shape_line(
+                label.to_owned().into(),
+                px(BODY_SIZE),
+                &[TextRun {
+                    len: label.len(),
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width
+    };
+    let visible = middle_ellipsize(&name, px(width), measure);
     div()
-        .id(("download-progress-lane", id))
-        .debug_selector(move || format!("download-progress-{id}"))
-        .mt_1()
-        .w_full()
-        .child(progress)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(GAP))
+        .child(
+            Icon::new(icon)
+                .size(px(ICON_FILE))
+                .flex_shrink_0()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            Text::Action
+                .style(div())
+                .id(("filename", row.id))
+                .min_w_0()
+                .truncate()
+                .aria_label(name.clone())
+                .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                .child(visible),
+        )
 }
 
-fn status_tag(
+fn middle_ellipsize(name: &str, width: Pixels, measure: impl Fn(&str) -> Pixels) -> String {
+    if measure(name) <= width {
+        return name.to_owned();
+    }
+    let chars: Vec<_> = name
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(name.len()))
+        .collect();
+    let stem_end = name
+        .rfind('.')
+        .filter(|&position| position > 0)
+        .and_then(|position| chars.binary_search(&position).ok())
+        .unwrap_or(chars.len() - 1);
+    let tail = &name[chars[stem_end]..];
+    let tail = if measure(&format!("…{tail}")) <= width {
+        tail
+    } else {
+        ""
+    };
+    let mut low = 0;
+    let mut high = stem_end;
+    let candidate = |count: usize| {
+        let prefix = count.div_ceil(2);
+        let suffix = stem_end - count / 2;
+        format!(
+            "{}…{}{tail}",
+            &name[..chars[prefix]],
+            &name[chars[suffix]..chars[stem_end]]
+        )
+    };
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if measure(&candidate(mid)) <= width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    candidate(low)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_actions(
     row: &DownloadRow,
     pending: Option<crate::model::TransferControl>,
-    cx: &Context<RootView>,
-) -> Tag {
-    let tint = tokens::status_tint(&row.status, cx);
-    let label = match &row.status {
-        Status::Active => "Downloading".to_string(),
-        Status::Done => "Done".to_string(),
-        Status::Paused => "Paused".to_string(),
-        Status::Error => "Failed".to_string(),
-        Status::Queued => "Queued".to_string(),
-        Status::Canceled => "Canceled".to_string(),
-        Status::Unknown(value) => value.clone(),
-    };
-    Tag::custom(tint.background, tint.foreground, tint.border)
-        .xsmall()
-        .text_xs()
-        .px_2()
-        .py_0p5()
-        .rounded_full()
-        .flex_shrink_0()
-        .child(pending.map_or(label, |control| control.pending_label().to_string()))
+    stacked: bool,
+    shown: bool,
+    group: String,
+    view: &WeakEntity<RootView>,
+    window: &mut Window,
+    cx: &mut Context<RootView>,
+) -> impl IntoElement {
+    use gpui_kit::component::Disableable as _;
+    let id = row.id;
+    let trigger_focus = window
+        .use_keyed_state(("more-focus", id), cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone();
+    let menu_focus = trigger_focus.clone();
+    let focused = trigger_focus.is_focused(window);
+    let menu_view = view.clone();
+    let primary = match row.status {
+        Status::Active => Some(RowCommand::Pause),
+        Status::Paused => Some(RowCommand::Resume),
+        Status::Done => Some(RowCommand::OpenFolder),
+        Status::Error => Some(RowCommand::Redownload),
+        _ => None,
+    }
+    .and_then(|command| command_spec(row, command));
+    let width = if stacked { INLINE } else { ACTIONS_COLUMN };
+    cell(width)
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(LABEL_GAP))
+        .when(!shown && !stacked && !focused, |lane| {
+            lane.opacity(0.).group_hover(group, |lane| lane.opacity(1.))
+        })
+        .when_some(primary.filter(|_| !stacked), |lane, spec| {
+            let label = if row.status == Status::Error {
+                "Retry"
+            } else {
+                spec.label
+            };
+            lane.child(
+                components::icon_target(("primary-row-action", id), spec.icon, label, true)
+                    .accessibility_label(format!("{label}: {}", row.filename()))
+                    .disabled(!spec.enabled || pending.is_some())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_row_command(id, spec.command, window, cx);
+                    })),
+            )
+        })
+        .child(
+            div()
+                .id(("more-slot", id))
+                .debug_selector(move || format!("more-{id}"))
+                .child(
+                    components::icon_target(
+                        ("more", id),
+                        IconName::Ellipsis,
+                        format!("Actions for {}", row.filename()),
+                        true,
+                    )
+                    .track_focus(&trigger_focus)
+                    .dropdown_menu(move |menu, window, cx| {
+                        menu::build_row_menu(menu_view.clone(), id, menu, window, cx)
+                            .action_context(menu_focus.clone())
+                    }),
+                ),
+        )
 }
 
-fn empty_state(connected: bool, cx: &Context<RootView>) -> impl IntoElement {
-    let foreground = cx.theme().foreground;
-    let muted_foreground = cx.theme().muted_foreground;
-    v_flex()
+fn empty_state(model: &AppModel, cx: &mut Context<RootView>) -> impl IntoElement {
+    let filter = &model.downloads.filter;
+    let search = filter.search();
+    let kind = filter.file_type();
+    let status = filter.status();
+    let no_downloads = model.total_count() == 0;
+    let constrained = !search.is_empty() || kind != FileTypeFilter::AllTypes;
+    let (icon, heading, detail) = if no_downloads {
+        (
+            IconName::Inbox,
+            "No downloads yet".to_owned(),
+            "Add a URL to start your first download.".to_owned(),
+        )
+    } else if constrained {
+        let detail = match (search.is_empty(), kind == FileTypeFilter::AllTypes) {
+            (false, true) => format!("No downloads match “{search}”."),
+            (true, _) => format!("No downloads match {}.", kind.label()),
+            _ => format!("No downloads match “{search}” in {}.", kind.label()),
+        };
+        (IconName::Search, "No matches".to_owned(), detail)
+    } else {
+        let state = match filter.tab() {
+            crate::model::Tab::Completed => StatusFilter::Completed,
+            crate::model::Tab::Downloading => StatusFilter::Downloading,
+            _ => status,
+        };
+        (
+            IconName::Inbox,
+            format!("No {} downloads", state.label().to_lowercase()),
+            String::new(),
+        )
+    };
+    div()
         .id("download-empty")
-        .debug_selector(|| "download-empty".to_string())
+        .debug_selector(|| "download-empty".into())
         .flex_1()
+        .flex()
+        .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
-        .p_8()
+        .gap(px(GAP))
+        .px(px(CONTROL))
         .child(
-            Icon::new(if connected {
-                IconName::Inbox
-            } else {
-                IconName::CloudOff
-            })
-            .large()
-            .text_color(muted_foreground),
+            Icon::new(icon)
+                .size(px(ICON_EMPTY))
+                .text_color(cx.theme().muted_foreground),
         )
-        .child(
-            Label::new(if connected {
-                "No downloads match the current filters."
-            } else {
-                "Waiting for the CDM daemon to connect."
-            })
-            .text_base()
-            .text_color(foreground),
-        )
-        .child(
-            Label::new(if connected {
-                "Try clearing the search or choosing another category."
-            } else {
-                "The download list will appear when the daemon is available."
-            })
-            .text_sm()
-            .text_color(muted_foreground),
-        )
+        .child(Text::Section.style(div()).text_center().child(heading))
+        .when(!detail.is_empty(), |body| {
+            body.child(
+                Text::Help
+                    .style(div())
+                    .max_w(px(MIN_CLIENT))
+                    .text_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail),
+            )
+        })
+        .when(!no_downloads, |body| {
+            body.child(
+                components::button("clear-empty")
+                    .outline()
+                    .caption(if constrained {
+                        if kind == FileTypeFilter::AllTypes {
+                            "Clear search"
+                        } else {
+                            "Clear search and file type"
+                        }
+                    } else {
+                        "View all downloads"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if constrained {
+                            this.clear_queue_query(window, cx);
+                        } else {
+                            this.set_status_filter(StatusFilter::All, cx);
+                        }
+                    })),
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::MAX_ROWS;
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{Modifiers, ScrollStrategy, TestAppContext};
 
     fn draw(cx: &mut gpui_kit::VisualTestContext) {
@@ -469,84 +851,36 @@ mod tests {
             0.0,
         );
 
-        assert_eq!(file_extension(&row), "APPI");
         assert_eq!(file_kind(&row), tokens::FileKind::Installer);
     }
 
     #[test]
-    fn active_subtitle_formats_eta_and_omits_unavailable_estimates() {
-        let mut row = DownloadRow {
-            status: Status::Active,
-            bytes_received: 10,
-            speed_bps: 2,
-            eta_seconds: crate::model::UNKNOWN_ETA,
-            ..DownloadRow::default()
-        };
-
-        for (total, duration) in [(11, "00:01"), (130, "01:00"), (7212, "01:00:01")] {
-            row.total_bytes = total;
-            assert!(meta_line(&row).ends_with(&format!(" · {duration} left")));
-        }
-
-        row.eta_seconds = 30;
-        assert!(meta_line(&row).ends_with(" · 00:30 left"));
-
-        for status in [
-            Status::Done,
-            Status::Paused,
-            Status::Queued,
-            Status::Error,
-            Status::Canceled,
-        ] {
-            row.status = status;
-            assert!(!meta_line(&row).contains(" left"));
-        }
-
-        row.status = Status::Active;
-        for (total, speed) in [(100, 0), (0, 2), (10, 2), (9, 2)] {
-            row.total_bytes = total;
-            row.speed_bps = speed;
-            assert!(!meta_line(&row).contains(" left"));
-        }
+    fn middle_ellipsis_preserves_tail_and_extension_and_respects_width() {
+        let measure = |value: &str| px(value.chars().count() as f32);
+        assert_eq!(middle_ellipsize("abc.zip", px(10.), measure), "abc.zip");
+        assert_eq!(
+            middle_ellipsize("αβγδεζηθ.zip", px(9.), measure),
+            "αβ…ηθ.zip"
+        );
     }
 
-    #[gpui_kit::test]
-    fn active_subtitle_fits_on_one_line_at_minimum_width_in_both_themes(cx: &mut TestAppContext) {
-        let (view, cx) = crate::ui::add_root_window(cx);
-        view.update(cx, |view, cx| {
-            view.model.downloads.set_rows(vec![DownloadRow {
-                bytes_received: 4 * 1024 * 1024,
-                total_bytes: 1024 * 1024 * 1024,
-                speed_bps: 4 * 1024 * 1024,
-                ..DownloadRow::new(1, 0, "", "/tmp/archive.zip", Status::Active, 0.004)
-            }]);
-            cx.notify();
-        });
-        cx.simulate_window_resize(
-            cx.windows()[0],
-            size(
-                px(crate::ui::MIN_WINDOW_WIDTH),
-                px(crate::ui::MIN_WINDOW_HEIGHT),
-            ),
-        );
-
-        for theme in [crate::theme::ThemeId::Light, crate::theme::ThemeId::Dark] {
-            let subtitle = cx.update(|window, cx| {
-                crate::ui::theme_bridge::apply(theme, false, cx);
-                window.render_frame(cx);
-                let subtitle = window.find(("download-subtitle", 1_u32));
-                assert_eq!(
-                    subtitle.value(),
-                    Some("4.0 MB of 1.0 GB · 4.0 MB/s · 04:15 left")
-                );
-                assert!(subtitle.bounds().size.height < rems(2.).to_pixels(window.rem_size()));
-                subtitle.bounds()
-            });
-            let status = cx
-                .debug_bounds("status-1")
-                .expect("status pill is rendered");
-            assert!(subtitle.right() <= status.left());
+    #[test]
+    fn grid_breakpoints_keep_file_and_action_lanes_within_the_view() {
+        for (width, height) in [
+            (1120., ROW),
+            (900., ROW),
+            (899., ROW),
+            (720., ROW),
+            (719., ROW_COMPACT),
+            (520., ROW_COMPACT),
+            (519., ROW_STACKED),
+            (320., ROW_STACKED),
+        ] {
+            let grid = Grid::new(width);
+            assert_eq!(grid.row_height(), height);
+            assert!(grid.filename_width() > 0.);
         }
+        assert_eq!(440. / Grid::new(900.).row_height(), 10.);
     }
 
     #[gpui_kit::test]
@@ -584,36 +918,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn selection_follows_the_keyboard_and_survives_a_refresh(cx: &mut TestAppContext) {
+    fn focus_and_selection_survive_a_refresh(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
 
         click(cx, "download-1");
-        assert_eq!(
-            view.read_with(cx, |view, _| view.model.downloads.selected_id()),
-            Some(1)
-        );
+        assert_eq!(view.read_with(cx, |view, _| view.focused_row_id()), Some(1));
 
         cx.update(|window, cx| window.press("down", cx));
         draw(cx);
-        assert_eq!(
-            view.read_with(cx, |view, _| view.model.downloads.selected_id()),
-            Some(2)
-        );
+        assert_eq!(view.read_with(cx, |view, _| view.focused_row_id()), Some(2));
 
         cx.update(|window, cx| window.press("end", cx));
         draw(cx);
         assert_eq!(
-            view.read_with(cx, |view, _| view.model.downloads.selected_id()),
+            view.read_with(cx, |view, _| view.focused_row_id()),
             Some(10)
         );
 
         cx.update(|window, cx| window.press("home", cx));
         draw(cx);
-        assert_eq!(
-            view.read_with(cx, |view, _| view.model.downloads.selected_id()),
-            Some(1)
-        );
+        assert_eq!(view.read_with(cx, |view, _| view.focused_row_id()), Some(1));
 
         // A refresh replaces rows by identity, so the selection stays on the
         // same download instead of on a position.
@@ -623,10 +948,28 @@ mod tests {
             cx.notify();
         });
         draw(cx);
+        assert_eq!(view.read_with(cx, |view, _| view.focused_row_id()), Some(1));
+    }
+
+    #[gpui_kit::test]
+    fn range_selection_toggle_and_keyboard_menu_use_the_focused_transfer(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        click(cx, "download-1");
+        cx.update(|window, cx| window.press("shift-down", cx));
+        draw(cx);
         assert_eq!(
-            view.read_with(cx, |view, _| view.model.downloads.selected_id()),
-            Some(1)
+            view.read_with(cx, |view, _| view.selected_ids()),
+            vec![1, 2]
         );
+        cx.update(|window, cx| window.press("space", cx));
+        draw(cx);
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
+        cx.update(|window, cx| window.press("shift-f10", cx));
+        draw(cx);
+        cx.update(|window, _| {
+            assert!(window.try_find_by_label("Copy URL").is_some());
+        });
     }
 
     #[gpui_kit::test]
@@ -646,28 +989,26 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn progress_is_rendered_only_for_in_flight_rows(cx: &mut TestAppContext) {
+    fn progress_tracks_keep_their_place_for_all_transfer_states(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         view.update(cx, |view, cx| {
-            if let Some(row) = view.model.downloads.row_mut(6) {
-                row.status = Status::Canceled;
-            }
+            let row = view.model.downloads.row_mut(6).unwrap();
+            row.status = Status::Canceled;
+            row.total_bytes = 0;
             cx.notify();
         });
         draw(cx);
 
-        for id in [2, 3, 7, 9] {
+        for id in 1..=10 {
             assert!(
                 cx.debug_bounds(progress_selector(id)).is_some(),
-                "active, paused, and queued row {id} keeps its progress lane"
+                "missing progress for {id}"
             );
         }
-        for id in [1, 4, 5, 6, 8, 10] {
-            assert!(
-                cx.debug_bounds(progress_selector(id)).is_none(),
-                "finished, failed, or canceled row {id} has no progress element"
-            );
-        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(percentage(view.model.downloads.row(1).unwrap()), Some(100.));
+            assert_eq!(percentage(view.model.downloads.row(6).unwrap()), None);
+        });
     }
 
     #[gpui_kit::test]

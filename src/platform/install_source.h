@@ -25,6 +25,7 @@ typedef enum {
   CDM_INSTALL_SOURCE_PKG,
   CDM_INSTALL_SOURCE_BREW,
   CDM_INSTALL_SOURCE_APP_BUNDLE,
+  CDM_INSTALL_SOURCE_AUR,
 } CdmInstallSource;
 
 /** Detect the install source. */
@@ -46,7 +47,7 @@ CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
                                                 const char *exe_path);
 
 /**
- * Stable label: source, portable, appimage, flatpak, snap, deb, rpm, pacman,
+ * Stable label: source, portable, appimage, flatpak, snap, deb, rpm, pacman, aur,
  * msi, winget, pkg, brew, app-bundle, or unknown.
  */
 const char *cdm_install_source_name(CdmInstallSource source);

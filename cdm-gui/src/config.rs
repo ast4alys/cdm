@@ -66,7 +66,7 @@ impl Default for UiSettings {
             retry_max_delay: schema::RETRY_MAX_DELAY_SEC.default.to_string(),
             max_speed: BandwidthLimit::default(),
             update_mode: schema::UPDATE_MODE.default.to_string(),
-            update_channel: schema::UPDATE_CHANNEL.default.to_string(),
+            update_channel: env!("CDM_CHANNEL").to_string(),
             update_check_interval: schema::UPDATE_CHECK_INTERVAL_HOURS.default.to_string(),
             update_base_url: schema::UPDATE_BASE_URL.default.to_string(),
             update_pinned_version: schema::UPDATE_PINNED_VERSION.default.to_string(),
@@ -227,6 +227,16 @@ impl UiSettings {
         let config = self.request_config()?;
         crate::platform::validate_download_directory(Path::new(&self.default_directory))?;
         Ok(config)
+    }
+
+    /// Validate draft values without creating directories or contacting the daemon.
+    pub(crate) fn validate_draft(&self) -> Result<(), String> {
+        self.validate()?;
+        let path = Path::new(&self.default_directory);
+        if !path.is_absolute() {
+            return Err("The default download directory must be an absolute path.".into());
+        }
+        crate::platform::validate_download_path(path)
     }
 
     fn request_config(&self) -> Result<Value, String> {

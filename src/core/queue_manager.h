@@ -122,6 +122,8 @@ typedef struct Download {
   _Atomic bool auto_filename; // daemon may replace URL-derived name after probe
   int retry_count;
   time_t next_retry_at;
+  unsigned http_stream_limit; // HTTP worker-owned, retained across scheduler retries
+  bool http_googleusercontent; // includes the effective host of a previous attempt
 
   struct CurlHeadCache *head_cache; // queue mutex; download-owned, never persisted
   RequestOptions *request;

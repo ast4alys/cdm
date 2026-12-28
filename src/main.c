@@ -11,10 +11,6 @@
 #include "utils/config.h"
 #include "utils/log.h"
 
-#if defined(_WIN32) && defined(CDM_WINDOWS_LIFECYCLE)
-#include "platform/update_cli_windows.h"
-#endif
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,8 +122,6 @@ static const char *deferred_command(int argc, char **argv) {
     if (strcmp(command, "browser") == 0)
       return command;
   }
-  if (strcmp(command, "update-helper") == 0)
-    return command;
   return NULL;
 }
 #endif
@@ -193,11 +187,9 @@ static int run_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
-#ifndef CDM_WINDOWS_LIFECYCLE
   /* Internal restart helper: wait for the old daemon, then exec the new one. */
   if (argc >= 2 && strcmp(argv[1], "update-helper") == 0)
     return cdm_update_helper_main(argc - 1, argv + 1);
-#endif
 
   /* Version reporting is local and never needs config or a running daemon. */
   if ((argc == 2 && strcmp(argv[1], "--ipc-version") == 0) ||
@@ -232,10 +224,7 @@ int main(int argc, char **argv) {
   LogInitOptions log_options = {.role = "cli", .config = &log_config};
   (void)log_init(&log_options);
 
-#if defined(_WIN32) && defined(CDM_WINDOWS_LIFECYCLE)
-  if (argc >= 2 && strcmp(argv[1], "update") == 0)
-    return cdm_windows_update_command(argc - 1, argv + 1);
-#endif
+
 
   /* Lifecycle commands do not need configuration; run_daemon loads it. */
   if (argc >= 2 &&
@@ -269,11 +258,10 @@ int main(int argc, char **argv) {
   }
 
   const char *mode = argv[1];
-#ifndef CDM_WINDOWS_LIFECYCLE
   if (strcmp(mode, "update") == 0)
     return run_cli(argc, argv);
-
-#endif
+  if (strcmp(mode, "cli") == 0 && argc >= 3 && strcmp(argv[2], "update") == 0)
+    return run_cli(argc - 1, argv + 1);
 
   if (strcmp(mode, "cli") == 0) {
     if (argc >= 3 && (strcmp(argv[2], "log") == 0 ||

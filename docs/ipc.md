@@ -78,9 +78,9 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 | 71 | `MSG_CONFIG_CHANGED_V1` | Event: JSON `{"ok":true,"version":N,"config":{...}}` sent to subscribed sockets after a successful set or reload. |
 | 72 | `MSG_UPDATE_STATUS_V1` | Empty → length-prefixed JSON update status (see below). Read-only; never touches the network. |
 | 73 | `MSG_UPDATE_CHECK_V1` | Optional JSON `{"force":true}` → length-prefixed JSON status. The daemon runs the fetch on a worker thread. |
-| 74 | `MSG_UPDATE_DOWNLOAD_V1` | Reserved for a daemon-driven verified download; the CLI path is `cdm update download`. Replies with `code="not_available"` in v19. |
-| 75 | `MSG_UPDATE_APPLY_V1` | Reserved for a daemon-driven apply/rollback; the CLI paths are `cdm update apply|rollback`. Replies with `code="not_available"` in v19. |
-| 76 | `MSG_UPDATE_AVAILABLE_V1` | Event: JSON status object sent to subscribed sockets once per newly available version. |
+| 74 | `MSG_UPDATE_DOWNLOAD_V1` | Start a verified download. Accepts no payload and replies with a JSON acknowledgement. |
+| 75 | `MSG_UPDATE_APPLY_V1` | Start a verified installation. Accepts no payload and replies with a JSON acknowledgement. |
+| 76 | `MSG_UPDATE_AVAILABLE_V1` | Event: JSON status sent to subscribers for new versions and final update phases. |
 | 77 | `MSG_BROWSER_OFFER_SUBSCRIBE_V1` | Empty request; subsequent type 78 offer-state events on this socket. |
 | 78 | `MSG_BROWSER_OFFER_EVENT_V1` | Event: unchanged, redacted raw `IpcBrowserOffer`. |
 | 79 | `MSG_BROWSER_MEDIA_INFO_V1` | `uint32_t offer_id` → length-prefixed JSON metadata. Manifest offers receive a bounded catalog. In v21, HTTP file offers may receive a `filename` from Content-Disposition. A worker uses the offer's ephemeral context and excludes it from the reply. |
@@ -101,6 +101,8 @@ The daemon owns update policy, the feed fetch, the state file, and notifications
   "notify": false,
   "managed": true,
   "can_apply": false,
+  "phase": "",
+  "progress": 0,
   "install_source": "deb",
   "update_command": "sudo apt update && sudo apt upgrade cdm",
   "current_version": "0.3.1-rc1",
@@ -118,7 +120,9 @@ The daemon owns update policy, the feed fetch, the state file, and notifications
 }
 ```
 
-`decision` is one of `update`, `up_to_date`, `disabled`, `interval_pending`, `channel_mismatch`, `rollout_pending`, `pinned`, `skipped`, `unsupported`, `killed`, or `invalid`. `killed` means the release manifest set `kill_switch` and the whole release is paused; `rollout` stages it per installation. `managed` is true for deb/rpm/pacman/flatpak/snap installs, which the GUI must never try to replace. Verified download/apply/rollback is currently a CLI surface (`cdm update download|apply|rollback`), so `can_apply` remains false and `MSG_UPDATE_DOWNLOAD_V1` / `MSG_UPDATE_APPLY_V1` still return `{"ok":false,"code":"not_available",...}` in v19; wiring the GUI Install action is the remaining step. A second concurrent check returns `code="busy"`. Type 76 is emitted only when a check first observes a newer release (once per version), and the same version is recorded in `update-state.json` so a restart does not re-notify. The daemon's 30-second policy loop initiates checks only for package-managed and self-managed installs; source checkouts and unknown installs stay manual (`cdm update check` or the GUI's Check now).
+`decision` is one of `update`, `up_to_date`, `disabled`, `interval_pending`, `channel_mismatch`, `rollout_pending`, `pinned`, `skipped`, `unsupported`, `killed`, or `invalid`. `killed` pauses a release for every client. `rollout` stages it per installation. `managed` identifies installs that use the advertised `update_command`. `can_apply` indicates that the install source has a compatible signed self-update asset.
+
+An `{"ok":true}` acknowledgement for download or apply means the daemon accepted the request. Poll status for `phase` and `progress` (download percent). Phase values include `checking`, `downloading`, `verifying`, `applying`, `downloaded`, `failed`, and `restarting`. A failed status includes an `error` string. Subscribers receive type 76 for a newly available release and when a download or installation reaches its final phase. On `restarting`, the desktop exits so the helper can reopen it after the update. The daemon checks automatically for recognized installations and reports a concurrent check as `code="busy"`.
 
 ### Configuration messages (v18)
 
@@ -176,11 +180,18 @@ shutdown clears the pending copy. A download can retain context across a pause
 or retry in the same daemon process. SQLite stores only the
 `requires_browser_context` marker for these captured fields. After restart,
 resuming a marked download requires a fresh confirmed offer for the same URL.
-Contextual requests keep captured headers scoped to the offered URL.
+Regular HTTP transfers keep captured headers within the offered origin
+(scheme, host, and port). A cross-origin redirect discards the browser
+context for all following requests in that chain. Completion, cancellation,
+deletion, and terminal errors clear the download's in-memory context.
 
 Type 12 JSON accepts `request_id` (required string, max 127 bytes), `url` (required HTTP(S) string, max 2047), `filename` (optional string, max 511), `mime` (optional string, max 127), `referrer` (optional string, max 2047), and `total_bytes` (optional nonnegative JSON number up to 2^53−1, bytes). The raw `IpcBrowserOffer` reply (`src/platform/ipc_socket.h:28`) has `uint32_t offer_id` (`0` means absent/failure), `uint32_t download_id` (`0` until confirmed), `uint64_t total_bytes` (bytes; `0` unknown), `IpcBrowserOfferState state` (`WAITING=0`, `CONFIRMED=1`, `DISMISSED=2`), and NUL-terminated arrays `request_id[128]`, `url[2048]`, `filename[512]`, `mime[128]`, `referrer[2048]`. Offers are held in 64 in-memory slots for 600 seconds; the same `request_id`/URL retrieves the same offer. Confirming a waiting offer queues once; repeat confirm returns its download ID. Dismiss is idempotent for a dismissed offer (`src/platform/ipc_socket.c:34`, `src/platform/ipc_socket.c:242`, `src/platform/ipc_socket.c:571`).
 
 The socket carries sensitive options and `MSG_GET_DETAILS` can return plaintext cookies and headers. Only connect trusted same-user processes; the protocol has no additional peer authentication or encryption. Raw structs and enum widths must match between client and daemon builds.
+
+The native host accepts `suggested_filename` from the extension and carries it
+in the existing offer filename field. The first transfer response resolves an
+automatic destination and the browser progress event includes its path.
 
 ## Link refresh (v9)
 
@@ -191,7 +202,7 @@ or size/validator changes with existing resume chunks yield REJECTED. Probe or
 persistence failure yields ERROR and leaves the record unchanged. Partial
 resources with changed validators must be re-downloaded. Refresh leaves status,
 chunks, destination, and file contents unchanged; resume remains explicit.
-Captured browser context still cannot follow redirects. The row menu dispatches
+Link refresh probes with browser context stop at redirects. The row menu dispatches
 through the GUI controller worker; stopped browser popups expose the same action.
 Probing is synchronous in the daemon IPC handler and bounded by curl timeouts;
 other IPC commands wait for the probe. Existing messages remain compatible.
