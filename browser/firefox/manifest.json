@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Core Download Manager",
   "description": "Offer browser downloads to cdm.",
-  "version": "0.6.2.1",
+  "version": "0.6.2.2",
   "permissions": ["downloads", "nativeMessaging", "activeTab", "contextMenus", "storage", "scripting", "webRequest", "webNavigation", "cookies"],
   "options_ui": {"page": "options.html", "open_in_tab": true},
   "host_permissions": ["<all_urls>"],
