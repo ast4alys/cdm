@@ -1,71 +1,22 @@
-//! Sample cumulative byte counters independently of the daemon's event cadence.
+//! Coalesce daemon progress for display while applying state changes immediately.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::ProgressV2;
-use super::{Model, Status, UNKNOWN_ETA};
+use super::{Model, Status};
 
-const WINDOW: Duration = Duration::from_secs(3);
 const DISPLAY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(crate) struct Telemetry {
-    transfers: HashMap<u32, TransferSamples>,
+    transfers: HashMap<u32, TransferUpdate>,
 }
 
 #[derive(Default)]
-pub(crate) struct TransferSamples {
-    samples: VecDeque<(Instant, u64)>,
+struct TransferUpdate {
     displayed_at: Option<Instant>,
-}
-
-impl TransferSamples {
-    pub(crate) fn record(&mut self, now: Instant, bytes: u64, immediate: bool) -> Option<u64> {
-        if self
-            .samples
-            .back()
-            .is_some_and(|&(at, previous)| bytes < previous || now.duration_since(at) > WINDOW)
-        {
-            self.samples.clear();
-        }
-        // Multiple IPC events can arrive in the same poll. Keep only the most
-        // recent cumulative counter at that instant.
-        if let Some((at, previous)) = self.samples.back_mut()
-            && *at == now
-        {
-            *previous = bytes;
-        } else {
-            self.samples.push_back((now, bytes));
-        }
-        while self.samples.len() > 1 && now.duration_since(self.samples[1].0) >= WINDOW {
-            self.samples.pop_front();
-        }
-        if !immediate
-            && self
-                .displayed_at
-                .is_some_and(|at| now.duration_since(at) < DISPLAY_INTERVAL)
-        {
-            return None;
-        }
-        self.displayed_at = Some(now);
-        let (first_at, first_bytes) = self.samples[0];
-        let elapsed = now.duration_since(first_at);
-        if elapsed.is_zero() {
-            return Some(0);
-        }
-        let mut start = 0.;
-        if elapsed > WINDOW {
-            let (second_at, second_bytes) = self.samples[1];
-            let interval = second_at.duration_since(first_at).as_secs_f64();
-            start =
-                (second_bytes - first_bytes) as f64 * (elapsed - WINDOW).as_secs_f64() / interval;
-        }
-        Some(
-            (((bytes - first_bytes) as f64 - start) / elapsed.min(WINDOW).as_secs_f64()).round()
-                as u64,
-        )
-    }
+    pending: Option<ProgressV2>,
 }
 
 impl Telemetry {
@@ -77,12 +28,7 @@ impl Telemetry {
         self.transfers.remove(&id);
     }
 
-    pub(crate) fn receive(
-        &mut self,
-        model: &mut Model,
-        mut event: ProgressV2,
-        now: Instant,
-    ) -> bool {
+    pub(crate) fn receive(&mut self, model: &mut Model, event: ProgressV2, now: Instant) -> bool {
         let id = event.download_id;
         let Some(row) = model.row(id) else {
             return false;
@@ -92,24 +38,44 @@ impl Telemetry {
         } else {
             Status::parse(&event.status)
         };
-        let changed_state = status != row.status || event.error != row.error;
         if status != Status::Active {
             self.remove(id);
-            event.speed_bps = 0;
-            event.eta_seconds = UNKNOWN_ETA;
+        } else if status != row.status || event.error != row.error {
+            self.transfers.insert(
+                id,
+                TransferUpdate {
+                    displayed_at: Some(now),
+                    pending: None,
+                },
+            );
         } else {
-            if row.status != Status::Active {
-                self.remove(id);
-            }
-            let samples = self.transfers.entry(id).or_default();
-            let Some(rate) = samples.record(now, event.bytes_received, changed_state) else {
-                return false;
-            };
-            event.speed_bps = rate;
-            event.eta_seconds = UNKNOWN_ETA;
+            self.transfers.entry(id).or_default().pending = Some(event);
+            return false;
         }
         model.apply_progress_v2(&event);
         true
+    }
+
+    pub(crate) fn flush(&mut self, model: &mut Model, now: Instant) -> bool {
+        let mut changed = false;
+        for (&id, update) in &mut self.transfers {
+            if update
+                .displayed_at
+                .is_some_and(|at| now.duration_since(at) < DISPLAY_INTERVAL)
+            {
+                continue;
+            }
+            if let Some(event) = update.pending.take()
+                && model
+                    .row(id)
+                    .is_some_and(|row| row.status == Status::Active)
+            {
+                model.apply_progress_v2(&event);
+                update.displayed_at = Some(now);
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -119,43 +85,78 @@ mod tests {
     use crate::model::DownloadRow;
 
     #[test]
-    fn samples_recent_bytes_and_limits_display_updates_without_delaying_state() {
+    fn delayed_daemon_progress_keeps_reported_speed_and_eta() {
         let mut model = Model::new();
         model.set_rows(vec![DownloadRow::new(1, 0, "", "", Status::Active, 0.)]);
         let mut telemetry = Telemetry::default();
         let now = Instant::now();
-        let event = |bytes, status: &str| ProgressV2 {
+        let progress = ProgressV2 {
+            download_id: 1,
+            bytes_received: 1_000,
+            total_bytes: 8_000,
+            speed_bps: 1_200,
+            eta_seconds: 17,
+            status: "ACTIVE".into(),
+            ..ProgressV2::default()
+        };
+        telemetry.receive(&mut model, progress.clone(), now);
+        assert!(telemetry.flush(&mut model, now));
+        let delayed = now + Duration::from_secs(4);
+        telemetry.receive(&mut model, progress, delayed);
+        assert!(telemetry.flush(&mut model, delayed));
+
+        let row = model.row(1).unwrap();
+        assert_eq!(row.speed_bps, 1_200);
+        assert_eq!(row.active_eta_seconds(), Some(17));
+    }
+
+    #[test]
+    fn displays_latest_progress_at_the_next_interval_and_applies_pause_immediately() {
+        let mut model = Model::new();
+        model.set_rows(vec![DownloadRow::new(1, 0, "", "", Status::Active, 0.)]);
+        let mut telemetry = Telemetry::default();
+        let now = Instant::now();
+        let event = |bytes, speed, eta, status: &str| ProgressV2 {
             download_id: 1,
             bytes_received: bytes,
             total_bytes: 8_000,
+            speed_bps: speed,
+            eta_seconds: eta,
             status: status.into(),
             progress: bytes as f32 / 8_000.,
             ..ProgressV2::default()
         };
-        assert!(telemetry.receive(&mut model, event(0, "ACTIVE"), now));
-        assert!(!telemetry.receive(
-            &mut model,
-            event(500, "ACTIVE"),
-            now + Duration::from_millis(500)
-        ));
-        assert!(telemetry.receive(
-            &mut model,
-            event(1_000, "ACTIVE"),
-            now + Duration::from_secs(1)
-        ));
+        telemetry.receive(&mut model, event(0, 1_000, 8, "ACTIVE"), now);
+        assert!(telemetry.flush(&mut model, now));
+
+        let batch = now + Duration::from_millis(500);
+        telemetry.receive(&mut model, event(500, 1_100, 7, "ACTIVE"), batch);
+        telemetry.receive(&mut model, event(700, 1_200, 6, "ACTIVE"), batch);
+        assert!(!telemetry.flush(&mut model, batch));
         assert_eq!(model.row(1).unwrap().speed_bps, 1_000);
-        assert!(telemetry.receive(
+        assert_eq!(model.row(1).unwrap().active_eta_seconds(), Some(8));
+
+        let next_display = now + Duration::from_secs(1);
+        assert!(telemetry.flush(&mut model, next_display));
+        let row = model.row(1).unwrap();
+        assert_eq!(row.bytes_received, 700);
+        assert_eq!(row.speed_bps, 1_200);
+        assert_eq!(row.active_eta_seconds(), Some(6));
+
+        let unknown = super::super::UNKNOWN_ETA;
+        let next_batch = now + Duration::from_secs(2);
+        telemetry.receive(
             &mut model,
-            event(7_000, "ACTIVE"),
-            now + Duration::from_secs(4)
-        ));
-        assert_eq!(model.row(1).unwrap().speed_bps, 2_000);
-        assert_eq!(model.row(1).unwrap().active_eta_seconds(), Some(1));
-        assert!(telemetry.receive(
-            &mut model,
-            event(7_000, "PAUSED"),
-            now + Duration::from_millis(4_100)
-        ));
+            event(1_000, 1_300, unknown, "ACTIVE"),
+            next_batch,
+        );
+        assert!(telemetry.flush(&mut model, next_batch));
+        assert_eq!(model.row(1).unwrap().active_eta_seconds(), None);
+
+        let pause = next_batch + Duration::from_millis(100);
+        telemetry.receive(&mut model, event(1_100, 1_400, 5, "ACTIVE"), pause);
+        assert!(telemetry.receive(&mut model, event(1_100, 0, unknown, "PAUSED"), pause));
+        assert!(!telemetry.flush(&mut model, now + Duration::from_secs(3)));
         assert_eq!(model.row(1).unwrap().status, Status::Paused);
         assert_eq!(model.row(1).unwrap().speed_bps, 0);
     }

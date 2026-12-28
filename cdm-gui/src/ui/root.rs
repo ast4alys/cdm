@@ -913,11 +913,12 @@ impl RootView {
 
         let mut repaint = false;
         let mut refresh = false;
+        let now = Instant::now();
         for event in events {
             if let DaemonEvent::Progress(progress) = event {
-                repaint |=
-                    self.telemetry
-                        .receive(&mut self.model.downloads, progress, Instant::now());
+                repaint |= self
+                    .telemetry
+                    .receive(&mut self.model.downloads, progress, now);
                 continue;
             }
             repaint = true;
@@ -986,6 +987,7 @@ impl RootView {
                 DaemonEvent::QueuesChanged => {}
             }
         }
+        repaint |= self.telemetry.flush(&mut self.model.downloads, now);
         self.model.downloads.sync_selection();
         (repaint, refresh)
     }

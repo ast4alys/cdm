@@ -229,17 +229,10 @@ impl DownloadRow {
         row
     }
 
-    /// Uses the daemon estimate when available, falling back to live byte metrics.
+    /// Returns the daemon's estimate for an active transfer.
     pub(crate) fn active_eta_seconds(&self) -> Option<u64> {
-        if self.status != Status::Active {
-            return None;
-        }
-        transfer_eta_seconds(
-            self.total_bytes,
-            self.bytes_received,
-            self.speed_bps,
-            self.eta_seconds,
-        )
+        (self.status == Status::Active && (1..UNKNOWN_ETA).contains(&self.eta_seconds))
+            .then_some(self.eta_seconds)
     }
 
     /// `filename_for_row()`: the last path component, falling back to the URL
