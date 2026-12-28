@@ -1,20 +1,20 @@
 Architectures: amd64
 Codename: rc
 Components: main
-Date: Thu, 24 Dec 2026 05:46:48 +0000
+Date: Mon, 28 Dec 2026 21:33:13 +0000
 Description: Core Download Manager packages
 Label: cdm
 Origin: cdm
 Suite: rc
 MD5Sum:
- ab892ad84025b8648ee62fa5726a6e66             1902 main/binary-amd64/Packages
- 54d8ff93b06a168bb71eb89c4eadb7d1              839 main/binary-amd64/Packages.gz
+ 48f469c4629abf02e0fe316b05ddf0ae             2853 main/binary-amd64/Packages
+ 1f3a555fe2205456d3073cae0c640ca3             1027 main/binary-amd64/Packages.gz
 SHA1:
- 431db9acee4d26a00ccd16a4cfae70f7005ada2d             1902 main/binary-amd64/Packages
- e52c5a4ba0f840feab34817fa6c68d9f053c79ac              839 main/binary-amd64/Packages.gz
+ d19f2397853355d2da1bcec6e764db9ee1f98af4             2853 main/binary-amd64/Packages
+ 3cab4c131569d9563e82e339ab7d3e83cec50614             1027 main/binary-amd64/Packages.gz
 SHA256:
- 1c3f4210d95d1faa13d961c87d7b4e65f32e63b4e75ddb1be5f406084227824b             1902 main/binary-amd64/Packages
- 07f55821f09701c6a1985fab7aab914cfcab3ff4f7447fb310835cbab757d443              839 main/binary-amd64/Packages.gz
+ f416f63679d95b1a11fb1b7c3af773e2aff87a2fa611993c84c17d912a72b5b9             2853 main/binary-amd64/Packages
+ 923e07a5f3bbcb52d9dcc1e65654866148c5c62abfc6db79cf8fdb663b42501b             1027 main/binary-amd64/Packages.gz
 SHA512:
- 0d7d38f80c6fe6788803a5544635ce7781938ed2a69ee1ad0f4e10276233d8a5ef8e5c6d653f3647e86466bfea7453bc9d8aa51d3867a1d3fc333bb12de35bde             1902 main/binary-amd64/Packages
- 6aa58f70f33753e90d7a689dc199102d31933e8734a043920e908c6b5822452b219cb8d8f2d8396dbe9241d41170229b19f779341c1e7546aa9f15d0aa684023              839 main/binary-amd64/Packages.gz
+ d0e39d92314cfdcf1d3a45ecfc70f28305e19d9ef9afd49b3a7359778ca4f3f41652945e60394d337988a34c70573ca3c6cee2cdf04814c277fa7c3e9f727a8b             2853 main/binary-amd64/Packages
+ 460b41ce83efd0f3226c4e0c812e132fd4d6f516e6e38dfc37c7a939f52e2074580a3b131f268963eddef4f120893c3c17ffbb6f2dce171afb9b99408c31fba3             1027 main/binary-amd64/Packages.gz
