@@ -66,7 +66,7 @@ impl Default for UiSettings {
             retry_max_delay: schema::RETRY_MAX_DELAY_SEC.default.to_string(),
             max_speed: BandwidthLimit::default(),
             update_mode: schema::UPDATE_MODE.default.to_string(),
-            update_channel: schema::UPDATE_CHANNEL.default.to_string(),
+            update_channel: env!("CDM_CHANNEL").to_string(),
             update_check_interval: schema::UPDATE_CHECK_INTERVAL_HOURS.default.to_string(),
             update_base_url: schema::UPDATE_BASE_URL.default.to_string(),
             update_pinned_version: schema::UPDATE_PINNED_VERSION.default.to_string(),

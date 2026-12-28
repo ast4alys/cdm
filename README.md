@@ -32,6 +32,18 @@ To build the port from source, follow the [Windows contributor guide](packaging/
 
 ## Install a release
 
+### Update cdm
+
+Release builds check their channel's signed feed. Choose **Install update** in
+the desktop banner to verify and install a compatible Windows setup, AppImage,
+or portable tarball and reopen cdm. Package-managed installations show a
+**Copy upgrade command** action. From a terminal, use `cdm update check --force`
+and `cdm update apply`.
+
+Source and custom builds need the release public key configured through
+`DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX` to verify a release feed. The default update
+channel follows the installed build unless you set `update.channel` explicitly.
+
 ### Portable tarball or AppImage
 
 `install.sh` installs the published tarball into a versioned tree and verifies

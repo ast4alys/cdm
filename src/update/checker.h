@@ -19,6 +19,7 @@ typedef enum {
   CDM_UPDATE_FETCH_ERROR = -1,
   CDM_UPDATE_FETCH_TOO_LARGE = -2,
   CDM_UPDATE_FETCH_INSECURE = -3,
+  CDM_UPDATE_FETCH_NOT_FOUND = -4,
 } CdmUpdateFetchResult;
 
 /**
@@ -31,12 +32,14 @@ bool cdm_update_url_allowed(const char *url);
 
 /** Build the built-in channel feed URL. */
 void cdm_update_default_url(const char *channel, char *out, size_t out_size);
+void cdm_update_platform_url(const char *channel, const char *os, const char *arch,
+                             char *out, size_t out_size);
 
 /**
  * Perform one conditional GET.
  *
  * Follows at most five redirects using allowed schemes. Redirects stay on the
- * same host, with an HTTPS exception for the Windows GitHub release feed's
+ * same host, with an HTTPS exception for the GitHub release feed's
  * asset host. The body is capped at `body_capacity - 1` bytes
  * (and never more than 256 KiB); a larger response is rejected. `body` is
  * always NUL-terminated on success or on `NOT_MODIFIED`.
@@ -58,11 +61,16 @@ CdmUpdateFetchResult cdm_update_fetch(
     size_t *body_size, char *new_etag, size_t new_etag_size, char *error,
     size_t error_size);
 
+bool cdm_update_fetch_signature(const char *url, const char *user_agent,
+                                const DownloadManagerConfig *config,
+                                const char *body, size_t body_size,
+                                char *error, size_t error_size);
+
 /**
  * Download a release asset to `destination`.
  *
  * Uses the same URL policy as the manifest fetch: HTTPS, or loopback HTTP for
- * tests; at most five same-host redirects; a 5-second connect timeout and a
+ * tests; at most five redirects under the feed redirect policy; a 5-second connect timeout and a
  * five-minute total timeout. The body is streamed to a same-directory
  * temporary file capped at `expected_size` (or 2 GiB when 0), made mode 0600,
  * fsynced, and renamed into place only after the whole body arrived.
@@ -73,6 +81,13 @@ CdmUpdateFetchResult cdm_update_fetch(
 CdmUpdateFetchResult cdm_update_download(
     const char *url, const char *destination, unsigned long long expected_size,
     const DownloadManagerConfig *config, char *error, size_t error_size);
+
+typedef void (*CdmUpdateDownloadProgress)(unsigned long long bytes, void *context);
+
+CdmUpdateFetchResult cdm_update_download_with_progress(
+    const char *url, const char *destination, unsigned long long expected_size,
+    const DownloadManagerConfig *config, char *error, size_t error_size,
+    CdmUpdateDownloadProgress progress, void *context);
 
 #ifdef __cplusplus
 }

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from test_daemon_lifecycle_windows import isolated_environment
 from test_windows_http import Origin, http_origin
@@ -41,7 +42,7 @@ def run(executable, env, *args, success=True):
     return result.stdout + result.stderr
 
 
-def main(cdm, openssl):
+def main(cdm, openssl, fixture):
     with tempfile.TemporaryDirectory(prefix="cdm updates ") as directory:
         root = Path(directory) / "使用者"
         root.mkdir()
@@ -63,9 +64,7 @@ def main(cdm, openssl):
         assert "install source: unknown" in run(executable, env, "status")
         marker.write_bytes(b"msi")
         status = run(executable, env, "status")
-        assert "install source: msi" in status and "installed version:" in status
-        assert "https://github.com/ast4alys/cdm/releases" in status
-        assert "setup.exe" in run(executable, env, "apply", success=False)
+        assert "install source: msi" in status and status.startswith("cdm ")
         assert not Path(env["CDM_STATE_HOME"]).exists()
 
         db = Path(env["CDM_DATA_HOME"]) / "downloads.db"
@@ -80,13 +79,14 @@ def main(cdm, openssl):
                        check=True)
         feed = Path(directory) / "update-stable.json"
         digest = hashlib.sha256(executable.read_bytes()).digest()
+        setup = fixture.read_bytes()
 
         def set_config(origin):
             config.write_text('[update]\nmode = "notify"\nchannel = "stable"\n'
                               f'base_url = "{origin}/update-stable.json"\n')
 
         def publish(server, version="99.0.0", paused=False,
-                    arch="x86_64", kind="setup", bad_signature=False):
+                    arch="x86_64", kind="setup", bad_signature=False, tampered=False):
             name = f"cdm-{version}-windows-{arch}-setup.exe"
             if kind == "zip":
                 name = f"cdm-{version}-windows-{arch}.zip"
@@ -96,8 +96,8 @@ def main(cdm, openssl):
                 "min_supported": "0.0.0", "rollout": 100, "kill_switch": paused,
                 "notes_url": f"https://example.test/releases/v{version}",
                 "assets": [{"os": "windows", "arch": arch, "format": kind,
-                            "url": f"https://example.test/{name}", "size": 42,
-                            "sha256": "0" * 64}],
+                            "url": f"{origin}/{name}", "size": len(setup),
+                            "sha256": hashlib.sha256(setup).hexdigest()}],
             }))
             subprocess.run([sys.executable, "-B", ROOT / "scripts/sign-update-manifest.py",
                             "--key", pem, "--openssl", openssl, feed], check=True,
@@ -105,7 +105,9 @@ def main(cdm, openssl):
             sig = feed.with_suffix(".json.sig").read_bytes()
             server.feed = {"/update-stable.json": feed.read_bytes(),
                            "/update-stable.json.sig": base64.b64encode(bytes(64))
-                           if bad_signature else sig}
+                           if bad_signature else sig,
+                           "/" + name: (setup[:-1] + bytes([setup[-1] ^ 1]))
+                           if tampered else setup}
 
         with http_origin(UpdateOrigin) as (server, origin):
             server.requests = []
@@ -124,13 +126,53 @@ def main(cdm, openssl):
             publish(server, paused=True)
             assert "paused" in run(executable, env, "check")
             publish(server, arch="aarch64", kind="zip")
-            assert "no Windows x64 setup" in run(executable, env, "check")
-            assert all(path.startswith("/update-stable.json") for path in server.requests)
-        assert "Update check failed" in run(executable, env, "check", success=False)
+            assert "no compatible signed update asset" in run(executable, env, "apply", success=False)
+
+            setup_started = root / "setup-started"
+            desktop_reopened = root / "desktop-reopened"
+            env["CDM_TEST_SETUP_LAUNCHED"] = str(setup_started)
+            env["CDM_TEST_DESKTOP_REOPENED"] = str(desktop_reopened)
+            publish(server, tampered=True)
+            assert "SHA-256 mismatch" in run(executable, env, "apply", success=False)
+            assert not setup_started.exists()
+            assert hashlib.sha256(executable.read_bytes()).digest() == digest
+            assert db.read_bytes() == b"synthetic queue state"
+
+            # Start the real daemon with a fresh DB and let the copied helper
+            # run a signed stand-in setup, then reopen the desktop fixture.
+            db.unlink()
+            shutil.copy2(fixture, app / "cdm-gui.exe")
+            publish(server, version="99.0.1")
+            daemon = subprocess.Popen([executable, "daemon"], env=env,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    running = subprocess.run([executable, "daemon", "status"],
+                                             env=env, capture_output=True, text=True, timeout=5)
+                    if f"running (pid {daemon.pid})" in running.stdout:
+                        break
+                    assert daemon.poll() is None
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("daemon did not become ready")
+                result = run(executable, env, "apply")
+                assert "Restarting cdm" in result, result
+                assert daemon.wait(timeout=15) == 0
+                deadline = time.monotonic() + 20
+                while not desktop_reopened.exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                assert setup_started.exists() and desktop_reopened.exists()
+            finally:
+                subprocess.run([executable, "daemon", "stop"], env=env,
+                               capture_output=True, timeout=20)
+                if daemon.poll() is None:
+                    daemon.terminate()
+                daemon.wait(timeout=15)
+        assert "Update check failed" in run(executable, env, "check", "--force", success=False)
         assert hashlib.sha256(executable.read_bytes()).digest() == digest
-        assert db.read_bytes() == b"synthetic queue state"
-        assert not Path(env["CDM_STATE_HOME"]).exists()
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(strict=True), sys.argv[2])
+    main(Path(sys.argv[1]).resolve(strict=True), sys.argv[2], Path(sys.argv[3]))

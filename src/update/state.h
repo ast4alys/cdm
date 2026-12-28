@@ -19,6 +19,7 @@ extern "C" {
 typedef struct {
   int64_t last_check; /* Unix seconds; 0 means never checked. */
   char etag[256];
+  char feed_url[CDM_UPDATE_STATE_URL_MAX];
   char latest_version[64];
   /* Channel, notes, asset, and policy fields describe the latest manifest so
    * status can be reported without a network request (for example after a
@@ -31,6 +32,7 @@ typedef struct {
   bool latest_kill_switch; /* The feed paused this release. */
   /* Asset metadata from the last manifest, so `cdm update download` can verify
    * without a second network request (a 304 has no body). */
+  char asset_source[16];
   char latest_asset_format[16];
   unsigned long long latest_asset_size;
   char latest_asset_sha256[65];
@@ -63,7 +65,7 @@ bool cdm_update_state_load(const char *path, CdmUpdateState *state);
 
 /**
  * Atomically persist a state file: same-directory temporary file (0600),
- * fsync, rename, then fsync the directory. Passing NULL uses the default path.
+ * flush and rename. Passing NULL uses the default path.
  */
 bool cdm_update_state_save(const char *path, const CdmUpdateState *state);
 

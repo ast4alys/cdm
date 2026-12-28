@@ -710,12 +710,34 @@ impl RootView {
         }
     }
 
+    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+        let response = self.daemon.as_mut().map(DaemonClient::update_apply);
+        if let Some(status) = self.model.update.as_mut() {
+            status.progress = 0;
+            let error = match response {
+                Some(Ok(value)) if value["ok"].as_bool() == Some(true) => None,
+                Some(Ok(value)) => Some(
+                    value["error"]
+                        .as_str()
+                        .unwrap_or("The daemon could not start the update.")
+                        .to_string(),
+                ),
+                Some(Err(error)) => Some(error.to_string()),
+                None => Some("Reconnect to the daemon and try again.".into()),
+            };
+            status.phase = if error.is_some() {
+                "failed"
+            } else {
+                "checking"
+            }
+            .into();
+            status.error = error.unwrap_or_default();
+        }
+        cx.notify();
+    }
+
     /// Ask the daemon to run an update check. The GUI never touches the
     /// network itself; the daemon owns policy and the manifest fetch.
-    ///
-    /// Settings → Updates shows the result inline while the dialog is open.
-    /// A check started from the banner reports through a transient
-    /// notification instead, so the result is never silent in the main window.
     pub(crate) fn check_for_updates(
         &mut self,
         force: bool,
@@ -727,8 +749,16 @@ impl RootView {
             .as_mut()
             .map(|daemon| daemon.update_check(force));
         let (message, failed) = match result {
+            Some(Ok(value)) if value["ok"].as_bool() == Some(false) => (
+                value["error"]
+                    .as_str()
+                    .unwrap_or("The daemon could not check for updates.")
+                    .to_string(),
+                true,
+            ),
             Some(Ok(value)) => {
                 self.adopt_update_status(&value);
+                self.update_banner_dismissed = None;
                 let message = self
                     .model
                     .update
@@ -789,6 +819,24 @@ impl RootView {
                     let (repaint, refresh) = this.pump_events(cx);
                     if scheduled || refresh {
                         this.refresh_snapshot();
+                    }
+                    if scheduled
+                        && this
+                            .model
+                            .update
+                            .as_ref()
+                            .is_some_and(|status| status.installing())
+                    {
+                        this.refresh_update_status();
+                    }
+                    if this
+                        .model
+                        .update
+                        .as_ref()
+                        .is_some_and(|status| status.phase == "restarting")
+                    {
+                        cx.quit();
+                        return;
                     }
                     this.reconcile_controls();
                     if scheduled || repaint || refresh {

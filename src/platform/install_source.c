@@ -15,6 +15,9 @@
 #else
 #include "spawn.h"
 #include <unistd.h>
+#ifdef __linux__
+#include <glob.h>
+#endif
 #define cdm_access access
 #endif
 
@@ -44,6 +47,8 @@ static CdmInstallSource parse_marker(const char *value) {
     return CDM_INSTALL_SOURCE_RPM;
   if (strcmp(buffer, "pacman") == 0)
     return CDM_INSTALL_SOURCE_PACMAN;
+  if (strcmp(buffer, "aur") == 0)
+    return CDM_INSTALL_SOURCE_AUR;
   if (strcmp(buffer, "flatpak") == 0)
     return CDM_INSTALL_SOURCE_FLATPAK;
   if (strcmp(buffer, "snap") == 0)
@@ -200,6 +205,35 @@ static CdmInstallSource read_bundle_marker(const char *exe_path) {
   return CDM_INSTALL_SOURCE_UNKNOWN;
 }
 
+#ifdef __linux__
+static bool aur_binary_package_installed(const char *exe_path) {
+  char directory[1024];
+  if (!executable_directory(exe_path, directory, sizeof(directory)) ||
+      (strcmp(directory, "/usr/bin") != 0 &&
+       strcmp(directory, "/usr/lib/cdm/bin") != 0))
+    return false;
+  glob_t matches = {0};
+  bool found = false;
+  if (glob("/var/lib/pacman/local/cdm-bin-*/desc", GLOB_NOSORT, NULL, &matches) == 0) {
+    for (size_t i = 0; i < matches.gl_pathc && !found; ++i) {
+      FILE *file = fopen(matches.gl_pathv[i], "r");
+      if (!file)
+        continue;
+      char line[128];
+      while (fgets(line, sizeof(line), file)) {
+        if (strcmp(line, "%NAME%\n") == 0) {
+          found = fgets(line, sizeof(line), file) && strcmp(line, "cdm-bin\n") == 0;
+          break;
+        }
+      }
+      fclose(file);
+    }
+  }
+  globfree(&matches);
+  return found;
+}
+#endif
+
 static bool portable_marker_exists(const char *exe_path) {
   char executable[1024];
   if (!executable_directory(exe_path, executable, sizeof(executable)))
@@ -233,16 +267,19 @@ CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
     if (override && override[0])
       marker = override;
   }
-  CdmInstallSource source =
-      marker ? read_marker(marker) : read_default_marker();
+  CdmInstallSource source = marker ? read_marker(marker) : CDM_INSTALL_SOURCE_UNKNOWN;
   if (source != CDM_INSTALL_SOURCE_UNKNOWN)
     return source;
-  source = read_bundle_marker(exe_path);
-  if (source != CDM_INSTALL_SOURCE_UNKNOWN)
-    return source;
-
   if (getenv("APPIMAGE") && getenv("APPIMAGE")[0])
     return CDM_INSTALL_SOURCE_APPIMAGE;
+  source = read_bundle_marker(exe_path);
+#ifdef __linux__
+  /* Older cdm-bin packages used the source package's marker. */
+  if (source == CDM_INSTALL_SOURCE_PACMAN && aur_binary_package_installed(exe_path))
+    return CDM_INSTALL_SOURCE_AUR;
+#endif
+  if (source != CDM_INSTALL_SOURCE_UNKNOWN)
+    return source;
   if ((getenv("SNAP") && getenv("SNAP")[0]) ||
       (getenv("SNAP_NAME") && getenv("SNAP_NAME")[0]))
     return CDM_INSTALL_SOURCE_SNAP;
@@ -257,6 +294,23 @@ CdmInstallSource cdm_install_source_detect_from(const char *marker_path,
   if (executable_is_app_bundle(exe_path))
     return CDM_INSTALL_SOURCE_APP_BUNDLE;
 #endif
+
+  if (!marker) {
+#ifdef __linux__
+    /* A system package's marker only describes the system executable. */
+    char directory[1024];
+    if (executable_directory(exe_path, directory, sizeof(directory)) &&
+        strcmp(directory, "/usr/bin") == 0) {
+      source = read_default_marker();
+      if (source != CDM_INSTALL_SOURCE_UNKNOWN)
+        return source;
+    }
+#else
+    source = read_default_marker();
+    if (source != CDM_INSTALL_SOURCE_UNKNOWN)
+      return source;
+#endif
+  }
 
   return CDM_INSTALL_SOURCE_SOURCE;
 }
@@ -330,6 +384,8 @@ const char *cdm_install_source_name(CdmInstallSource source) {
     return "rpm";
   case CDM_INSTALL_SOURCE_PACMAN:
     return "pacman";
+  case CDM_INSTALL_SOURCE_AUR:
+    return "aur";
   case CDM_INSTALL_SOURCE_MSI:
     return "msi";
   case CDM_INSTALL_SOURCE_WINGET:
@@ -347,10 +403,14 @@ const char *cdm_install_source_name(CdmInstallSource source) {
 }
 
 bool cdm_install_source_is_managed(CdmInstallSource source) {
-  return source == CDM_INSTALL_SOURCE_DEB || source == CDM_INSTALL_SOURCE_RPM ||
+#ifndef _WIN32
+  if (source == CDM_INSTALL_SOURCE_MSI)
+    return true;
+#endif
+  return source == CDM_INSTALL_SOURCE_AUR || source == CDM_INSTALL_SOURCE_DEB || source == CDM_INSTALL_SOURCE_RPM ||
          source == CDM_INSTALL_SOURCE_PACMAN ||
          source == CDM_INSTALL_SOURCE_FLATPAK ||
-         source == CDM_INSTALL_SOURCE_SNAP || source == CDM_INSTALL_SOURCE_MSI ||
+         source == CDM_INSTALL_SOURCE_SNAP ||
          source == CDM_INSTALL_SOURCE_WINGET ||
          source == CDM_INSTALL_SOURCE_PKG || source == CDM_INSTALL_SOURCE_BREW;
 }
@@ -367,6 +427,8 @@ const char *cdm_install_source_update_command(CdmInstallSource source) {
     return "flatpak update";
   case CDM_INSTALL_SOURCE_SNAP:
     return "sudo snap refresh cdm";
+  case CDM_INSTALL_SOURCE_AUR:
+    return "yay -Syu cdm-bin";
   case CDM_INSTALL_SOURCE_MSI:
 #ifdef _WIN32
     return "download and run the newer Windows x64 setup.exe from "

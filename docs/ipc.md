@@ -78,9 +78,9 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 | 71 | `MSG_CONFIG_CHANGED_V1` | Event: JSON `{"ok":true,"version":N,"config":{...}}` sent to subscribed sockets after a successful set or reload. |
 | 72 | `MSG_UPDATE_STATUS_V1` | Empty → length-prefixed JSON update status (see below). Read-only; never touches the network. |
 | 73 | `MSG_UPDATE_CHECK_V1` | Optional JSON `{"force":true}` → length-prefixed JSON status. The daemon runs the fetch on a worker thread. |
-| 74 | `MSG_UPDATE_DOWNLOAD_V1` | Reserved for a daemon-driven verified download; the CLI path is `cdm update download`. Replies with `code="not_available"` in v19. |
-| 75 | `MSG_UPDATE_APPLY_V1` | Reserved for a daemon-driven apply/rollback; the CLI paths are `cdm update apply|rollback`. Replies with `code="not_available"` in v19. |
-| 76 | `MSG_UPDATE_AVAILABLE_V1` | Event: JSON status object sent to subscribed sockets once per newly available version. |
+| 74 | `MSG_UPDATE_DOWNLOAD_V1` | Start a verified download. Accepts no payload and replies with a JSON acknowledgement. |
+| 75 | `MSG_UPDATE_APPLY_V1` | Start a verified installation. Accepts no payload and replies with a JSON acknowledgement. |
+| 76 | `MSG_UPDATE_AVAILABLE_V1` | Event: JSON status sent to subscribers for new versions and final update phases. |
 | 77 | `MSG_BROWSER_OFFER_SUBSCRIBE_V1` | Empty request; subsequent type 78 offer-state events on this socket. |
 | 78 | `MSG_BROWSER_OFFER_EVENT_V1` | Event: unchanged, redacted raw `IpcBrowserOffer`. |
 | 79 | `MSG_BROWSER_MEDIA_INFO_V1` | `uint32_t offer_id` → length-prefixed JSON metadata. Manifest offers receive a bounded catalog. In v21, HTTP file offers may receive a `filename` from Content-Disposition. A worker uses the offer's ephemeral context and excludes it from the reply. |
@@ -101,6 +101,8 @@ The daemon owns update policy, the feed fetch, the state file, and notifications
   "notify": false,
   "managed": true,
   "can_apply": false,
+  "phase": "",
+  "progress": 0,
   "install_source": "deb",
   "update_command": "sudo apt update && sudo apt upgrade cdm",
   "current_version": "0.3.1-rc1",
@@ -118,7 +120,9 @@ The daemon owns update policy, the feed fetch, the state file, and notifications
 }
 ```
 
-`decision` is one of `update`, `up_to_date`, `disabled`, `interval_pending`, `channel_mismatch`, `rollout_pending`, `pinned`, `skipped`, `unsupported`, `killed`, or `invalid`. `killed` means the release manifest set `kill_switch` and the whole release is paused; `rollout` stages it per installation. `managed` is true for deb/rpm/pacman/flatpak/snap installs, which the GUI must never try to replace. Verified download/apply/rollback is currently a CLI surface (`cdm update download|apply|rollback`), so `can_apply` remains false and `MSG_UPDATE_DOWNLOAD_V1` / `MSG_UPDATE_APPLY_V1` still return `{"ok":false,"code":"not_available",...}` in v19; wiring the GUI Install action is the remaining step. A second concurrent check returns `code="busy"`. Type 76 is emitted only when a check first observes a newer release (once per version), and the same version is recorded in `update-state.json` so a restart does not re-notify. The daemon's 30-second policy loop initiates checks only for package-managed and self-managed installs; source checkouts and unknown installs stay manual (`cdm update check` or the GUI's Check now).
+`decision` is one of `update`, `up_to_date`, `disabled`, `interval_pending`, `channel_mismatch`, `rollout_pending`, `pinned`, `skipped`, `unsupported`, `killed`, or `invalid`. `killed` pauses a release for every client. `rollout` stages it per installation. `managed` identifies installs that use the advertised `update_command`. `can_apply` indicates that the install source has a compatible signed self-update asset.
+
+An `{"ok":true}` acknowledgement for download or apply means the daemon accepted the request. Poll status for `phase` and `progress` (download percent). Phase values include `checking`, `downloading`, `verifying`, `applying`, `downloaded`, `failed`, and `restarting`. A failed status includes an `error` string. Subscribers receive type 76 for a newly available release and when a download or installation reaches its final phase. On `restarting`, the desktop exits so the helper can reopen it after the update. The daemon checks automatically for recognized installations and reports a concurrent check as `code="busy"`.
 
 ### Configuration messages (v18)
 

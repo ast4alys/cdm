@@ -73,8 +73,8 @@ Test(update_service, platform_formats_prefer_self_update_assets) {
   cr_assert_str_eq(macos_formats[1], "dmg");
 
   const char *const *windows_formats = cdm_update_platform_formats("windows");
-  cr_assert_str_eq(windows_formats[0], "zip");
-  cr_assert_str_eq(windows_formats[1], "msi");
+  cr_assert_str_eq(windows_formats[0], "setup");
+  cr_assert_null(windows_formats[1]);
 
   const char *const *unknown_formats = cdm_update_platform_formats("freebsd");
   cr_assert_null(unknown_formats[0]);

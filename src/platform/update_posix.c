@@ -288,24 +288,51 @@ bool cdm_platform_update_replace_file(const char *target, const char *new_file,
     set_error(error, error_size, "invalid update paths");
     return false;
   }
-  if (!regular_file_exists(new_file)) {
-    set_error(error, error_size, "the downloaded update is missing");
+  struct stat target_info;
+  if (lstat(target, &target_info) != 0 || !S_ISREG(target_info.st_mode)) {
+    set_error(error, error_size, "the installed AppImage is not a regular file");
+    return false;
+  }
+  char temporary[4096], previous[4096];
+  if (snprintf(temporary, sizeof(temporary), "%s.update.XXXXXX", target) >=
+          (int)sizeof(temporary) ||
+      snprintf(previous, sizeof(previous), "%s.previous", temporary) >=
+          (int)sizeof(previous)) {
+    set_error(error, error_size, "the AppImage path is too long");
     return false;
   }
 
-  bool had_target = regular_file_exists(target);
-  if (had_target) {
-    (void)unlink(backup);
-    if (rename(target, backup) != 0) {
-      set_error(error, error_size, "could not preserve the current binary");
-      return false;
-    }
+  /* Stage beside the target so activation remains atomic across filesystems. */
+  int output = mkstemp(temporary);
+  if (output < 0) {
+    set_error(error, error_size, "could not create an update beside the AppImage");
+    return false;
   }
+  FILE *input = fopen(new_file, "rb");
+  FILE *file = fdopen(output, "wb");
+  bool ok = input && file;
+  if (ok) {
+    unsigned char bytes[65536];
+    size_t size;
+    while (ok && (size = fread(bytes, 1, sizeof(bytes), input)) != 0)
+      ok = fwrite(bytes, 1, size, file) == size;
+    ok = ok && !ferror(input) && fflush(file) == 0 &&
+         fchmod(output, target_info.st_mode & 0777) == 0 && fsync(output) == 0;
+  }
+  if (input)
+    fclose(input);
+  if (file)
+    ok = fclose(file) == 0 && ok;
+  else
+    close(output);
 
-  if (rename(new_file, target) != 0) {
-    if (had_target)
-      (void)rename(backup, target);
-    set_error(error, error_size, "could not replace the binary");
+  if (ok)
+    ok = link(target, previous) == 0 && rename(previous, backup) == 0 &&
+         rename(temporary, target) == 0;
+  if (!ok) {
+    (void)unlink(previous);
+    (void)unlink(temporary);
+    set_error(error, error_size, "could not publish the updated AppImage");
     return false;
   }
 

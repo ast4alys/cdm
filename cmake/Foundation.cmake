@@ -61,6 +61,15 @@ if(WIN32)
         src/platform/spawn.c
         src/platform/thread.c
         src/platform/tray_windows.c
+        src/platform/update_windows.c
+        src/update/apply.c
+        src/update/checker.c
+        src/update/helper.c
+        src/update/manifest.c
+        src/update/policy.c
+        src/update/service.c
+        src/update/signature.c
+        src/update/state.c
         src/update/version.c
         src/utils/config.c
         src/utils/config_toml.c
@@ -83,6 +92,10 @@ if(WIN32)
     downloadmgr_enable_sanitizer(cdm_windows_runtime)
     target_compile_definitions(cdm_windows_runtime PRIVATE
         CDM_WINDOWS_LIFECYCLE _CRT_SECURE_NO_WARNINGS)
+    if(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX)
+        target_compile_definitions(cdm_windows_runtime PRIVATE
+            CDM_UPDATE_PUBLIC_KEY_HEX="${DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX}")
+    endif()
     if(BUILD_TESTING)
         target_compile_definitions(cdm_windows_runtime PRIVATE CDM_ENABLE_TEST_FAILPOINTS=1)
     endif()
@@ -103,18 +116,9 @@ if(WIN32)
             $<TARGET_OBJECTS:cdm_windows_lifecycle_compile>
             src/native_host/browser_install.c
             src/platform/browser_registration_windows.c
-            src/platform/daemon_autostart.c
-            src/platform/update_cli_windows.c
-            src/update/checker.c
-            src/update/manifest.c
-            src/update/policy.c
-            src/update/signature.c)
+            src/platform/daemon_autostart.c)
         target_include_directories(cdm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
         target_compile_definitions(cdm PRIVATE _CRT_SECURE_NO_WARNINGS)
-        if(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX)
-            target_compile_definitions(cdm PRIVATE
-                CDM_UPDATE_PUBLIC_KEY_HEX="${DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX}")
-        endif()
         target_compile_definitions(cdm_windows_lifecycle_compile PRIVATE CDM_WINDOWS_LIFECYCLE)
         target_link_libraries(cdm PRIVATE cdm_windows_runtime cdm_vendor CURL::libcurl OpenSSL::Crypto)
         downloadmgr_enable_warnings(cdm)
@@ -199,10 +203,16 @@ if(BUILD_TESTING)
                     "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
                 find_program(CDM_UPDATE_TEST_OPENSSL openssl)
                 if(CDM_UPDATE_TEST_OPENSSL)
+                    add_executable(windows_update_fixture tests/windows_update_fixture.c)
+                    target_include_directories(windows_update_fixture PRIVATE src/platform)
+                    target_compile_definitions(windows_update_fixture PRIVATE _CRT_SECURE_NO_WARNINGS)
+                    downloadmgr_enable_warnings(windows_update_fixture)
                     add_test(NAME test_windows_managed_updates COMMAND "${Python3_EXECUTABLE}" -B
                         "${PROJECT_SOURCE_DIR}/tests/test_windows_managed_updates.py"
-                        "$<TARGET_FILE:cdm>" "${CDM_UPDATE_TEST_OPENSSL}")
-                    set_tests_properties(test_windows_managed_updates PROPERTIES TIMEOUT 75)
+                        "$<TARGET_FILE:cdm>" "${CDM_UPDATE_TEST_OPENSSL}"
+                        "$<TARGET_FILE:windows_update_fixture>")
+                    set_tests_properties(test_windows_managed_updates PROPERTIES TIMEOUT 100
+                        RESOURCE_LOCK cdm_windows_daemon)
                 endif()
             endif()
             add_executable(windows_scanner_fixture tests/windows_scanner_fixture.c)

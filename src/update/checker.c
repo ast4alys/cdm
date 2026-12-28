@@ -4,6 +4,8 @@
 #include "checker.h"
 
 #include "manifest.h"
+#include "signature.h"
+#include "../platform/file_io.h"
 
 #include "../platform/curl_client.h"
 
@@ -15,11 +17,7 @@
 #ifdef _WIN32
 #define strncasecmp _strnicmp
 #else
-#include <errno.h>
-#include <fcntl.h>
 #include <strings.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 #define CDM_UPDATE_MAX_REDIRECTS 5
@@ -116,19 +114,16 @@ static bool host_is_loopback(const char *host) {
 
 static bool feed_redirect_allowed(const char *origin, const ParsedUrl *base,
                                   const ParsedUrl *target) {
+  if (strcmp(base->scheme, "https") == 0 &&
+      strcmp(target->scheme, "https") != 0)
+    return false;
   if (strcmp(base->host, target->host) == 0)
     return true;
-#ifdef _WIN32
   static const char release_prefix[] = "https://github.com/ast4alys/cdm/releases/";
   return strncmp(origin, release_prefix, sizeof(release_prefix) - 1) == 0 &&
          strcmp(base->authority, "github.com") == 0 &&
-         strcmp(base->scheme, "https") == 0 &&
          strcmp(target->authority, "release-assets.githubusercontent.com") == 0 &&
          strcmp(target->scheme, "https") == 0;
-#else
-  (void)origin;
-  return false;
-#endif
 }
 
 bool cdm_update_url_allowed(const char *url) {
@@ -142,16 +137,24 @@ bool cdm_update_url_allowed(const char *url) {
   return false;
 }
 
-void cdm_update_default_url(const char *channel, char *out, size_t out_size) {
+void cdm_update_platform_url(const char *channel, const char *os, const char *arch,
+                             char *out, size_t out_size) {
   if (!out || out_size == 0)
     return;
-  const char *selected = "stable";
-  if (channel && (strcmp(channel, "stable") == 0 || strcmp(channel, "rc") == 0))
-    selected = channel;
-  snprintf(out, out_size,
-           "https://github.com/ast4alys/cdm/releases/latest/download/"
-           "update-%s.json",
-           selected);
+  const char *selected = channel && strcmp(channel, "rc") == 0 ? "rc" : "stable";
+  if (os && arch) {
+    snprintf(out, out_size,
+             "https://github.com/ast4alys/cdm/releases/latest/download/"
+             "update-%s-%s-%s.json", selected, os, arch);
+  } else {
+    snprintf(out, out_size,
+             "https://github.com/ast4alys/cdm/releases/latest/download/"
+             "update-%s.json", selected);
+  }
+}
+
+void cdm_update_default_url(const char *channel, char *out, size_t out_size) {
+  cdm_update_platform_url(channel, NULL, NULL, out, out_size);
 }
 
 static size_t header_callback(void *data, size_t size, size_t nmemb,
@@ -450,24 +453,53 @@ CdmUpdateFetchResult cdm_update_fetch(
     }
 
     snprintf(error, error_size, "update server returned HTTP %ld", status);
-    return CDM_UPDATE_FETCH_ERROR;
+    return status == 404 ? CDM_UPDATE_FETCH_NOT_FOUND : CDM_UPDATE_FETCH_ERROR;
   }
 
   snprintf(error, error_size, "too many redirects");
   return CDM_UPDATE_FETCH_ERROR;
 }
 
+bool cdm_update_fetch_signature(const char *url, const char *user_agent,
+                                const DownloadManagerConfig *config,
+                                const char *body, size_t body_size,
+                                char *error, size_t error_size) {
+  char signature_url[CDM_UPDATE_URL_MAX];
+  size_t length = strcspn(url, "?#");
+  if (snprintf(signature_url, sizeof(signature_url), "%.*s.sig%s",
+               (int)length, url, url + length) >= (int)sizeof(signature_url)) {
+    snprintf(error, error_size, "the feed signature URL is too long");
+    return false;
+  }
+  char signature[CDM_UPDATE_SIGNATURE_MAX + 1];
+  char detail[160] = {0};
+  size_t size = 0;
+  if (cdm_update_fetch(signature_url, NULL, user_agent, config, signature,
+                       sizeof(signature), &size, NULL, 0, detail,
+                       sizeof(detail)) != CDM_UPDATE_FETCH_OK) {
+    snprintf(error, error_size, "could not fetch the feed signature: %s", detail);
+    return false;
+  }
+  if (memchr(signature, '\0', size)) {
+    snprintf(error, error_size, "the feed signature contains invalid bytes");
+    return false;
+  }
+  return cdm_update_verify_feed(body, body_size, signature, error, error_size);
+}
+
 /* Asset download --------------------------------------------------------- */
 
-#ifndef _WIN32
 typedef struct {
-  int fd;
+  FILE *file;
   unsigned long long written;
   unsigned long long limit;
   bool too_large;
   bool io_error;
+  long status;
   char location[CDM_UPDATE_URL_MAX];
   bool has_location;
+  CdmUpdateDownloadProgress progress;
+  void *context;
 } DownloadState;
 
 static size_t download_header_callback(void *data, size_t size, size_t nmemb,
@@ -476,6 +508,11 @@ static size_t download_header_callback(void *data, size_t size, size_t nmemb,
   size_t total = size * nmemb;
   const char *text = data;
   if (total >= 5 && strncasecmp(text, "HTTP/", 5) == 0) {
+    const char *space = memchr(text, ' ', total);
+    state->status = space && (size_t)(text + total - space) >= 4
+                        ? (space[1] - '0') * 100 + (space[2] - '0') * 10 +
+                              (space[3] - '0')
+                        : 0;
     state->location[0] = '\0';
     state->has_location = false;
     return total;
@@ -504,26 +541,19 @@ static size_t download_write_callback(void *data, size_t size, size_t nmemb,
                                       void *userdata) {
   DownloadState *state = userdata;
   size_t total = size * nmemb;
-  if (total == 0)
-    return 0;
-  if (state->written > state->limit ||
-      (unsigned long long)total > state->limit - state->written) {
+  if (state->status != 200)
+    return total;
+  if ((unsigned long long)total > state->limit - state->written) {
     state->too_large = true;
     return 0;
   }
-  const char *bytes = data;
-  size_t used = 0;
-  while (used < total) {
-    ssize_t wrote = write(state->fd, bytes + used, total - used);
-    if (wrote < 0 && errno == EINTR)
-      continue;
-    if (wrote <= 0) {
-      state->io_error = true;
-      return 0;
-    }
-    used += (size_t)wrote;
+  if (fwrite(data, 1, total, state->file) != total) {
+    state->io_error = true;
+    return 0;
   }
   state->written += (unsigned long long)total;
+  if (state->progress)
+    state->progress(state->written, state->context);
   return total;
 }
 
@@ -617,47 +647,26 @@ static CdmUpdateFetchResult download_request(
   return result;
 }
 
-CdmUpdateFetchResult cdm_update_download(
-    const char *url, const char *destination, unsigned long long expected_size,
-    const DownloadManagerConfig *config, char *error, size_t error_size) {
-  if (error && error_size)
-    error[0] = '\0';
-  if (!url || !destination || !destination[0]) {
-    snprintf(error, error_size, "invalid download target");
-    return CDM_UPDATE_FETCH_ERROR;
-  }
+typedef struct {
+  const char *url;
+  unsigned long long size;
+  const DownloadManagerConfig *config;
+  char *error;
+  size_t error_size;
+  CdmUpdateDownloadProgress progress;
+  void *context;
+  CdmUpdateFetchResult result;
+} DownloadJob;
 
-  char temporary[1200];
-  int written = snprintf(temporary, sizeof(temporary), "%s.part.XXXXXX",
-                         destination);
-  if (written < 0 || (size_t)written >= sizeof(temporary)) {
-    snprintf(error, error_size, "download path is too long");
-    return CDM_UPDATE_FETCH_ERROR;
-  }
-  int fd = mkstemp(temporary);
-  if (fd < 0) {
-    snprintf(error, error_size, "could not create the download file");
-    return CDM_UPDATE_FETCH_ERROR;
-  }
-  if (fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
-    close(fd);
-    unlink(temporary);
-    snprintf(error, error_size, "could not secure the download file");
-    return CDM_UPDATE_FETCH_ERROR;
-  }
-
-  unsigned long long limit =
-      expected_size > 0 ? expected_size : CDM_UPDATE_DOWNLOAD_MAX_BYTES;
-
+static bool download_to_stream(FILE *file, void *context) {
+  DownloadJob *job = context;
+  const char *url = job->url;
+  char *error = job->error;
+  size_t error_size = job->error_size;
+  unsigned long long expected_size = job->size;
+  unsigned long long limit = expected_size ? expected_size : CDM_UPDATE_DOWNLOAD_MAX_BYTES;
   char current[CDM_UPDATE_URL_MAX];
-  if (strlen(url) >= sizeof(current)) {
-    close(fd);
-    unlink(temporary);
-    snprintf(error, error_size, "download URL is too long");
-    return CDM_UPDATE_FETCH_ERROR;
-  }
-  strcpy(current, url);
-
+  snprintf(current, sizeof(current), "%s", url);
   const char *user_agent = "cdm-update/1";
   CdmUpdateFetchResult outcome = CDM_UPDATE_FETCH_ERROR;
   for (int redirects = 0; redirects <= CDM_UPDATE_MAX_REDIRECTS; redirects++) {
@@ -667,20 +676,15 @@ CdmUpdateFetchResult cdm_update_download(
       outcome = CDM_UPDATE_FETCH_INSECURE;
       break;
     }
-    /* A redirect may carry a body; start each attempt from an empty file so
-     * the final response is not appended to a partial intermediate body. */
-    if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) {
-      snprintf(error, error_size, "could not reset the download file");
-      break;
-    }
     DownloadState state = {
-        .fd = fd,
-        .written = 0,
+        .file = file,
         .limit = limit,
+        .progress = job->progress,
+        .context = job->context,
     };
     long status = 0;
     CdmUpdateFetchResult result =
-        download_request(current, user_agent, config, &state, &status, error,
+        download_request(current, user_agent, job->config, &state, &status, error,
                          error_size);
     if (result != CDM_UPDATE_FETCH_OK) {
       outcome = result;
@@ -714,7 +718,7 @@ CdmUpdateFetchResult cdm_update_download(
         snprintf(error, error_size, "redirect target is not a valid URL");
         break;
       }
-      if (strcmp(base.host, target.host) != 0) {
+      if (!feed_redirect_allowed(url, &base, &target)) {
         snprintf(error, error_size,
                  "redirect to a different host is not allowed");
         break;
@@ -726,21 +730,35 @@ CdmUpdateFetchResult cdm_update_download(
     break;
   }
 
-  bool ok = outcome == CDM_UPDATE_FETCH_OK;
-  if (ok && fsync(fd) != 0)
-    ok = false;
-  if (close(fd) != 0)
-    ok = false;
-  if (ok)
-    ok = rename(temporary, destination) == 0;
-  if (!ok) {
-    unlink(temporary);
-    if (outcome == CDM_UPDATE_FETCH_OK) {
-      snprintf(error, error_size, "could not store the downloaded asset");
-      outcome = CDM_UPDATE_FETCH_ERROR;
-    }
-  }
-  return outcome;
+  job->result = outcome;
+  return outcome == CDM_UPDATE_FETCH_OK;
 }
 
-#endif /* !_WIN32 */
+CdmUpdateFetchResult cdm_update_download_with_progress(
+    const char *url, const char *destination, unsigned long long expected_size,
+    const DownloadManagerConfig *config, char *error, size_t error_size,
+    CdmUpdateDownloadProgress progress, void *context) {
+  if (error && error_size)
+    error[0] = '\0';
+  if (!url || strlen(url) >= CDM_UPDATE_URL_MAX || !destination ||
+      !destination[0] || expected_size > CDM_UPDATE_DOWNLOAD_MAX_BYTES) {
+    snprintf(error, error_size, "invalid update download URL, path, or size");
+    return CDM_UPDATE_FETCH_ERROR;
+  }
+  DownloadJob job = {.url = url, .size = expected_size, .config = config,
+                     .error = error, .error_size = error_size,
+                     .progress = progress, .context = context,
+                     .result = CDM_UPDATE_FETCH_ERROR};
+  if (file_write_replace_stream(destination, download_to_stream, &job))
+    return CDM_UPDATE_FETCH_OK;
+  if (error && error_size && !error[0])
+    snprintf(error, error_size, "could not store the downloaded asset");
+  return job.result == CDM_UPDATE_FETCH_OK ? CDM_UPDATE_FETCH_ERROR : job.result;
+}
+
+CdmUpdateFetchResult cdm_update_download(
+    const char *url, const char *destination, unsigned long long expected_size,
+    const DownloadManagerConfig *config, char *error, size_t error_size) {
+  return cdm_update_download_with_progress(url, destination, expected_size,
+                                           config, error, error_size, NULL, NULL);
+}

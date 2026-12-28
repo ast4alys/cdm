@@ -167,6 +167,16 @@ Test(update_checker, cross_host_redirect_is_rejected) {
   cr_assert(strstr(error, "different host") != NULL, "%s", error);
 }
 
+Test(update_checker, platform_feed_matches_channel_and_host) {
+  char url[256];
+  cdm_update_platform_url("rc", "linux", "x86_64", url, sizeof(url));
+  cr_assert_str_eq(url, "https://github.com/ast4alys/cdm/releases/latest/download/update-rc-linux-x86_64.json");
+  cdm_update_platform_url("rc", "windows", "x86_64", url, sizeof(url));
+  cr_assert_str_eq(url, "https://github.com/ast4alys/cdm/releases/latest/download/update-rc-windows-x86_64.json");
+  cdm_update_platform_url("stable", "linux", "x86_64", url, sizeof(url));
+  cr_assert_str_eq(url, "https://github.com/ast4alys/cdm/releases/latest/download/update-stable-linux-x86_64.json");
+}
+
 Test(update_checker, http_errors_are_rejected) {
   char body[1024];
   size_t size = 0;
@@ -174,7 +184,7 @@ Test(update_checker, http_errors_are_rejected) {
   char error[128] = {0};
   cr_assert_eq(fetch_path("/missing", NULL, body, sizeof(body), &size, etag,
                           sizeof(etag), error, sizeof(error)),
-               CDM_UPDATE_FETCH_ERROR);
+               CDM_UPDATE_FETCH_NOT_FOUND);
   cr_assert(strstr(error, "404") != NULL, "%s", error);
   cr_assert_eq(fetch_path("/error", NULL, body, sizeof(body), &size, etag,
                           sizeof(etag), error, sizeof(error)),

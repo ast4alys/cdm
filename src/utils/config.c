@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "config.h"
+#include "cdm_version.h"
 #include "../platform/file_io.h"
 #include "../platform/paths.h"
 #include "../platform/secrets.h"
@@ -79,7 +80,7 @@ static int g_log_max_size_mb = CDM_CONFIG_LOG_MAX_SIZE_MB_DEFAULT;
 static int g_log_max_files = CDM_CONFIG_LOG_MAX_FILES_DEFAULT;
 /* Update settings are read by the CLI and later the daemon update thread. */
 static char g_update_mode[16] = CDM_CONFIG_UPDATE_MODE_DEFAULT;
-static char g_update_channel[16] = CDM_CONFIG_UPDATE_CHANNEL_DEFAULT;
+static char g_update_channel[16] = CDM_CHANNEL;
 static int g_update_check_interval_hours =
     CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_DEFAULT;
 static char g_update_base_url[512] = CDM_CONFIG_UPDATE_BASE_URL_DEFAULT;
@@ -161,7 +162,7 @@ static void defaults_for(DownloadManagerConfig *config, char *dir,
   snprintf(config->update_mode, sizeof(config->update_mode), "%s",
            CDM_CONFIG_UPDATE_MODE_DEFAULT);
   snprintf(config->update_channel, sizeof(config->update_channel), "%s",
-           CDM_CONFIG_UPDATE_CHANNEL_DEFAULT);
+           CDM_CHANNEL);
   config->update_check_interval_hours =
       CDM_CONFIG_UPDATE_CHECK_INTERVAL_HOURS_DEFAULT;
   snprintf(config->update_base_url, sizeof(config->update_base_url), "%s",

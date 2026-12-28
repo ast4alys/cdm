@@ -13,10 +13,13 @@ import sys
 import tempfile
 import threading
 
+from update_signing_fixture import sign_feed
+
 
 class Feed:
     def __init__(self) -> None:
         self.requests = 0
+        self.bad_signature = False
         self.manifest = json.dumps(
             {
                 "schema": 1,
@@ -47,22 +50,25 @@ def make_server(feed: Feed):
             pass
 
         def do_GET(self) -> None:  # noqa: N802
-            feed.requests += 1
-            if self.path == "/bad.json":
+            if self.path == "/update-stable.json":
+                feed.requests += 1
+                body = feed.manifest
+            elif self.path == "/update-stable.json.sig":
+                body = sign_feed(feed.manifest)
+                if feed.bad_signature:
+                    body = b"!" + body[1:]
+            elif self.path == "/bad.json":
                 body = b"{}"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if self.path != "/update-stable.json":
+            elif self.path == "/bad.json.sig":
+                body = sign_feed(b"{}")
+            else:
                 self.send_error(404)
                 return
             self.send_response(200)
-            self.send_header("Content-Length", str(len(feed.manifest)))
+            self.send_header("Content-Length", str(len(body)))
             self.send_header("ETag", '"cli-v1"')
             self.end_headers()
-            self.wfile.write(feed.manifest)
+            self.wfile.write(body)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -138,11 +144,17 @@ def main(cdm: str) -> None:
             assert "latest known: 99.0.0" in status.stdout, status.stdout
             assert "last check: never" not in status.stdout, status.stdout
 
+            feed.bad_signature = True
+            rejected = run(cdm, env, "update", "check", "--force")
+            assert rejected.returncode == 1 and "signature" in rejected.stderr, rejected
+            assert json.loads(state_path.read_bytes())["latest_version"] == "99.0.0"
+            feed.bad_signature = False
+
             write_config(config, port, mode="off")
             disabled = run(cdm, env, "update", "check", "--force")
             assert disabled.returncode == 0, disabled
             assert "disabled" in disabled.stdout.lower(), disabled.stdout
-            assert feed.requests == 1, feed.requests
+            assert feed.requests == 2, feed.requests
 
             write_config(config, port, path_suffix="/bad.json")
             bad = run(cdm, env, "update", "check", "--force")

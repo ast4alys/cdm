@@ -10,11 +10,16 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
+
+from update_signing_fixture import sign_feed, sign
+from test_update_daemon import connect, exchange, read_event, wait_for_socket, wait_for_status
 
 
 class Feed:
@@ -23,6 +28,8 @@ class Feed:
         self.asset = self.make_asset("99.0.0")
         self.tampered = False
         self.asset_requests = 0
+        self.bad_signature = False
+        self.image = False
 
     @staticmethod
     def make_asset(version: str) -> bytes:
@@ -40,6 +47,7 @@ class Feed:
         return buffer.getvalue()
 
     def manifest(self, port: int) -> bytes:
+        extension = "AppImage" if self.image else "tar.gz"
         digest = hashlib.sha256(self.asset).hexdigest()
         return json.dumps(
             {
@@ -55,11 +63,12 @@ class Feed:
                     {
                         "os": "linux",
                         "arch": "x86_64",
-                        "format": "tarball",
+                        "format": "appimage" if self.image else "tarball",
                         "url": f"http://127.0.0.1:{port}/"
-                        f"cdm-{self.version}-linux-x86_64.tar.gz",
+                        f"cdm-{self.version}-linux-x86_64.{extension}",
                         "size": len(self.asset),
                         "sha256": digest,
+                        "signature": sign(self.asset).decode(),
                     }
                 ],
             }
@@ -72,15 +81,19 @@ def make_server(feed: Feed):
             pass
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/update-stable.json":
+            if self.path in ("/update-stable.json", "/update-stable.json.sig"):
                 body = feed.manifest(self.server.server_address[1])
+                if self.path.endswith(".sig"):
+                    body = sign_feed(body)
+                    if feed.bad_signature:
+                        body = b"!" + body[1:]
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("ETag", f'"{feed.version}"')
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if self.path.endswith(".tar.gz"):
+            if self.path.endswith((".tar.gz", ".AppImage")):
                 feed.asset_requests += 1
                 body = feed.asset
                 if feed.tampered:
@@ -199,11 +212,23 @@ def main(cdm: str) -> None:
             assert current_version(prefix) == "0.3.1"
             assert not list(update_dir.glob("*.part.*"))
 
+            feed.tampered = False
+            feed.bad_signature = True
+            requests = feed.asset_requests
+            bad = run(cdm, env, "update", "apply")
+            assert bad.returncode == 1 and "signature" in bad.stderr, bad
+            assert current_version(prefix) == "0.3.1"
+            assert feed.asset_requests == requests
+            feed.bad_signature = False
+
             # A package-managed install refuses and prints the manager command.
             marker.write_text("deb\n")
             refused = run(cdm, env, "update", "apply")
             assert refused.returncode == 1, refused
-            assert "apt" in refused.stderr, refused.stderr
+            apt = "sudo apt update && sudo apt upgrade cdm"
+            assert apt in refused.stderr, refused.stderr
+            assert feed.asset_requests == requests
+            assert apt in run(cdm, env, "update", "status").stdout
             assert current_version(prefix) == "0.3.1"
 
             # update.mode = "off" makes no network request.
@@ -238,6 +263,61 @@ def main(cdm: str) -> None:
             helper.wait(timeout=10)
             assert helper.returncode == 0, helper.returncode
             assert helper_out.read_text().strip() == "daemon"
+
+            # Apply through the daemon's normal IPC entry point. The replacement
+            # records both helper launches without starting a second test daemon.
+            launch_log = root / "restart.log"
+            env["CDM_TEST_LAUNCH_LOG"] = str(launch_log)
+            env["CDM_FOREGROUND"] = "1"
+            image = root / "cdm old.AppImage"
+            image.write_bytes(b"#!/bin/sh\nexit 1\n")
+            image.chmod(0o755)
+            env["APPIMAGE"] = str(image)
+            marker.write_text("appimage\n")
+            feed.version = "99.0.2"
+            feed.image = True
+            feed.asset = b'#!/bin/sh\nprintf "%s\\n" "$1" >> "$CDM_TEST_LAUNCH_LOG"\n'
+            write_config(config, port)
+            daemon = subprocess.Popen(
+                [cdm, "daemon"], env=env, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            )
+            socket_path = runtime_home / "cdm.sock"
+            try:
+                wait_for_socket(socket_path, daemon)
+                status = exchange(socket_path, 73, b'{"force":true}')
+                assert status["can_apply"], status
+                assert status["latest_version"] == "99.0.2"
+                feed.tampered = True
+                assert exchange(socket_path, 75)["ok"]
+                failure = wait_for_status(socket_path, lambda value: value["phase"] == "failed")
+                assert "SHA-256 mismatch" in failure["error"], failure
+                assert image.read_bytes() != feed.asset
+                feed.tampered = False
+                subscriber = connect(socket_path)
+                try:
+                    subscriber.sendall(struct.pack("=II", 0, 34))
+                    assert exchange(socket_path, 75)["ok"]
+                    while True:
+                        message, payload = read_event(subscriber)
+                        if message == 76 and json.loads(payload)["phase"] == "restarting":
+                            break
+                finally:
+                    subscriber.close()
+                assert daemon.wait(timeout=15) == 0
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if launch_log.exists() and len(launch_log.read_text().splitlines()) == 2:
+                        break
+                    time.sleep(0.05)
+                assert sorted(launch_log.read_text().splitlines()) == ["daemon", "gui"]
+                assert image.read_bytes() == feed.asset
+                assert os.access(image, os.X_OK)
+                assert (root / "cdm old.AppImage.previous").read_bytes() == b"#!/bin/sh\nexit 1\n"
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                    daemon.wait(timeout=15)
         finally:
             server.shutdown()
             server.server_close()

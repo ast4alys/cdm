@@ -75,8 +75,8 @@ typedef enum {
    * JSON, matching the configuration messages. */
   MSG_UPDATE_STATUS_V1 = 72,    // empty -> JSON status snapshot
   MSG_UPDATE_CHECK_V1 = 73,     // optional {"force":true} -> JSON result
-  MSG_UPDATE_DOWNLOAD_V1 = 74,  // reserved for verified download (phase 4)
-  MSG_UPDATE_APPLY_V1 = 75,     // reserved for apply/rollback (phase 4)
+  MSG_UPDATE_DOWNLOAD_V1 = 74,  // start a verified download
+  MSG_UPDATE_APPLY_V1 = 75,     // start a verified installation
   MSG_UPDATE_AVAILABLE_V1 = 76, // event: JSON status when a release appears
   /* Browser offer subscriptions use the unchanged raw IpcBrowserOffer payload.
    * Media catalogs and v3 confirmations use bounded JSON envelopes. */

@@ -47,6 +47,7 @@ Test(install_source, marker_detects_package_managers) {
       {"deb\n", CDM_INSTALL_SOURCE_DEB},
       {"rpm\n", CDM_INSTALL_SOURCE_RPM},
       {"pacman\n", CDM_INSTALL_SOURCE_PACMAN},
+      {"aur\n", CDM_INSTALL_SOURCE_AUR},
       {"msi\n", CDM_INSTALL_SOURCE_MSI},
       {"winget\n", CDM_INSTALL_SOURCE_WINGET},
       {"pkg\n", CDM_INSTALL_SOURCE_PKG},
@@ -153,6 +154,8 @@ Test(install_source, names_and_commands_are_stable) {
                    "sudo dnf upgrade cdm");
   cr_assert_str_eq(cdm_install_source_update_command(CDM_INSTALL_SOURCE_PACMAN),
                    "sudo pacman -Syu cdm");
+  cr_assert_str_eq(cdm_install_source_update_command(CDM_INSTALL_SOURCE_AUR),
+                   "yay -Syu cdm-bin");
   cr_assert_str_eq(cdm_install_source_name(CDM_INSTALL_SOURCE_MSI), "msi");
   cr_assert_str_eq(cdm_install_source_name(CDM_INSTALL_SOURCE_WINGET),
                    "winget");

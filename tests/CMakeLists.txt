@@ -181,18 +181,23 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_export.py
                          $<TARGET_FILE:cdm>)
-        add_test(NAME test_update_cli
-                 COMMAND ${Python3_EXECUTABLE} -B
-                         ${CMAKE_CURRENT_SOURCE_DIR}/test_update_cli.py
-                         $<TARGET_FILE:cdm>)
-        add_test(NAME test_update_daemon
-                 COMMAND ${Python3_EXECUTABLE} -B
-                         ${CMAKE_CURRENT_SOURCE_DIR}/test_update_daemon.py
-                         $<TARGET_FILE:cdm>)
-        add_test(NAME test_update_apply_cli
-                 COMMAND ${Python3_EXECUTABLE} -B
-                         ${CMAKE_CURRENT_SOURCE_DIR}/test_update_apply.py
-                         $<TARGET_FILE:cdm>)
+        # Signed loopback fixtures use a public test key only in explicitly
+        # configured test binaries. Production builds never trust this key.
+        if(DOWNLOADMGR_UPDATE_PUBLIC_KEY_HEX STREQUAL
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            add_test(NAME test_update_cli
+                     COMMAND ${Python3_EXECUTABLE} -B
+                             ${CMAKE_CURRENT_SOURCE_DIR}/test_update_cli.py
+                             $<TARGET_FILE:cdm>)
+            add_test(NAME test_update_daemon
+                     COMMAND ${Python3_EXECUTABLE} -B
+                             ${CMAKE_CURRENT_SOURCE_DIR}/test_update_daemon.py
+                             $<TARGET_FILE:cdm>)
+            add_test(NAME test_update_apply_cli
+                     COMMAND ${Python3_EXECUTABLE} -B
+                             ${CMAKE_CURRENT_SOURCE_DIR}/test_update_apply.py
+                             $<TARGET_FILE:cdm>)
+        endif()
         add_test(NAME test_build_rust_gui_flags
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_build_rust_gui_flags.py

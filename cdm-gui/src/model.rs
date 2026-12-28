@@ -676,6 +676,9 @@ pub struct UpdateStatus {
     pub available: bool,
     pub managed: bool,
     pub can_apply: bool,
+    pub phase: String,
+    pub progress: u8,
+    pub error: String,
     pub install_source: String,
     pub update_command: String,
     pub current_version: String,
@@ -713,6 +716,13 @@ impl UpdateStatus {
             available: boolean("available"),
             managed: boolean("managed"),
             can_apply: boolean("can_apply"),
+            phase: string("phase"),
+            progress: object
+                .get("progress")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default()
+                .min(100) as u8,
+            error: string("error"),
             install_source: string("install_source"),
             update_command: string("update_command"),
             current_version: string("current_version"),
@@ -735,6 +745,24 @@ impl UpdateStatus {
         self.available && !self.latest_version.is_empty()
     }
 
+    pub fn installing(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "checking" | "downloading" | "verifying" | "applying" | "restarting"
+        )
+    }
+
+    pub fn phase_label(&self) -> Option<String> {
+        match self.phase.as_str() {
+            "checking" => Some("Checking the signed feed".into()),
+            "downloading" => Some(format!("Downloading update · {}%", self.progress)),
+            "verifying" => Some("Verifying update".into()),
+            "applying" => Some("Installing update".into()),
+            "restarting" => Some("Restarting cdm".into()),
+            _ => None,
+        }
+    }
+
     /// One-line banner/status sentence.
     pub fn banner_text(&self) -> String {
         if self.latest_version.is_empty() {
@@ -747,22 +775,6 @@ impl UpdateStatus {
             )
         } else {
             format!("cdm {} is up to date.", self.current_version)
-        }
-    }
-
-    /// Update guidance for the current install class.
-    pub fn guidance(&self) -> String {
-        if self.managed && !self.update_command.is_empty() {
-            format!(
-                "Installed by {}; update with: {}",
-                self.install_source, self.update_command
-            )
-        } else if !self.managed && self.can_apply {
-            "This build can install the update itself.".to_string()
-        } else if !self.managed && !self.asset_url.is_empty() {
-            format!("Download: {}", self.asset_url)
-        } else {
-            "Open the release notes for the download link.".to_string()
         }
     }
 }
@@ -2793,7 +2805,7 @@ mod tests {
             status.banner_text(),
             "cdm 0.4.0 is available (you have 0.3.1-rc1)."
         );
-        assert!(status.guidance().contains("sudo apt"));
+        assert!(status.update_command.starts_with("sudo apt"));
         assert!(!status.can_apply);
         assert_eq!(UpdateStatus::from_json(&serde_json::json!([])), None);
     }

@@ -238,6 +238,11 @@ impl DaemonClient {
         self.retry(|client| client.update_check(force))
     }
 
+    /// Start a verified update. Status and progress arrive through the daemon.
+    pub fn update_apply(&mut self) -> ipc::Result<Value> {
+        self.retry(IpcClient::update_apply)
+    }
+
     pub fn remove(&mut self, id: u32, delete_file: bool) -> ipc::Result<IpcResult> {
         self.retry(|client| client.remove_download(id, delete_file))
     }
