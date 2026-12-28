@@ -12,22 +12,34 @@ created before cancellation are not guaranteed to be deleted.
 **Download link with cdm** and **Download page with cdm** menu choices never
 cancel browser downloads.
 
-URL-only offers are the default. In the toolbar popup, enable browser-session
-capture per origin to grant optional cookie permission. Cookie, User-Agent, Referer, Origin, and Accept capture is bounded
-and best effort. Authorization requires a separate per-origin opt-in. Ambiguous
+CDM automatically includes the browser session when it has all-sites permission.
+The extension declares all-sites access at installation. If the browser withholds access,
+use **Allow CDM to access download session** in the toolbar popup or grant site access
+in the browser’s extension settings.
+Revoke access in the browser’s extension settings. Cookie, User-Agent, Referer,
+Origin, and Accept capture is bounded and best effort.
+Authorization requires a separate per-origin opt-in. Ambiguous
 correlation, incognito, or unavailable permissions omit context. POST bodies,
 Blob/data URLs, and browser-internal URLs are unsupported.
 
-Captured values stay in memory and are not saved in SQLite, logs, or sync
-settings. Only non-secret site policy persists in browser settings. A presence
+Captured values stay in memory and are excluded from SQLite, logs, and sync
+settings. Only non-secret settings persist in the extension. A presence
 marker makes affected downloads require a fresh confirmed browser offer after
-daemon restart. Captured context is not forwarded through redirects; re-offer
-the final URL. The GPUI offer window reports header presence without exposing
-values and provides filename/folder editing, media selection, duplicate state,
-progress/speed/ETA, refresh, cancel, and open actions. The native host requires
-a matching `cdm-gui` for browser offer windows. See the
+daemon restart. HTTP downloads keep captured headers on same-origin redirects.
+Once a redirect leaves that origin, the rest of the chain uses public requests.
+The GPUI offer window shows the source URL, destination folder, filename,
+and media selection. Google Drive offers keep the filename read-only and
+resolve it automatically. The native host requires a matching `cdm-gui` for
+browser offer windows. See the
 [browser context IPC contract](ipc.md#browser-context-extension-protocol-v8)
 for field validation and ownership.
+
+The extension prefers the response's Content-Disposition filename, then the
+browser's suggested filename. A generic URL basename appears as **Resolving
+filename…**. When automatic naming is active, the daemon checks the first
+transfer response and reports the destination it reserved. The window shows
+**Connecting…** while waiting for the first bytes and displays an ETA once it
+has a size and measured speed.
 
 ## Register on Windows
 
@@ -231,8 +243,8 @@ unverified for the four added flags in this environment.
 ## Toolbar, handshake, and progress
 
 The action opens a toolbar popup with current-tab media, supported track
-choices, and per-site automation, session, and Authorization controls. Use
-Options for global interception filters. Manage the queue and download
+choices and per-site automation and Authorization controls. Use Options for
+global interception filters. Manage the queue and download
 history in cdm. The toolbar badge updates from daemon events.
 
 On connection the extension sends native `{type:"hello",protocol:1,...}`.
@@ -242,11 +254,12 @@ offer-event subscription with reconnect reconciliation. Legacy clients retain
 their polling behavior.
 
 On Windows and stacking Linux desktops such as GNOME, KDE Plasma, and XFCE,
-the download offer uses a compact, content-fitting layout with client-side
-resizing disabled. Tiling window managers such as Hyprland, Sway, and i3
-manage the offer as a normal tiled window. On Linux, GPUI Fast 0.1.20 does
-not advertise fixed-size hints on Wayland or X11, so the compositor or
-window manager controls the outer window bounds.
+the download offer opens as a compact, content-fitting dialog with client-side
+resizing disabled. In tiling sessions such as Hyprland, Sway, i3, and bspwm,
+the offer opens as a normal window and the form fills the space assigned by the
+window manager. On Linux, GPUI Fast 0.1.20 does not advertise fixed-size hints
+on Wayland or X11, so the compositor or window manager controls the outer
+window bounds.
 
 ## Detect and download media
 
@@ -347,7 +360,6 @@ installation never edits a browser profile automatically.
   restarts. Reload it through `about:debugging` or install a signed package.
 
 Required permissions are `downloads`, `nativeMessaging`, `activeTab`,
-`contextMenus`, `storage`, `scripting`, `webRequest`, `webNavigation`, and
-HTTP(S) host access.
-Optional `cookies` is requested by the site-specific user gesture. Extension
-context enablement and correlated headers are held in memory.
+`contextMenus`, `storage`, `scripting`, `webRequest`, `webNavigation`, `cookies`,
+and `<all_urls>` host access. The browser manages the grant. The extension keeps
+correlated headers in worker memory.

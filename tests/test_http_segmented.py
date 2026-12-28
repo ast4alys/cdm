@@ -8,6 +8,7 @@ import hashlib
 import http.server
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 import re
 import sqlite3
 import subprocess
@@ -31,11 +32,40 @@ TAIL_SIZE = 384 * 1024
 class Origin(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def serve_tarpit(self, data):
+        # Keep healthy requests open while the excess connection waits for
+        # headers. The timeout must leave the original request streaming.
+        server = self.server
+        assert self.send_body(data[:PREFIX])
+        if not server.tarpit.wait(4):
+            return
+        for offset in range(PREFIX, len(data), WITHHELD):
+            time.sleep(0.025)
+            if not self.send_body(data[offset:offset + WITHHELD]):
+                return
+
     def do_HEAD(self):
         self.server.requests.append(("HEAD", None, None, 0, 0))
         self.send_error(405)
 
     def do_GET(self):
+        if self.path.startswith("http://drive.usercontent.google.com/"):
+            self.path = urlsplit(self.path).path
+        if self.path != "/tarpit.bin":
+            self.serve_get()
+            return
+        server = self.server
+        with server.rate_lock:
+            server.tarpit_active += 1
+            active = server.tarpit_active
+            server.tarpit_peak = max(server.tarpit_peak, active)
+        try:
+            self.serve_get(tarpitted=active > 2)
+        finally:
+            with server.rate_lock:
+                server.tarpit_active -= 1
+
+    def serve_get(self, tarpitted=False):
         server = self.server
         header = self.headers.get("Range")
         tag = self.headers.get("If-Range")
@@ -49,6 +79,20 @@ class Origin(http.server.BaseHTTPRequestHandler):
             return
         body = REPLACEMENT if self.path == "/different.bin" else BODY
         etag = TAG
+        if self.path == "/drive-ramp.bin":
+            body = TAIL_BODY * 2
+        if self.path == "/tarpit.bin":
+            body = TAIL_BODY
+            if tarpitted:
+                server.tarpit.set()
+                self.close_connection = True
+                # Block until the client closes without ever sending headers.
+                self.connection.settimeout(8)
+                try:
+                    self.connection.recv(1)
+                except OSError:
+                    pass
+                return
         if self.path == "/paced-origin.bin":
             body = PACED_BODY
         elif self.path.startswith("/paced-tail-"):
@@ -133,6 +177,15 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if not last and self.path in ("/no-length.bin", "/no-advertisement.bin",
                                       "/strong-date.bin", "/recent-date.bin", "/weak-etag.bin"):
             server.stolen.wait(0.4)
+        if self.path == "/tarpit.bin" and len(server.requests) <= 2:
+            self.serve_tarpit(data)
+            return
+        if self.path == "/drive-ramp.bin":
+            for offset in range(0, len(data), WITHHELD):
+                time.sleep(0.025)
+                if not self.send_body(data[offset:offset + WITHHELD]):
+                    return
+            return
         if self.path == "/paced-origin.bin" or self.path.startswith("/paced-tail-"):
             start_time = time.monotonic()
             for offset in range(0, len(data), WITHHELD):
@@ -242,8 +295,8 @@ def command(cdm, env, *args):
                           timeout=10, capture_output=True).stdout
 
 
-def add(cdm, env, server, output, name, expected=BODY, checksum=True, options=()):
-    url = f"http://127.0.0.1:{server.server_port}/{name}"
+def add(cdm, env, server, output, name, expected=BODY, checksum=True, options=(), url=None):
+    url = url or f"http://127.0.0.1:{server.server_port}/{name}"
     args = ("--sha256", hashlib.sha256(expected).hexdigest()) if checksum else ()
     result = command(cdm, env, "add", url, str(output), *args, *options)
     match = re.search(r"\bID:?\s*(\d+)", result)
@@ -304,6 +357,51 @@ def check_replaced_reservation(cdm, root, env, origin, output, database):
                  "replacement job did not finish")
         assert original.read_bytes() == b"keep my file"
         assert job_state(database, job) == "ERROR"
+
+
+def check_drive_ramp(cdm, root, env, origin, output, config, database):
+    config.write_text("[downloads]\nmax_connections_per_download = 16\n"
+                      "[retry]\nmax_attempts = 0\n", encoding="utf-8")
+    # The absolute URL reaches the loopback proxy as-is, with no external DNS or HTTP.
+    log = root / "drive-ramp.log"
+    env = {**env, "CDM_LOG_FILE": str(log), "http_proxy": f"http://127.0.0.1:{origin.server_port}",
+           "no_proxy": "", "NO_PROXY": ""}
+    origin.requests.clear()
+    with daemon_for(cdm, root, env):
+        job = add(cdm, env, origin, output, "drive-ramp.bin", expected=TAIL_BODY * 2,
+                  url="http://drive.usercontent.google.com/drive-ramp.bin")
+        wait_for(lambda: job_state(database, job) == "DONE", "Drive ramp did not finish",
+                 timeout=25)
+    assert (output / "drive-ramp.bin").read_bytes() == TAIL_BODY * 2
+    requests = origin.requests
+    assert "peak_streams=4 " in log.read_text(encoding="utf-8"), requests
+    assert len(requests) >= 4 and requests[0][1] == "bytes=0-", requests
+    for previous, current in zip(requests[:3], requests[1:4]):
+        assert current[2] == TAG and current[3] - previous[3] >= 1.8, requests
+
+
+def check_timeout_storm(cdm, root, env, origin, output, config, database):
+    config.write_text("[downloads]\nmax_connections_per_download = 16\n"
+                      "[timeouts]\nconnect_sec = 1\ntransfer_sec = 1\n"
+                      "[retry]\nmax_attempts = 0\n", encoding="utf-8")
+    origin.requests.clear()
+    origin.tarpit = threading.Event()
+    origin.tarpit_active = origin.tarpit_peak = 0
+    with daemon_for(cdm, root, env):
+        job = add(cdm, env, origin, output, "tarpit.bin", expected=TAIL_BODY)
+        wait_for(lambda: job_state(database, job) == "DONE",
+                 "tarpitted range did not recover on the surviving stream")
+    assert (output / "tarpit.bin").read_bytes() == TAIL_BODY
+    assert origin.tarpit.is_set(), origin.requests
+    assert origin.tarpit_peak == 3, origin.requests
+    first, second, blocked, *retries = origin.requests
+    assert len(retries) == 2, origin.requests
+    retry = retries[0]
+    assert retries[0][4] == retries[1][4], origin.requests
+    assert first[1] == "bytes=0-" and first[2] is None, origin.requests
+    assert all(request[2] == TAG for request in (second, blocked, *retries)), origin.requests
+    assert retry[3] - blocked[3] >= 1.2, origin.requests
+    assert int(retry[1].split("=")[1].split("-")[0]) > 0, origin.requests
 
 
 def check_withheld_tail(cdm, root, env, origin, output, config, database):
@@ -554,6 +652,12 @@ def main(cdm, only=None):
         origin.recent_modified = formatdate(time.time(), usegmt=True)
         origin.hold = origin.changed = False
         threading.Thread(target=origin.serve_forever, daemon=True).start()
+        if only == "drive-ramp.bin":
+            check_drive_ramp(cdm, root, env, origin, output, config, database)
+            return
+        if only == "tarpit.bin":
+            check_timeout_storm(cdm, root, env, origin, output, config, database)
+            return
         if only == "cap-cancel":
             check_cap_cancel(cdm, root, env, origin, output, config, database)
             return
@@ -583,6 +687,8 @@ def main(cdm, only=None):
         check_rate_budget(cdm, root, env, origin, output, config, database)
         check_origin_cooldown(cdm, root, env, origin, output, config, database)
         check_cap_cancel(cdm, root, env, origin, output, config, database)
+        check_timeout_storm(cdm, root, env, origin, output, config, database)
+        check_drive_ramp(cdm, root, env, origin, output, config, database)
         config.write_text(settings, encoding="utf-8")
         check_crash(cdm, root, env, origin, output, config, database)
         config.write_text(settings, encoding="utf-8")

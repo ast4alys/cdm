@@ -406,18 +406,11 @@ impl RootView {
 pub(super) fn confirm_browser_offer(
     client: &mut crate::ipc::IpcClient,
     model: &crate::offer::OfferModel,
-    url: &str,
     destination: &str,
     selection: &crate::ipc::browser::MediaSelection,
 ) -> crate::ipc::Result<crate::ipc::AddOutcome> {
     let id = model.offer.offer_id;
-    if url != model.offer.url {
-        let outcome = client.add_download(url, destination, &AddOptions::default(), false)?;
-        if outcome.id != 0 && (outcome.result.is_ok() || outcome.is_duplicate()) {
-            let _ = client.browser_dismiss(id);
-        }
-        Ok(outcome)
-    } else if model.is_v3() {
+    if model.is_v3() {
         client.browser_confirm_media(id, destination, selection)
     } else {
         client.browser_confirm(id, destination, model.auto_filename())

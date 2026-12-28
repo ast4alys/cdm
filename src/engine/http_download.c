@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "http_download.h"
+#include "engine_runner.h"
 #include "http_fairness.h"
 
 #include "../persistence/db.h"
@@ -24,6 +25,9 @@
 
 enum {
   CHECKPOINT_MS = 1000, POLL_MS = 25, RAMP_INTERVAL_MS = 250,
+  SPLIT_RAMP_MS = 100, GOOGLE_RAMP_MS = 2000, GOOGLE_MAX_STREAMS = 4,
+  GOOGLE_SECONDARY_IDLE_MS = 4000, GOOGLE_HEALTHY_IDLE_MS = 1000,
+  GOOGLE_STALL_MS = 20000, GOOGLE_HEADERS_MS = 45000,
   FAIR_STARTUP_MS = 750, OVERLAP_LOG_MS = 1500, MAX_RETRIES = 3
 };
 
@@ -33,6 +37,7 @@ typedef enum { RESTART_NONE, RESTART_PROBE, RESTART_WHOLE } Restart;
 typedef struct {
   unsigned attempts, failures;
   int64_t last_network_progress;
+  bool reassigned_after_idle;
 } WorkHistory;
 
 typedef struct {
@@ -47,7 +52,7 @@ typedef struct {
   uint64_t speed_bps, sample_bytes;
   int64_t idle_since, sample_at;
   WorkHistory history;
-  bool active, shortened, interrupted, writing;
+  bool active, shortened, interrupted, writing, response_ready;
 } Segment;
 
 typedef struct {
@@ -55,7 +60,8 @@ typedef struct {
   const RequestContext *request;
   HttpPrepareOutput prepare;
   DownloadManagerConfig config;
-  dm_mutex_t lock;
+  dm_mutex_t lock, tls_lock;
+  CURLSH *tls_sessions;
   FileHandle file;
   FileInfo info;
   char validator[256];
@@ -73,6 +79,8 @@ typedef struct {
   int64_t rate_sample_at, last_split_at;
   uint64_t rate_sample_bytes, sampled_rate, request_latency_ms;
   unsigned active, limit, ceiling;
+  unsigned peak_streams, requests;
+  uint64_t new_connections;
   int error;
   Restart restart;
   int64_t retry_at, ramp_at;
@@ -81,6 +89,7 @@ typedef struct {
   bool recovering;
   uint64_t write_epoch, saved_epoch;
   bool ready, resumable, parallel, probe_claimed;
+  bool effective_context;
   RequestKind starting_request;
 } DownloadJob;
 
@@ -93,6 +102,7 @@ typedef struct {
   HANDLE write_event;
 #endif
   int64_t request_at;
+  bool send_context;
   RequestKind kind;
   Work work;
   FileInfo response;
@@ -100,6 +110,7 @@ typedef struct {
   uint64_t range_total, content_length;
   long status;
   bool saw_range, valid_range, saw_length, saw_etag, saw_last_modified, saw_date;
+  bool advertised_ranges;
   bool accept_body, unknown_size;
   bool incompatible_encoding, headers_complete, boundary_abort;
   bool validator_changed, malformed, intentional_interrupt;
@@ -139,6 +150,35 @@ static void origin_key(const char *url, char out[DB_HTTP_FINGERPRINT_SIZE]) {
   memmove(authority, host, (size_t)(end - host));
   authority[end - host] = '\0';
   fingerprint_url(normalized, out);
+}
+
+static bool googleusercontent_url(const char *url) {
+  CURLU *parsed = curl_url();
+  char *host = NULL;
+  bool matches = false;
+  if (parsed && curl_url_set(parsed, CURLUPART_URL, url, 0) == CURLUE_OK &&
+      curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK) {
+    static const char suffix[] = ".googleusercontent.com";
+    size_t length = strlen(host);
+    if (length && host[length - 1] == '.')
+      host[--length] = '\0';
+    matches = strcasecmp(host, "drive.usercontent.google.com") == 0 ||
+              (length >= sizeof(suffix) &&
+               strcasecmp(host + length - (sizeof(suffix) - 1), suffix) == 0);
+  }
+  curl_free(host);
+  if (parsed)
+    curl_url_cleanup(parsed);
+  return matches;
+}
+
+static unsigned stream_ceiling(const DownloadJob *job, uint64_t total) {
+  unsigned limit = job->download->http_stream_limit;
+  if (job->download->http_googleusercontent && (!limit || limit > GOOGLE_MAX_STREAMS))
+    limit = GOOGLE_MAX_STREAMS;
+  unsigned configured = (unsigned)job->config.max_connections_per_download;
+  return (unsigned)choose_worker_count(total, (int)(limit && limit < configured
+                                                       ? limit : configured));
 }
 
 /* The registry survives individual downloads. Prune expired entries on use.
@@ -261,7 +301,9 @@ static bool seed_resume(DownloadJob *job) {
 }
 
 static int64_t stall_timeout_ms(const DownloadJob *job) {
-  return (int64_t)job->config.transfer_timeout_sec * 1000;
+  int64_t configured = (int64_t)job->config.transfer_timeout_sec * 1000;
+  return job->download->http_googleusercontent && configured < GOOGLE_STALL_MS
+             ? GOOGLE_STALL_MS : configured;
 }
 
 /* Keep one stream while it fills a configured budget. Allow a second stream
@@ -303,7 +345,7 @@ static bool steal(HttpWorker *worker, Work *work, uint64_t cap, int64_t now) {
     uint64_t remaining = candidate->remaining.end - candidate->remaining.start;
     if (!remaining)
       continue;
-    if (!candidate->writing &&
+    if (candidate->response_ready && !candidate->writing &&
         now - candidate->idle_since >= timeout &&
         (!stalled || candidate->idle_since < stalled->idle_since)) {
       stalled = candidate;
@@ -345,6 +387,23 @@ static uint64_t effective_speed_cap(const DownloadJob *job) {
   return cap;
 }
 
+/* Admit one trial at a time. A connection waiting for headers must not
+ * cause a burst of additional connections to the same origin. */
+static bool can_ramp(const DownloadJob *job, int64_t now) {
+  for (unsigned i = 0; i < job->ceiling; i++) {
+    const Segment *segment = &job->segments[i];
+    if (!segment->active || segment->interrupted)
+      continue;
+    if (!segment->response_ready)
+      return false;
+    if (job->download->http_googleusercontent &&
+        (segment->written - segment->start < 256 * 1024 ||
+         now - segment->idle_since > GOOGLE_RAMP_MS))
+      return false;
+  }
+  return true;
+}
+
 static Claim claim_work(HttpWorker *worker) {
   DownloadJob *job = worker->job;
   int64_t now = dm_monotonic_ms();
@@ -358,11 +417,19 @@ static Claim claim_work(HttpWorker *worker) {
       (job->ready && job->active == 0 && !job->pending_count)) {
     result = NO_MORE;
   } else if (now >= job->retry_at && now >= shared) {
+    if (job->ready && !job->recovering && job->limit < job->ceiling &&
+        (!job->download->http_stream_limit || job->limit < job->download->http_stream_limit) &&
+        job->active >= job->limit && now >= job->ramp_at && can_ramp(job, now)) {
+      job->limit++;
+      job->ramp_at = now + (job->download->http_googleusercontent ? GOOGLE_RAMP_MS : SPLIT_RAMP_MS);
+    }
     if (job->ready && job->recovering && job->limit == 1 && job->ceiling > 1 &&
-        now >= job->ramp_at &&
+        job->download->http_stream_limit != 1 &&
+        now >= job->ramp_at && can_ramp(job, now) &&
         atomic_load(&job->download->bytes_downloaded) >= job->recovery_bytes + 256 * 1024) {
       job->limit = 2;
-      job->ramp_at = now + RAMP_INTERVAL_MS;
+      job->ramp_at = now +
+                    (job->download->http_googleusercontent ? GOOGLE_RAMP_MS : RAMP_INTERVAL_MS);
     }
     bool probe = !job->ready && !job->probe_claimed && worker->index == 0;
     bool pending = job->ready && job->pending_count;
@@ -393,6 +460,8 @@ static Claim claim_work(HttpWorker *worker) {
     job->segments[worker->index].history.attempts++;
     atomic_store(&job->interrupt_transfer[worker->index], false);
     job->active++;
+    if (job->active > job->peak_streams)
+      job->peak_streams = job->active;
   }
   dm_mutex_unlock(&job->lock);
   return result;
@@ -493,8 +562,7 @@ static bool setup_initial_response(HttpWorker *worker) {
   const char *validator = http_download_validator(info->etag, info->last_modified,
                                                   info->strong_last_modified);
   bool resumable = info->supports_ranges && validator[0];
-  unsigned limit = resumable ? (unsigned)choose_worker_count(
-      info->total_size, job->config.max_connections_per_download) : 1;
+  bool googleusercontent = googleusercontent_url(final_url);
 
   FileHandle file = INVALID_FILE_HANDLE;
   int rc = job->prepare(job->download, info, &file);
@@ -506,14 +574,18 @@ static bool setup_initial_response(HttpWorker *worker) {
   }
   job->file = file;
   job->info = *info;
+  job->effective_context = worker->send_context;
   memcpy(job->fingerprint, fingerprint, sizeof(job->fingerprint));
   memcpy(job->effective_origin, origin, sizeof(job->effective_origin));
   snprintf(job->validator, sizeof(job->validator), "%s", validator);
+  job->download->http_googleusercontent |= googleusercontent;
   job->resumable = resumable;
+  unsigned limit = resumable ? stream_ceiling(job, info->total_size) : 1;
   job->ceiling = limit;
-  job->limit = job->recovering && limit > 2 ? 2 : limit;
-  if (job->recovering)
-    job->ramp_at = dm_monotonic_ms() + RAMP_INTERVAL_MS;
+  job->limit = 1;
+  job->ramp_at = dm_monotonic_ms() +
+                 (job->download->http_googleusercontent ? GOOGLE_RAMP_MS :
+                  job->recovering ? RAMP_INTERVAL_MS : 0);
   job->parallel = limit > 1;
   job->segments[worker->index].remaining.end =
       worker->unknown_size ? INT64_MAX : info->total_size;
@@ -578,7 +650,7 @@ static void finish_headers(HttpWorker *worker) {
           : (uint64_t)elapsed;
     dm_mutex_unlock(&job->lock);
   }
-  if (worker->status == 429 || worker->status == 503)
+  if (worker->status == 407 || worker->status == 429 || worker->status == 503)
     return;
   if (worker->kind == BOUNDED) {
     worker->accept_body = validate_bounded(worker);
@@ -598,6 +670,7 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
     worker->response = (FileInfo){0};
     worker->accept_body = worker->headers_complete = false;
     worker->saw_range = worker->valid_range = worker->saw_length = false;
+    worker->advertised_ranges = false;
     worker->saw_etag = worker->saw_last_modified = worker->saw_date = false;
     worker->response_date[0] = '\0';
     worker->incompatible_encoding = false;
@@ -613,6 +686,14 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
     if (bytes == 2 && data[0] == '\r' && data[1] == '\n') {
       worker->headers_complete = true;
       finish_headers(worker);
+      if (worker->accept_body) {
+        DownloadJob *job = worker->job;
+        dm_mutex_lock(&job->lock);
+        Segment *segment = &job->segments[worker->index];
+        segment->response_ready = true;
+        segment->idle_since = dm_monotonic_ms();
+        dm_mutex_unlock(&job->lock);
+      }
       if (worker->malformed || worker->validator_changed ||
           ((worker->status == 429 || worker->status == 503) &&
            (!worker->saw_length || worker->content_length != 0)))
@@ -632,7 +713,7 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
       worker->saw_length = true;
       worker->content_length = length;
     } else if (header_value(value, sizeof(value), data, bytes, "Accept-Ranges:")) {
-      worker->response.supports_ranges = strcasecmp(value, "bytes") == 0;
+      worker->advertised_ranges = strcasecmp(value, "bytes") == 0;
     } else if (header_value(value, sizeof(value), data, bytes, "Content-Encoding:")) {
       worker->incompatible_encoding |= strcasecmp(value, "identity") != 0;
     } else if (header_value(worker->response.etag, sizeof(worker->response.etag),
@@ -667,7 +748,8 @@ static size_t receive_body(char *data, size_t size, size_t count, void *context)
     return 0;
   size_t bytes = size * count;
   if (!worker->accept_body)
-    return worker->status >= 300 && worker->status < 400 ? bytes : 0;
+    return (worker->status >= 300 && worker->status < 400) ||
+           worker->status == 407 ? bytes : 0;
   int64_t network_at = dm_monotonic_ms();
   Segment *segment = &job->segments[worker->index];
   uint64_t offset = 0;
@@ -758,8 +840,8 @@ static const char *worker_url(const HttpWorker *worker) {
   const RequestContext *request = job->request;
   /* Let libcurl apply the original redirect credential scope. */
   if (worker->kind == BOUNDED && job->info.effective_url[0] &&
-      !request->sensitive && !request->auth_user && !request->cookie &&
-      !request->extra_headers)
+      (request->sensitive ||
+       (!request->auth_user && !request->cookie && !request->extra_headers)))
     return job->info.effective_url;
   return job->download->url;
 }
@@ -779,16 +861,34 @@ static void strip_range_headers(struct curl_slist **list) {
   }
 }
 
-static bool configure_request(HttpWorker *worker, struct curl_slist **headers) {
+/* Only TLS sessions are shared. Each worker owns its multi handle and live
+ * connections. libcurl also locks the share handle during attach/detach. */
+static void lock_session(CURL *easy, curl_lock_data data, curl_lock_access access,
+                         void *context) {
+  (void)easy;
+  (void)access;
+  DownloadJob *job = context;
+  dm_mutex_lock(data == CURL_LOCK_DATA_SSL_SESSION ? &job->tls_lock : &job->lock);
+}
+
+static void unlock_session(CURL *easy, curl_lock_data data, void *context) {
+  (void)easy;
+  DownloadJob *job = context;
+  dm_mutex_unlock(data == CURL_LOCK_DATA_SSL_SESSION ? &job->tls_lock : &job->lock);
+}
+
+static bool configure_request(HttpWorker *worker, const char *url,
+                              bool send_context, struct curl_slist **headers) {
   DownloadJob *job = worker->job;
   CURL *curl = worker->easy;
   const RequestContext *request = job->request;
   curl_easy_reset(curl);
   if (curl_apply_proxy(curl, &job->config) != CURLE_OK ||
-      curl_apply_basic_auth(curl, request) != CURLE_OK)
+      curl_apply_basic_auth(curl, send_context ? request : NULL) != CURLE_OK)
     return false;
-  *headers = curl_client_build_headers(request->extra_headers);
-  if (request->extra_headers && request->extra_headers[0] && !*headers)
+  const char *extra_headers = send_context ? request->extra_headers : NULL;
+  *headers = curl_client_build_headers(extra_headers);
+  if (extra_headers && extra_headers[0] && !*headers)
     return false;
   strip_range_headers(headers);
   char range[64];
@@ -810,7 +910,8 @@ static bool configure_request(HttpWorker *worker, struct curl_slist **headers) {
 #define SET(option, value) do { \
     if (curl_easy_setopt(curl, option, value) != CURLE_OK) return false; \
   } while (0)
-  SET(CURLOPT_URL, worker_url(worker));
+  SET(CURLOPT_SHARE, job->tls_sessions);
+  SET(CURLOPT_URL, url);
   SET(CURLOPT_RANGE, requested_range);
   SET(CURLOPT_HTTPHEADER, *headers);
   SET(CURLOPT_FOLLOWLOCATION, request->sensitive ? 0L : 1L);
@@ -823,12 +924,19 @@ static bool configure_request(HttpWorker *worker, struct curl_slist **headers) {
   SET(CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #endif
   SET(CURLOPT_HTTP_CONTENT_DECODING, 0L);
+  if (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTP2)
+    SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+  SET(CURLOPT_TCP_KEEPALIVE, 1L);
   SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   SET(CURLOPT_NOSIGNAL, 1L);
-  SET(CURLOPT_CONNECTTIMEOUT, (long)job->config.connect_timeout_sec);
-  SET(CURLOPT_COOKIE, request->cookie);
-  SET(CURLOPT_REFERER, request->referrer);
-  SET(CURLOPT_USERAGENT, request->user_agent ? request->user_agent : job->config.user_agent);
+  long connect_timeout = job->config.connect_timeout_sec;
+  if (googleusercontent_url(url) && connect_timeout < GOOGLE_HEADERS_MS / 1000)
+    connect_timeout = GOOGLE_HEADERS_MS / 1000;
+  SET(CURLOPT_CONNECTTIMEOUT, connect_timeout);
+  SET(CURLOPT_COOKIE, send_context ? request->cookie : NULL);
+  SET(CURLOPT_REFERER, send_context ? request->referrer : NULL);
+  SET(CURLOPT_USERAGENT, send_context && request->user_agent
+                          ? request->user_agent : job->config.user_agent);
   SET(CURLOPT_HEADERFUNCTION, receive_header);
   SET(CURLOPT_HEADERDATA, worker);
   SET(CURLOPT_WRITEFUNCTION, receive_body);
@@ -837,21 +945,53 @@ static bool configure_request(HttpWorker *worker, struct curl_slist **headers) {
   return true;
 }
 
-static CURLcode run_request(HttpWorker *worker) {
+/* Requeue a quiet secondary once when the primary is still productive.
+ * Keep the hard timeout as the retry limit for a persistently stalled range. */
+static bool reassign_idle_secondary(HttpWorker *worker, int64_t now) {
+  DownloadJob *job = worker->job;
+  Segment *segment = &job->segments[worker->index];
+  const Segment *primary = &job->segments[0];
+  if (!job->download->http_googleusercontent || worker->index == 0 ||
+      worker->kind != BOUNDED || !segment->response_ready ||
+      segment->history.reassigned_after_idle || segment->written >= segment->remaining.end ||
+      now - segment->idle_since < GOOGLE_SECONDARY_IDLE_MS ||
+      !primary->active || primary->interrupted || primary->written == primary->start ||
+      now - primary->idle_since > GOOGLE_HEALTHY_IDLE_MS)
+    return false;
+  segment->history.reassigned_after_idle = true;
+  return true;
+}
+
+static CURLcode perform_request(HttpWorker *worker, const char *url,
+                                bool send_context) {
   DownloadJob *job = worker->job;
   struct curl_slist *headers = NULL;
   CURLcode result = CURLE_FAILED_INIT;
   worker->request_at = dm_monotonic_ms();
-  bool added = configure_request(worker, &headers) &&
+  bool googleusercontent = googleusercontent_url(url);
+  worker->send_context = send_context;
+  worker->status = 0;
+  worker->advertised_ranges = false;
+  bool added = configure_request(worker, url, send_context, &headers) &&
                curl_multi_add_handle(worker->multi, worker->easy) == CURLM_OK;
   if (added) {
     for (;;) {
       dm_mutex_lock(&job->lock);
       Segment *segment = &job->segments[worker->index];
+      int64_t now = dm_monotonic_ms();
       bool interrupt = segment->interrupted || job->restart || job->error ||
-          (segment->shortened && segment->written == segment->remaining.end);
-      int64_t idle = dm_monotonic_ms() - segment->idle_since;
+          (segment->shortened && segment->written == segment->remaining.end) ||
+          reassign_idle_secondary(worker, now);
+      int64_t idle_since = segment->response_ready ? segment->idle_since : worker->request_at;
+      int64_t idle = now - idle_since;
       int64_t timeout = stall_timeout_ms(job);
+      if (!segment->response_ready) {
+        int64_t headers_timeout = (int64_t)job->config.connect_timeout_sec * 1000;
+        if (googleusercontent && headers_timeout < GOOGLE_HEADERS_MS)
+          headers_timeout = GOOGLE_HEADERS_MS;
+        if (headers_timeout > timeout)
+          timeout = headers_timeout;
+      }
       dm_mutex_unlock(&job->lock);
       if (interrupt || stopped(job)) {
         result = CURLE_ABORTED_BY_CALLBACK;
@@ -884,10 +1024,86 @@ static CURLcode run_request(HttpWorker *worker) {
         dm_thread_sleep_ms(POLL_MS);
 #endif
     }
+    if (result != CURLE_OK) {
+      long connect_status = 0;
+      if (curl_easy_getinfo(worker->easy, CURLINFO_HTTP_CONNECTCODE,
+                            &connect_status) == CURLE_OK && connect_status == 407)
+        worker->status = 407;
+    }
+    long protocol = 0, connects = 0;
+    curl_easy_getinfo(worker->easy, CURLINFO_HTTP_VERSION, &protocol);
+    curl_easy_getinfo(worker->easy, CURLINFO_NUM_CONNECTS, &connects);
+    dm_mutex_lock(&job->lock);
+    job->requests++;
+    if (connects > 0)
+      job->new_connections += (uint64_t)connects;
+    dm_mutex_unlock(&job->lock);
+    const char *version = protocol == CURL_HTTP_VERSION_2_0 ? "2" :
+#if LIBCURL_VERSION_NUM >= 0x074200
+                          protocol == CURL_HTTP_VERSION_3 ? "3" :
+#endif
+                          protocol == CURL_HTTP_VERSION_1_1 ? "1.1" :
+                          protocol == CURL_HTTP_VERSION_1_0 ? "1.0" : "unknown";
+    LOG_DEBUG("HTTP worker=%u status=%ld protocol=%s new_connections=%ld accept_ranges_bytes=%s range=%s",
+              worker->index, worker->status, version, connects,
+              worker->advertised_ranges ? "yes" : "no",
+              worker->kind == PROBE ? "open" : worker->kind == BOUNDED ? "bounded" : "none");
     curl_multi_remove_handle(worker->multi, worker->easy);
   }
   curl_slist_free_all(headers);
   return result;
+}
+
+static CURLcode run_request(HttpWorker *worker) {
+  DownloadJob *job = worker->job;
+  const char *url = worker_url(worker);
+  bool cached_redirect = job->request->sensitive &&
+                         strcmp(url, job->download->url) != 0;
+  bool send_context = worker->kind != BOUNDED || !job->info.effective_url[0] ||
+                      !job->request->sensitive || job->effective_context;
+  char next_url[IPC_MAX_URL_LEN];
+  for (unsigned redirects = 0;; redirects++) {
+    CURLcode result = perform_request(worker, url, send_context);
+    if (cached_redirect && (worker->status == 401 || worker->status == 403 ||
+                            worker->status == 404 || worker->status == 410)) {
+      /* A signed redirect target may expire during the download. */
+      cached_redirect = false;
+      url = job->download->url;
+      send_context = true;
+      result = perform_request(worker, url, send_context);
+    }
+    cached_redirect = false;
+    if (result != CURLE_OK || !job->request->sensitive ||
+        worker->status < 300 || worker->status >= 400)
+      return result;
+
+    char *target = NULL;
+    if (curl_easy_getinfo(worker->easy, CURLINFO_REDIRECT_URL, &target) != CURLE_OK ||
+        !target)
+      return result;
+    if (redirects == 10)
+      return CURLE_TOO_MANY_REDIRECTS;
+
+    CURLU *parsed = curl_url();
+    if (!parsed)
+      return CURLE_OUT_OF_MEMORY;
+    char *resolved = NULL;
+    if (curl_url_set(parsed, CURLUPART_URL, target, CURLU_DISALLOW_USER) == CURLUE_OK)
+      curl_url_get(parsed, CURLUPART_URL, &resolved, 0);
+    curl_url_cleanup(parsed);
+    char target_origin[DB_HTTP_FINGERPRINT_SIZE];
+    origin_key(resolved, target_origin);
+    if (!target_origin[0] || strlen(resolved) >= sizeof(next_url)) {
+      curl_free(resolved);
+      return CURLE_URL_MALFORMAT;
+    }
+
+    /* Once the chain leaves the approved origin, keep the rest public. */
+    send_context = send_context && strcmp(target_origin, job->origin) == 0;
+    strcpy(next_url, resolved);
+    curl_free(resolved);
+    url = next_url;
+  }
 }
 
 static uint64_t retry_seconds(const char *value, unsigned failures) {
@@ -905,7 +1121,9 @@ static uint64_t retry_seconds(const char *value, unsigned failures) {
 static void finish_request(HttpWorker *worker, CURLcode result) {
   DownloadJob *job = worker->job;
   int64_t now = dm_monotonic_ms();
-  bool rate_limited = worker->status == 429 || worker->status == 503;
+  bool timed_out = result == CURLE_OPERATION_TIMEDOUT;
+  bool rate_limited = timed_out || worker->status == 429 || worker->status == 503 ||
+                      (worker->kind == BOUNDED && result == CURLE_RECV_ERROR);
   char reply_origin[DB_HTTP_FINGERPRINT_SIZE] = {0};
   if (rate_limited) {
     char *effective = NULL;
@@ -920,6 +1138,10 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
   http_fairness_release(&job->fair);
   if (job->restart)
     goto finished;
+  if (!job->error && !stopped(job) && worker->status == 407) {
+    job->error = ENGINE_PROXY_AUTH_REQUIRED;
+    goto finished;
+  }
   if (worker->validator_changed) {
     job->restart = RESTART_PROBE;
     goto finished;
@@ -941,8 +1163,15 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
     if (job->rate_failures < MAX_RETRIES)
       job->rate_failures++;
     uint64_t delay = retry_seconds(worker->retry_after, job->rate_failures);
-    int64_t until = delay > (uint64_t)(INT64_MAX - now) / 1000
-                        ? INT64_MAX : now + (int64_t)(delay * 1000);
+    uint64_t delay_ms = delay > UINT64_MAX / 1000 ? UINT64_MAX : delay * 1000;
+    if (timed_out) {
+      // Spread retries without sharing a PRNG between worker threads.
+      uint64_t salt = (uint64_t)now + (uint64_t)job->download->id * 193 +
+                      worker->index * 157;
+      delay_ms = (UINT64_C(250) << (job->rate_failures - 1)) + salt % 250;
+    }
+    int64_t until = delay_ms > (uint64_t)(INT64_MAX - now)
+                        ? INT64_MAX : now + (int64_t)delay_ms;
     if (until > job->retry_at)
       job->retry_at = until;
     shared_cooldown(job->origin, NULL, now, until);
@@ -952,7 +1181,9 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
     job->ramp_at = job->retry_at > INT64_MAX - RAMP_INTERVAL_MS
                        ? INT64_MAX : job->retry_at + RAMP_INTERVAL_MS;
     job->recovery_bytes = atomic_load(&job->download->bytes_downloaded);
-    job->limit = job->limit > 1 ? (job->limit + 1) / 2 : 1;
+    job->limit = job->limit > 1 ? job->limit / 2 : 1;
+    if (timed_out)
+      job->download->http_stream_limit = job->limit;
     unsigned retained = 0;
     for (unsigned i = 0; i < job->ceiling; i++) {
       Segment *other = &job->segments[i];
@@ -965,18 +1196,21 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
       ((result == CURLE_OK && (complete || worker->unknown_size)) ||
        (complete && (worker->boundary_abort || segment->shortened)))) {
     if (job->recovering && worker->kind == BOUNDED && !worker->intentional_interrupt &&
-        job->limit < job->ceiling && worker->request_at >= job->retry_at &&
-        now >= job->ramp_at &&
+        job->limit < job->ceiling &&
+        (!job->download->http_stream_limit || job->limit < job->download->http_stream_limit) &&
+        worker->request_at >= job->retry_at &&
+        now >= job->ramp_at && can_ramp(job, now) &&
         now >= shared_cooldown(job->origin, job->effective_origin, now, 0)) {
       job->limit++;
-      job->ramp_at = now + RAMP_INTERVAL_MS;
+      job->ramp_at = now +
+                    (job->download->http_googleusercontent ? GOOGLE_RAMP_MS : RAMP_INTERVAL_MS);
     }
     if (job->limit >= job->ceiling)
       job->recovering = false;
     goto finished;
   }
 
-  if (rate_limited || (job->resumable && worker->kind != WHOLE)) {
+  if ((rate_limited && !job->ready) || (job->resumable && worker->kind != WHOLE)) {
     WorkHistory history = segment->history;
     if (!worker->intentional_interrupt)
       history.failures++;
@@ -1027,7 +1261,9 @@ static int worker_main(void *context) {
       worker->headers_complete = worker->malformed = worker->validator_changed = false;
       worker->intentional_interrupt = false;
       CURLcode result = run_request(worker);
-      if (result != CURLE_OK && !worker->boundary_abort &&
+      if (worker->status == 407 && !stopped(job)) {
+        LOG_WARN("HTTP 407: Proxy authentication required");
+      } else if (result != CURLE_OK && !worker->boundary_abort &&
           !worker->intentional_interrupt && !stopped(job)) {
         char url[2048];
         log_redact_url(worker_url(worker), url, sizeof(url));
@@ -1280,8 +1516,25 @@ int http_download_run(Download *download, const RequestContext *request,
     free(complete);
     return -1;
   }
+  if (dm_mutex_init(&job.tls_lock) != 0) {
+    dm_mutex_destroy(&job.lock);
+    if (file != INVALID_FILE_HANDLE)
+      file_close(file);
+    free(complete);
+    return -1;
+  }
+  job.tls_sessions = curl_share_init();
+  if (job.tls_sessions &&
+      (curl_share_setopt(job.tls_sessions, CURLSHOPT_USERDATA, &job) != CURLSHE_OK ||
+       curl_share_setopt(job.tls_sessions, CURLSHOPT_LOCKFUNC, lock_session) != CURLSHE_OK ||
+       curl_share_setopt(job.tls_sessions, CURLSHOPT_UNLOCKFUNC, unlock_session) != CURLSHE_OK ||
+       curl_share_setopt(job.tls_sessions, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION) != CURLSHE_OK)) {
+    curl_share_cleanup(job.tls_sessions);
+    job.tls_sessions = NULL;
+  }
   config_get(&job.config);
   origin_key(download->url, job.origin);
+  download->http_googleusercontent |= googleusercontent_url(download->url);
   job.speed_limit_bps = download->request ? download->request->speed_limit_bps : 0;
   for (unsigned i = 0; i < MAX_WORKERS; i++) {
     atomic_init(&job.interrupt_transfer[i], false);
@@ -1295,10 +1548,12 @@ int http_download_run(Download *download, const RequestContext *request,
              download->last_modified);
     snprintf(job.validator, sizeof(job.validator), "%s",
              http_download_validator(download->etag, download->last_modified, true));
-    job.limit = job.ceiling = (unsigned)choose_worker_count(
-        job.info.total_size, job.config.max_connections_per_download);
+    job.ceiling = stream_ceiling(&job, job.info.total_size);
+    job.limit = 1;
+    job.ramp_at = dm_monotonic_ms() +
+                  (download->http_googleusercontent ? GOOGLE_RAMP_MS : 0);
     job.ready = job.resumable = true;
-    job.parallel = job.limit > 1;
+    job.parallel = job.ceiling > 1;
     if (db_load_http_fingerprint(download->id, job.fingerprint) != 0 || !seed_resume(&job))
       result = -1;
     if (!job.fingerprint[0])
@@ -1346,6 +1601,11 @@ int http_download_run(Download *download, const RequestContext *request,
   }
   free(job.complete);
   free(job.pending);
+  LOG_INFO("HTTP transfer requests=%u peak_streams=%u new_connections=%llu",
+           job.requests, job.peak_streams, (unsigned long long)job.new_connections);
+  if (job.tls_sessions)
+    curl_share_cleanup(job.tls_sessions);
+  dm_mutex_destroy(&job.tls_lock);
   dm_mutex_destroy(&job.lock);
   return result;
 }

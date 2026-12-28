@@ -19,6 +19,12 @@ import time
 
 
 CONTENT = b"cdm-browser-integration\n" * 4096
+PDF_PATH = "/pluginfile.php/notes.pdf"
+PDF_COOKIE = "sid=pdf-session-fixture"
+PDF_HEADERS = {"Cookie": PDF_COOKIE, "Referer": "https://example.invalid/course-fixture",
+               "User-Agent": "pdf-fixture-user-agent", "Authorization": "Bearer pdf-fixture",
+               "Origin": "https://example.invalid"}
+PDF_REQUESTS = []
 CONTEXT = {"cookie": "sid=browser-context-fixture",
            "user_agent": "cdm-browser-context-fixture-UA",
            "referer": "https://example.invalid/browser-context-fixture",
@@ -26,11 +32,23 @@ CONTEXT = {"cookie": "sid=browser-context-fixture",
            "origin": "https://example.invalid",
            "accept": "application/octet-stream"}
 OBSERVED = []
+FILENAME_METHODS = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
+
+    def filename_redirect(self):
+        if self.path != "/filename-redirect":
+            return False
+        FILENAME_METHODS.append((self.command, self.headers.get("Range")))
+        assert self.headers.get("Cookie") == PDF_COOKIE
+        self.send_response(302)
+        self.send_header("Location", self.server.public_pdf_url.replace("/public.pdf", "/file-name.png?id=0"))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
 
     def check_context(self):
         if not self.path.startswith("/protected.bin"):
@@ -49,17 +67,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return True
 
     def do_HEAD(self):
-        if not self.check_context():
+        if self.filename_redirect() or not self.check_context():
             return
+        if self.path == "/file-name.png?id=0":
+            assert not self.headers.get("Cookie")
         self.send_response(200)
         if self.path != "/browser-size.bin":
             self.send_header("Content-Length", str(len(CONTENT)))
             self.send_header("Accept-Ranges", "bytes")
-        if self.path.startswith("/file-name.png?"):
-            self.send_header("Content-Disposition", 'attachment; filename="file-name.png"')
+        if self.path.startswith("/file-name.png?") and not self.path.endswith("id=0"):
+            self.send_header("Content-Disposition", 'attachment; filename="fallback.png"; filename*=UTF-8\'\'file-name.png')
         self.end_headers()
 
     def do_GET(self):
+        if self.filename_redirect():
+            return
+        if self.path == "/file-name.png?id=0":
+            assert not self.headers.get("Cookie")
+        if self.path in (PDF_PATH, "/pdf-local-redirect", "/pdf-remote-redirect", "/public.pdf"):
+            captured = {name: self.headers.get(name) for name in PDF_HEADERS}
+            authenticated = captured == PDF_HEADERS
+            PDF_REQUESTS.append((self.path, captured, self.headers.get("Range")))
+            if self.path == "/pdf-local-redirect" or self.path == "/pdf-remote-redirect":
+                self.send_response(302 if authenticated else 407)
+                if authenticated:
+                    self.send_header("Location", PDF_PATH if self.path == "/pdf-local-redirect"
+                                     else self.server.public_pdf_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/public.pdf":
+                authenticated = all(captured[name] is None for name in
+                                    ("Cookie", "Referer", "Authorization", "Origin"))
+            self.send_response(200 if authenticated else 407)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(CONTENT) if authenticated else 0))
+            self.end_headers()
+            if authenticated:
+                self.wfile.write(CONTENT)
+            return
         if not self.check_context():
             return
         if self.path == "/browser-size.bin":
@@ -86,7 +132,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Accept-Ranges", "bytes")
         if self.path.startswith("/file-name.png?"):
-            self.send_header("Content-Disposition", 'attachment; filename="file-name.png"')
+            self.send_header("Content-Disposition",
+                             'attachment; filename="fallback.png"; filename*=Utf-8\'\'file-name.png')
         self.end_headers()
         self.wfile.write(payload)
 
@@ -118,6 +165,59 @@ def expect_missing_popup(host: subprocess.Popen, request_id: str) -> None:
     assert reply["error"] == "cannot locate a compatible cdm-gui", reply
 
 
+def check_pdf_session(host, socket_path, root, base_url):
+    for request_id, path, authenticated in (
+        ("pdf-url-only", PDF_PATH, False),
+        ("pdf-session", PDF_PATH, True),
+        ("pdf-local", "/pdf-local-redirect", True),
+        ("pdf-remote", "/pdf-remote-redirect", True),
+    ):
+        destination = root / f"{request_id}.pdf"
+        offer = {
+            "type": "download_offer", "request_id": request_id, "browser": "chromium",
+            "url": base_url + path, "filename": destination.name,
+            "mime": "application/pdf", "total_bytes": len(CONTENT),
+        }
+        if authenticated:
+            offer.update(cookie=PDF_COOKIE, referer=PDF_HEADERS["Referer"],
+                         user_agent=PDF_HEADERS["User-Agent"],
+                         authorization=PDF_HEADERS["Authorization"], origin=PDF_HEADERS["Origin"])
+        encoded = json.dumps(offer).encode()
+        host.stdin.write(struct.pack("=I", len(encoded)) + encoded)
+        host.stdin.flush()
+        reply = native_reply(host, time.monotonic() + 5)
+        assert reply["type"] == "offer_registered", reply
+        expect_missing_popup(host, request_id)
+        path = os.fsencode(destination)
+        payload = struct.pack("=II", reply["offer_id"], len(path)) + path
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(socket_path))
+            client.sendall(struct.pack("=II", len(payload), 14) + payload)
+            assert struct.unpack("=I", read_exact(client.fileno(), 4, time.monotonic() + 5))[0] > 0
+        deadline = time.monotonic() + 10
+        while True:
+            event = native_reply(host, deadline)
+            if event.get("request_id") == request_id and event.get("state") in ("complete", "error"):
+                assert event["state"] == ("complete" if authenticated else "error"), event
+                break
+        if authenticated:
+            assert destination.read_bytes() == CONTENT
+    assert [path for path, _, _ in PDF_REQUESTS] == [
+        PDF_PATH, PDF_PATH, "/pdf-local-redirect", PDF_PATH, "/pdf-remote-redirect", "/public.pdf"
+    ], PDF_REQUESTS
+    assert all(headers == PDF_HEADERS and requested == "bytes=0-"
+               for _, headers, requested in PDF_REQUESTS[1:-1]), PDF_REQUESTS
+    assert PDF_REQUESTS[0][1]["Cookie"] is None
+    public_headers = PDF_REQUESTS[-1][1]
+    assert all(public_headers[name] is None for name in ("Cookie", "Referer", "Authorization", "Origin"))
+    assert public_headers["User-Agent"] != PDF_HEADERS["User-Agent"]
+    logs = list(root.rglob("daemon.log"))
+    assert logs, "daemon log was not generated"
+    for log in logs:
+        data = log.read_bytes()
+        assert all(value.encode() not in data for value in PDF_HEADERS.values()), log
+
+
 def check_popup_eta(socket_path, download_id):
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(str(socket_path))
@@ -147,12 +247,16 @@ def check_browser_filenames(host, socket_path, root, base_url):
         (82, "browser-suggestion.png", "file-name(2).png"),
         (82, "file-name.png", "file-name(3).png"),
         (43, "my-filename.png", "my-filename.png"),
+        (82, "observed.png", "file-name(4).png"),
     ]
     for index, (message, requested, saved) in enumerate(cases):
         request_id = f"filename-{index}"
         offer = json.dumps({
             "type": "download_offer", "request_id": request_id,
-            "url": f"{base_url}/file-name.png?id={index}", "filename": "browser-suggestion.png",
+            "url": base_url + ("/filename-redirect" if index == 0 else f"/file-name.png?id={index}"),
+            "filename": "download" if index == 3 else "browser-suggestion.png",
+            **({"cookie": PDF_COOKIE} if index == 0 else {}),
+            **({"suggested_filename": "observed.png"} if index == 3 else {}),
         }).encode()
         host.stdin.write(struct.pack("=I", len(offer)) + offer)
         host.stdin.flush()
@@ -163,11 +267,17 @@ def check_browser_filenames(host, socket_path, root, base_url):
 
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(str(socket_path))
+            client.sendall(struct.pack("=III", 4, 13, offer_id))
+            preview = read_exact(client.fileno(), 4888, time.monotonic() + 5)
+            name = preview[2196:2708].split(b"\0", 1)[0]
+            assert name == (b"observed.png" if index == 3 else b"browser-suggestion.png")
             client.sendall(struct.pack("=III", 4, 79, offer_id))
             deadline = time.monotonic() + 5
             length = struct.unpack("=I", read_exact(client.fileno(), 4, deadline))[0]
             metadata = json.loads(read_exact(client.fileno(), length, deadline))
-            assert metadata["filename"] == "file-name.png", metadata
+            assert metadata["status"] == "automatic", metadata
+            if index == 0:
+                assert not FILENAME_METHODS, FILENAME_METHODS
             destination = str(root / requested).encode()
             payload = struct.pack("=II", offer_id, len(destination)) + destination
             client.sendall(struct.pack("=II", len(payload), message) + payload)
@@ -180,6 +290,8 @@ def check_browser_filenames(host, socket_path, root, base_url):
             if event.get("request_id") == request_id and event.get("state") in ("complete", "error"):
                 assert event["state"] == "complete", event
                 break
+        if index == 0:
+            assert FILENAME_METHODS == [("GET", "bytes=0-")], FILENAME_METHODS
         assert (root / saved).read_bytes() == CONTENT, saved
 
     assert (root / "file-name.png").read_bytes() == b"existing file"
@@ -193,10 +305,14 @@ def main(cdm: str, native_host: str) -> None:
         runtime = root_path / "runtime"
         runtime.mkdir(mode=0o700)
         environment = os.environ.copy()
+        environment.pop("CDM_LOG_FILE", None)
         environment.update({
             "HOME": root,
             "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_DATA_HOME": str(root_path / ".local/share"),
+            "XDG_STATE_HOME": str(root_path / ".local/state"),
             "DOWNLOADMGR_ROOT": root,
+            "CDM_LOG_LEVEL": "debug",
             "CDM_GUI_BINARY": str(root_path / "missing-cdm-gui"),
         })
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -360,8 +476,18 @@ def main(cdm: str, native_host: str) -> None:
                 if artifact.is_file():
                     data = artifact.read_bytes()
                     assert all(value.encode() not in data for value in CONTEXT.values()), artifact
-            check_browser_filenames(host, socket_path, root_path,
-                                    f"http://127.0.0.1:{server.server_port}")
+            with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as public:
+                server.public_pdf_url = f"http://127.0.0.1:{public.server_port}/public.pdf"
+                worker = threading.Thread(target=public.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    check_browser_filenames(host, socket_path, root_path,
+                                            f"http://127.0.0.1:{server.server_port}")
+                    check_pdf_session(host, socket_path, root_path,
+                                      f"http://127.0.0.1:{server.server_port}")
+                finally:
+                    public.shutdown()
+                    worker.join()
         finally:
             if host:
                 host.stdin.close()

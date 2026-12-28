@@ -12,8 +12,8 @@ to `requestHeaders` on Firefox builds that reject it. Container cookie stores
 are correlated when the browser exposes `cookieStoreId`.
 
 The toolbar popup matches Chromium: detected media/track choices and per-site
-Ask/Always/Never policy, with the daemon queue staying in cdm. Browser-session cookies and
-request context require site consent; Authorization requires separate consent.
+Ask/Always/Never policy, with the daemon queue staying in cdm. Enable **Allow CDM to access download session** to include cookies and request context.
+Authorization headers require separate consent for each site.
 POST bodies, Blob/data URLs, and browser-internal pages remain unsupported.
 Secrets stay in memory and never enter extension storage. Temporary add-ons are
 removed on restart; a persistent installation requires a signed package.

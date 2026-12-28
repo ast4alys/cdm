@@ -1142,7 +1142,10 @@ impl IpcClient {
     }
 
     fn connect_with_stop(timeout: Duration, stop: Option<Arc<AtomicBool>>) -> Result<Self> {
-        let path = socket_path()?;
+        Self::connect_at(socket_path()?, timeout, stop)
+    }
+
+    fn connect_at(path: PathBuf, timeout: Duration, stop: Option<Arc<AtomicBool>>) -> Result<Self> {
         let (stream, version) = open_and_negotiate(&path, timeout, stop.clone())?;
         Ok(Self {
             stream,

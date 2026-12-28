@@ -10,6 +10,8 @@ extern "C" {
 
 struct Download;
 
+enum { ENGINE_PROXY_AUTH_REQUIRED = -11 };
+
 /**
  * Download a file using the parallel engine.
  *
@@ -28,6 +30,7 @@ struct Download;
  *         -4 on missing resume file (non-retryable — stale ranges are cleared)
  *         -5 on lost ephemeral browser context (fresh browser offer required)
  *         -6 when the scanner blocks a published output (non-retryable)
+ *         ENGINE_PROXY_AUTH_REQUIRED when a proxy rejects authentication
  */
 int engine_run_download(struct Download *d);
 

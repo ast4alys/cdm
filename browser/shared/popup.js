@@ -1,5 +1,8 @@
 const api = typeof browser !== "undefined" ? browser : chrome;
 const mediaNode = document.getElementById("media");
+const sessionButton = document.getElementById("session");
+let sessionUpdating = false;
+let sessionRead = 0;
 let media = [];
 const send = message => api.runtime.sendMessage(message);
 const bytes = value => !Number.isSafeInteger(value) || value <= 0 ? "unknown" :
@@ -74,10 +77,17 @@ async function refreshSite() {
   const site = await send({type: "cdm_popup_site"});
   document.getElementById("origin").textContent = site?.origin || "No HTTP site selected";
   document.getElementById("site-mode").value = site?.mode || "ask";
-  document.getElementById("session").checked = site?.session === true;
   document.getElementById("authorization").checked = site?.authorization === true;
-  for (const id of ["site-mode", "session", "authorization"])
+  for (const id of ["site-mode", "authorization"])
     document.getElementById(id).disabled = !site?.origin;
+}
+async function refreshSession() {
+  const read = ++sessionRead;
+  const enabled = await CdmSessionSharing.enabled(api);
+  if (!sessionUpdating && read === sessionRead) {
+    sessionButton.hidden = enabled;
+    sessionButton.disabled = false;
+  }
 }
 document.getElementById("refresh-media").addEventListener("click", () => refreshMedia(true));
 document.getElementById("options").addEventListener("click", () => api.runtime.openOptionsPage());
@@ -85,12 +95,23 @@ document.getElementById("site-mode").addEventListener("change", async event => {
   const result = await send({type: "cdm_popup_set_site_mode", mode: event.target.value});
   if (!result?.ok) status("Could not save the site mode.", true);
 });
-document.getElementById("session").addEventListener("change", async event => {
-  const result = await send({type: "cdm_popup_set_session", enabled: event.target.checked});
-  if (!result?.ok) { event.target.checked = !event.target.checked; status("Site permission was not granted.", true); }
+sessionButton.addEventListener("click", async () => {
+  sessionUpdating = true;
+  sessionButton.disabled = true;
+  try {
+    if (await CdmSessionSharing.request(api)) status("");
+    else status("All-sites permission was not granted.", true);
+  } catch (_) {
+    status("Could not update browser session sharing.", true);
+  } finally {
+    sessionUpdating = false;
+    await refreshSession();
+  }
 });
+api.permissions.onAdded.addListener(refreshSession);
+api.permissions.onRemoved.addListener(refreshSession);
 document.getElementById("authorization").addEventListener("change", async event => {
   const result = await send({type: "cdm_popup_set_authorization", enabled: event.target.checked});
   if (!result?.ok) { event.target.checked = !event.target.checked; status("Authorization permission was not granted.", true); }
 });
-Promise.allSettled([refreshMedia(), refreshSite()]);
+Promise.allSettled([refreshMedia(), refreshSite(), refreshSession()]);

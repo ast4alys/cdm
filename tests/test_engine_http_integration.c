@@ -413,20 +413,28 @@ Test(engine_http_integration, configured_proxy_handles_probe_and_download) {
   cr_assert_neq(g_server_pid, -1);
   if (g_server_pid == 0) {
     static const char script[] =
-        "import base64,http.server,sys\n"
-        "AUTH='Basic '+base64.b64encode(b'proxy-user:proxy-pass').decode()\n"
+        "import http.server,sys\n"
         "BODY=b'proxy-payload'\n"
         "class H(http.server.BaseHTTPRequestHandler):\n"
         " def log_message(self,*args): pass\n"
         " def reply(self,body):\n"
-        "  if self.headers.get('Proxy-Authorization')!=AUTH:\n"
-        "   self.send_response(407); self.end_headers(); return\n"
+        "  auth=self.headers.get('Proxy-Authorization','')\n"
+        "  if (self.path.endswith('/denied.pdf') or not auth.startswith('Digest ')\n"
+        "      or 'username=\"proxy-user\"' not in auth):\n"
+        "   return self.challenge()\n"
         "  if self.path!='http://127.0.0.1:1/file.bin':\n"
         "   self.send_error(404); return\n"
         "  self.send_response(200)\n"
         "  self.send_header('Content-Length',str(len(BODY)))\n"
         "  self.end_headers()\n"
         "  if body: self.wfile.write(BODY)\n"
+        " def challenge(self):\n"
+        "  self.send_response(407)\n"
+        "  self.send_header('Proxy-Authenticate','Digest realm=\"fixture\", nonce=\"test\", qop=\"auth\"')\n"
+        "  self.send_header('Content-Length','6')\n"
+        "  self.end_headers()\n"
+        "  if self.command!='HEAD': self.wfile.write(b'denied')\n"
+        " def do_CONNECT(self): self.challenge()\n"
         " def do_HEAD(self): self.reply(False)\n"
         " def do_GET(self): self.reply(True)\n"
         "http.server.ThreadingHTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n";
@@ -482,6 +490,21 @@ Test(engine_http_integration, configured_proxy_handles_probe_and_download) {
   cr_assert_eq(fread(actual, 1, sizeof(actual), download), sizeof(actual));
   fclose(download);
   cr_assert_eq(memcmp(actual, "proxy-payload", sizeof(actual)), 0);
+
+  const char *denied_urls[] = {
+      "http://127.0.0.1:1/denied.pdf",
+      "https://proxy-target.invalid/denied.pdf",
+  };
+  for (unsigned i = 0; i < sizeof(denied_urls) / sizeof(denied_urls[0]); i++) {
+    Download denied = {.id = 72 + i};
+    snprintf(denied.url, sizeof(denied.url), "%s", denied_urls[i]);
+    snprintf(denied.dest_path, sizeof(denied.dest_path),
+             "/tmp/cdm-proxy-denied-%ld-%u.pdf", (long)getpid(), i);
+    cr_assert_eq(db_insert_download(denied.id, denied.url, denied.dest_path, NULL), 0);
+    cr_assert_eq(engine_run_download(&denied), ENGINE_PROXY_AUTH_REQUIRED);
+    cr_assert_eq(atomic_load(&denied.bytes_downloaded), 0);
+    cr_assert_eq(access(denied.dest_path, F_OK), -1);
+  }
   stop_server();
 }
 

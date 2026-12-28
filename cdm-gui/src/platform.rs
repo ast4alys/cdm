@@ -44,6 +44,57 @@ pub(crate) fn main_window_geometry(
     )
 }
 
+pub(crate) fn main_window_titlebar() -> gpui_kit::TitlebarOptions {
+    gpui_kit::TitlebarOptions {
+        title: Some("CDM".into()),
+        // GPUI Kit supplies the caption and Win32 hit regions on Windows.
+        appears_transparent: cfg!(windows),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn has_linux_client_frame(window: &gpui_kit::Window) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(
+            window.window_decorations(),
+            gpui_kit::Decorations::Client { .. }
+        )
+}
+
+pub(crate) fn draws_main_titlebar(window: &gpui_kit::Window) -> bool {
+    !window.is_fullscreen() && (cfg!(windows) || has_linux_client_frame(window))
+}
+
+pub(crate) fn missing_client_window_buttons(
+    _window: &gpui_kit::Window,
+    _cx: &App,
+) -> Vec<gpui_kit::WindowButton> {
+    #[cfg(target_os = "linux")]
+    if has_linux_client_frame(_window) {
+        use gpui_kit::{WindowButton, WindowButtonLayout};
+
+        let layout = _cx
+            .button_layout()
+            .unwrap_or_else(WindowButtonLayout::linux_default);
+        let supported = _window.window_controls();
+        return [
+            (WindowButton::Minimize, supported.minimize),
+            (WindowButton::Maximize, supported.maximize),
+            (WindowButton::Close, true),
+        ]
+        .into_iter()
+        .filter_map(|(button, supported)| {
+            (supported
+                && !layout.left.contains(&Some(button))
+                && !layout.right.contains(&Some(button)))
+            .then_some(button)
+        })
+        .collect();
+    }
+
+    Vec::new()
+}
+
 fn window_bounds_in_work_area(
     work_area: Bounds<Pixels>,
     preferred_size: Size<Pixels>,
@@ -362,6 +413,7 @@ pub(crate) fn browser_offer_window_options(
     preferred: Size<Pixels>,
     margin: Pixels,
 ) -> gpui_kit::WindowOptions {
+    let compact = cfg!(any(target_os = "linux", windows)) && !is_tiling_session();
     let owner = cx.active_window().and_then(|handle| {
         handle
             .update(cx, |_, window, cx| window.display(cx))
@@ -390,15 +442,73 @@ pub(crate) fn browser_offer_window_options(
             title: Some("Download with CDM".into()),
             ..Default::default()
         }),
-        kind: if cx.active_window().is_some() {
+        kind: if compact {
             gpui_kit::WindowKind::Dialog
         } else {
             gpui_kit::WindowKind::Normal
         },
+        is_resizable: !compact,
+        // GPUI can disable its resize handles here. Linux compositor-level
+        // resizing is still possible because the backend sends no fixed-size hints.
+        window_decorations: (cfg!(target_os = "linux") && compact)
+            .then_some(gpui_kit::WindowDecorations::Client),
         focus: true,
         show: true,
         ..Default::default()
     }
+}
+
+fn is_tiling_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        tiling_session(
+            [
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_DESKTOP",
+                "DESKTOP_SESSION",
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok()),
+            [
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                "SWAYSOCK",
+                "I3SOCK",
+                "BSPWM_SOCKET",
+            ]
+            .into_iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tiling_session(desktops: impl IntoIterator<Item = impl AsRef<str>>, wm_marker: bool) -> bool {
+    wm_marker
+        || desktops.into_iter().any(|desktop| {
+            desktop.as_ref().split(':').any(|name| {
+                matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "hyprland"
+                        | "sway"
+                        | "swayfx"
+                        | "i3"
+                        | "bspwm"
+                        | "awesome"
+                        | "dwm"
+                        | "herbstluftwm"
+                        | "leftwm"
+                        | "niri"
+                        | "qtile"
+                        | "river"
+                        | "spectrwm"
+                        | "xmonad"
+                )
+            })
+        })
 }
 
 #[cfg(windows)]
@@ -428,28 +538,11 @@ pub(crate) fn browser_offer_available_height(
         })
 }
 
-pub(crate) fn can_fit_browser_offer(
-    window: &gpui_kit::Window,
-    initial: Size<Pixels>,
-    requested: Size<Pixels>,
-) -> bool {
-    if window.is_maximized()
-        || window.is_fullscreen()
-        || matches!(window.window_decorations(), gpui_kit::Decorations::Client { tiling } if tiling.is_tiled())
-    {
-        return false;
-    }
-
-    if !cfg!(target_os = "linux") {
-        return true;
-    }
-    // With server-side decorations GPUI Fast does not expose tiled edges.
-    // Keep the compositor's viewport when it differs from our size requests.
-    let viewport = window.viewport_size();
-    [initial, requested].into_iter().any(|size| {
-        (viewport.width - size.width).abs() <= gpui_kit::px(1.)
-            && (viewport.height - size.height).abs() <= gpui_kit::px(1.)
-    })
+pub(crate) fn can_fit_browser_offer(window: &gpui_kit::Window) -> bool {
+    !window.is_resizable()
+        && !window.is_maximized()
+        && !window.is_fullscreen()
+        && !matches!(window.window_decorations(), gpui_kit::Decorations::Client { tiling } if tiling.is_tiled())
 }
 
 /// Tell the native host that the GPUI native window exists. The descriptor is
@@ -540,6 +633,20 @@ pub(crate) fn destination_volume<'a>(
 #[cfg(test)]
 mod tests {
     use super::is_web_url;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn browser_offers_recognize_tiling_sessions() {
+        use super::tiling_session;
+
+        for desktop in ["Hyprland", "sway", "i3", "BSPWM", "KDE:i3"] {
+            assert!(tiling_session([desktop], false), "{desktop}");
+        }
+        for desktop in ["GNOME", "ubuntu:GNOME", "KDE", "XFCE", ""] {
+            assert!(!tiling_session([desktop], false), "{desktop}");
+        }
+        assert!(tiling_session([""], true));
+    }
 
     #[cfg(windows)]
     #[test]

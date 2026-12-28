@@ -14,8 +14,10 @@ let hostPort = null;
 const pendingOffers = new Map();
 const interceptedItems = new Map();
 const restoreBypass = new Map();
-const enabledOrigins = new Set(); // Session consent remains process-memory only.
+const extensionSessionStorage = cdmApi.storage.session;
 const observedHeaders = new Map();
+const responseFilenames = new Map();
+const driveRedirects = new Map();
 const youtubeSessions = new Map();
 const youtubeProbes = new Map();
 const youtubeWaiters = new Map();
@@ -54,6 +56,34 @@ function normalizeOrigins(input) {
     if (!origin || origin !== value) throw new Error("Invalid origin policy");
     return origin;
   }))];
+}
+
+let sessionSharing = false;
+let sessionSharingReady;
+
+function clearSessionContext() {
+  observedHeaders.clear();
+  for (const candidate of mediaCandidates.values()) candidate.context = {};
+}
+
+function refreshSessionSharing() {
+  const pending = CdmSessionSharing.enabled(cdmApi).then(enabled => {
+    if (sessionSharingReady !== pending) return false;
+    if (!enabled) clearSessionContext();
+    if (sessionSharing !== enabled) {
+      sessionSharing = enabled;
+      updateQueueBadge();
+    }
+    return enabled;
+  });
+  sessionSharingReady = pending;
+  return pending;
+}
+void refreshSessionSharing();
+
+async function sharesBrowserSession() {
+  const pending = sessionSharingReady;
+  return await pending && sessionSharingReady === pending;
 }
 
 function normalizeSiteModes(input = {}) {
@@ -215,10 +245,10 @@ function purgeRevokedAuthorization() {
   }
 }
 
-function observeSendHeaders(details) {
+async function observeSendHeaders(details) {
   if (details.incognito) return;
   const origin = originFor(details.url || "");
-  if (!origin || !enabledOrigins.has(origin)) return;
+  if (!origin || !await sharesBrowserSession()) return;
   forgetOldHeaders();
   const fields = {};
   for (const header of details.requestHeaders || []) {
@@ -271,11 +301,8 @@ function mergeCookies(reads) {
 async function offerContext(item, url) {
   if (item.incognito) return {}; // Private browsing is always excluded.
   const origin = originFor(url);
-  if (!origin || !enabledOrigins.has(origin)) return {};
-  const allowed = await cdmApi.permissions.contains({
-    permissions: ["cookies"], origins: [`${origin}/*`]
-  }).catch(() => false);
-  if (!allowed || !enabledOrigins.has(origin)) return {};
+  const sharing = sessionSharingReady;
+  if (!origin || !await sharing || sharing !== sessionSharingReady) return {};
   forgetOldHeaders();
   const samples = observedHeaders.get(url) || [];
   const matching = item.mediaRequest
@@ -290,8 +317,9 @@ async function offerContext(item, url) {
   const result = {};
   for (const [field, limit] of [["user_agent", 256], ["referer", 2048],
       ["origin", 512], ["accept", 1024]]) {
-    const fallback = field === "referer" ? item.referrer : "";
-    const value = safeValue(fields[field] || fallback || "", limit);
+    const fallback = field === "referer" ? item.referrer :
+      field === "user_agent" ? globalThis.navigator?.userAgent : "";
+    const value = safeValue(fields[field], limit) || safeValue(fallback, limit);
     if (value) result[field] = value;
   }
   if (policy.authorizationOrigins.has(origin)) {
@@ -309,17 +337,16 @@ async function offerContext(item, url) {
     if (CDM_BROWSER === "firefox" && storeId) query.storeId = storeId;
     const reads = [cdmApi.cookies.getAll(query)];
     if (CDM_BROWSER === "chromium" && partitioned)
-      reads.push(cdmApi.cookies.getAll({url,
-        partitionKey: {topLevelSite: partitioned}}));
+      reads.push(Promise.resolve().then(() => cdmApi.cookies.getAll({url,
+        partitionKey: {topLevelSite: partitioned}})));
     const results = await Promise.allSettled(reads);
-    const partitionFailed = CDM_BROWSER === "chromium" && partitioned &&
-      results.at(-1)?.status !== "fulfilled";
-    const cookie = partitionFailed ? "" : mergeCookies(results);
-    if (!enabledOrigins.has(origin)) return {};
+    const cookie = mergeCookies(results);
     if (cookie) result.cookie = cookie;
   } catch (_) {
-    // Revocation or browser cookie restrictions leave the offer URL-only.
+    // A cookie lookup failure can leave other request fields available.
   }
+  if (sharing !== sessionSharingReady) return {};
+  if (!policy.authorizationOrigins.has(origin)) delete result.authorization;
   return result;
 }
 
@@ -348,7 +375,7 @@ function updateQueueBadge() {
       Math.floor(active[0].receivedBytes * 100 / active[0].totalBytes)));
     badge = `${percent}%`;
   }
-  if (!active.length && enabledOrigins.size) badge = "ON";
+  if (!active.length && sessionSharing) badge = "ON";
   cdmApi.action.setBadgeBackgroundColor({color: active.length ? "#2276a5" : "#687785"});
   cdmApi.action.setBadgeText({text: badge});
   cdmApi.action.setTitle({title: active.length
@@ -356,10 +383,10 @@ function updateQueueBadge() {
     : "Core Download Manager"});
 }
 
-function showError(message = "Native host error") {
+function showError(message = "Native host error", log = cdmLog.error) {
   badgeError = publicError(message);
   updateQueueBadge();
-  cdmLog.error(badgeError);
+  log(badgeError);
 }
 
 function clearError() {
@@ -467,7 +494,7 @@ function handleNativeMessage(message) {
     updateQueue(message);
     if (["error", "failed"].includes(message.state)) {
       restoreOffer(record);
-      showError("The cdm download failed");
+      showError("The cdm download failed", cdmLog.warn);
     } else if (["complete", "dismissed", "canceled"].includes(message.state))
       finishOffer(record, message.state);
   }
@@ -563,8 +590,11 @@ function describeMedia(media, url, headers, cover) {
 async function offerDownload(item, url, options = {}) {
   const {automatic = false, media = null, selection = null, record = null, current} = options;
   const id = requestId();
-  const entry = record || {itemId: null, url, filename: CdmMediaManifest.cleanFilename(
-    (item.filename || "").split(/[\\/]/).pop() || ""), canceled: false,
+  const response = record ? null : observedDownloadResponse(item, url);
+  const observedName = response?.filename;
+  const entry = record || {itemId: null, url,
+    filename: observedName || CdmMediaManifest.cleanFilename(item.filename || ""),
+    totalBytes: response?.totalBytes, canceled: false,
     restored: false, accepted: false, userTerminal: false, completed: false};
   entry.requestId = id;
   pendingOffers.set(id, entry);
@@ -574,30 +604,39 @@ async function offerDownload(item, url, options = {}) {
       showSkip("site is excluded");
       return false;
     }
+    const sharing = sessionSharingReady;
     let context = media ? {...media.context} : await offerContext(item, url);
-    if (media) {
-      const origin = originFor(url);
-      const allowed = origin && enabledOrigins.has(origin) &&
-        await cdmApi.permissions.contains({permissions: ["cookies"],
-          origins: [`${origin}/*`]}).catch(() => false);
-      if (allowed) {
-        const refreshed = await offerContext({referrer: media.pageUrl || "", mediaScoped: true,
-          cookieStoreId: media.cookieStoreId}, url);
-        context = {...refreshed, ...context};
-      }
-      if (!allowed || !enabledOrigins.has(origin)) context = {};
-      if (!policy.authorizationOrigins.has(origin)) delete context.authorization;
+    if (media && await sharesBrowserSession()) {
+      const refreshed = await offerContext({referrer: media.pageUrl || "", mediaScoped: true,
+        cookieStoreId: media.cookieStoreId}, url);
+      context = {...context, ...refreshed};
     }
+    const cover = media?.thumbnailUrl ? await thumbnailBytes(media, url) : "";
+    if (Object.keys(context).length && (!await sharing || sharing !== sessionSharingReady))
+      context = {};
+    if (!policy.authorizationOrigins.has(originFor(url))) delete context.authorization;
     if (media?.youtubeSession) {
       const userAgent = typeof navigator === "undefined" ? "" : safeValue(navigator.userAgent, 256);
       context = {...context, referer: media.pageReferrer || "",
         ...(userAgent ? {user_agent: userAgent} : {})};
     }
-    const cover = media?.thumbnailUrl ? await thumbnailBytes(media, url) : "";
     if (current && !current()) {
       pendingOffers.delete(id);
       return false;
     }
+    if (!media && !suggestedDownloadFilename(entry.filename)) {
+      // The browser can commit its filename while cancellation and cookie
+      // capture are in flight. Reuse its metadata without making an HTTP request.
+      let latest;
+      if (record && !item.incognito && typeof cdmApi.downloads.search === "function")
+        latest = await cdmApi.downloads.search({id: record.itemId}).then(
+          results => results?.[0], () => null);
+      const response = observedDownloadResponse(item, url);
+      entry.filename = response?.filename ||
+        suggestedDownloadFilename(latest?.filename) || entry.filename;
+    }
+    if (sharing !== sessionSharingReady) context = {};
+    if (!policy.authorizationOrigins.has(originFor(url))) delete context.authorization;
     const port = connectHost();
     port.postMessage({type: "set_site_exclusions", sites: policy.sites});
     port.postMessage({
@@ -614,7 +653,8 @@ async function offerDownload(item, url, options = {}) {
       automatic, request_id: id, url,
       referrer: media?.playbackReferrer || media?.pageReferrer || context.referer || "",
       filename: entry.filename, mime: safeValue(item.mime || "", 128),
-      total_bytes: item.totalBytes > 0 ? item.totalBytes : 0,
+      ...(suggestedDownloadFilename(entry.filename) ? {suggested_filename: entry.filename} : {}),
+      total_bytes: item.totalBytes > 0 ? item.totalBytes : entry.totalBytes || 0,
       browser: CDM_BROWSER, ...context
     });
     return true;
@@ -629,21 +669,52 @@ async function offerDownload(item, url, options = {}) {
   }
 }
 
+// Firefox can report the original URL in downloads.onCreated. Use only a
+// redirect observed in this browser store and read cookies for the target URL.
+function downloadTarget(item) {
+  if (item.finalUrl || item.incognito) return item.finalUrl || item.url || "";
+  const key = JSON.stringify([item.cookieStoreId || "", item.url]);
+  const redirect = driveRedirects.get(key);
+  return redirect && Date.now() - redirect.at < HEADER_WINDOW_MS ? redirect.url : item.url || "";
+}
+
+function observedDownloadResponse(item, url) {
+  const response = !item.incognito && responseFilenames.get(JSON.stringify([item.cookieStoreId || "", url.split("#")[0]]));
+  return response && Date.now() - response.at < HEADER_WINDOW_MS ? response : null;
+}
+
+function suggestedDownloadFilename(value) {
+  const filename = CdmMediaManifest.cleanFilename(value);
+  return /^(?:download|file|index)(?:\(\d+\))?$/i.test(filename) ? "" : filename;
+}
+
+function downloadFilename(item, url, observedName) {
+  return observedName ||
+    suggestedDownloadFilename(item.filename) ||
+    CdmMediaManifest.responseFilename(url);
+}
+
 function beginAutomatic(item) {
   const id = item.id;
   if (!Number.isSafeInteger(id) || id < 0 || interceptedItems.has(id)) return null;
-  const decision = automaticDecision(item);
+  const url = downloadTarget(item);
+  const response = observedDownloadResponse(item, url);
+  const observedName = response?.filename;
+  const filename = downloadFilename(item, url, observedName);
+  const browserName = CdmMediaManifest.cleanFilename(item.filename || "");
+  if (restoreBypass.delete(replayKey(url, browserName)) ||
+      restoreBypass.delete(replayKey(url, filename)))
+    return null;
+  const totalBytes = item.totalBytes > 0 ? item.totalBytes : response?.totalBytes;
+  const decision = automaticDecision({...item, filename, totalBytes});
+  if (url !== (item.finalUrl || item.url) &&
+      !automaticDecision({...item, finalUrl: url, filename, totalBytes}).allowed) return null;
   if (!decision.allowed) {
     if (decision.reason !== "unsupported download") showSkip(decision.reason);
     return null;
   }
-  const url = item.finalUrl || item.url || "";
-  const filename = CdmMediaManifest.cleanFilename((item.filename || "").split(/[\\/]/).pop() || "");
-  if (restoreBypass.get(replayKey(url, filename))) {
-    restoreBypass.delete(replayKey(url, filename));
-    return null;
-  }
-  const record = {itemId: id, url, filename, item: {...item}, canceled: false,
+  const record = {itemId: id, url, filename, totalBytes,
+    item: {...item}, canceled: false,
     restored: false, accepted: false, userTerminal: false, completed: false};
   interceptedItems.set(id, record);
   while (interceptedItems.size > 128)
@@ -674,7 +745,12 @@ if (CDM_BROWSER === "chromium" && cdmApi.downloads.onDeterminingFilename) {
   cdmApi.downloads.onDeterminingFilename.addListener((item, suggest) => {
     const record = beginAutomatic(item);
     if (record && typeof suggest === "function") {
-      try { suggest({filename: record.filename || "cdm-download", conflictAction: "uniquify"}); }
+      try {
+        if (suggestedDownloadFilename(record.filename))
+          suggest({filename: record.filename, conflictAction: "uniquify"});
+        else
+          suggest();
+      }
       catch (_) { /* Cancellation still owns the interception. */ }
     }
     return false;
@@ -685,38 +761,22 @@ if (CDM_BROWSER === "chromium" && cdmApi.downloads.onDeterminingFilename) {
 // browser versions/situations where onDeterminingFilename was not dispatched.
 cdmApi.downloads.onCreated.addListener(async item => {
   if (interceptedItems.has(item.id)) return;
+  // Chromium may announce creation before it has decided the filename.
+  // Leave this item to the filename listener so cancellation preserves its name.
+  if (CDM_BROWSER === "chromium" && cdmApi.downloads.onDeterminingFilename &&
+      !suggestedDownloadFilename(item.filename) &&
+      !observedDownloadResponse(item, downloadTarget(item))) return;
   await refreshPolicy();
   if (interceptedItems.has(item.id)) return;
   const record = beginAutomatic(item);
   if (record?.ready) await record.ready;
 });
 
-async function setSessionOrigin(origin, enabled) {
-  if (!origin) return false;
-  const pattern = `${origin}/*`;
-  if (!enabled) {
-    enabledOrigins.delete(origin);
-    for (const candidate of mediaCandidates.values())
-      if (originFor(candidate.url) === origin) candidate.context = {};
-    for (const url of observedHeaders.keys())
-      if (originFor(url) === origin) observedHeaders.delete(url);
-    updateQueueBadge();
-    return true;
-  }
-  // Called directly by a toolbar/popup user gesture.
-  const granted = await cdmApi.permissions.request({permissions: ["cookies"],
-    origins: [pattern]}).catch(() => false);
-  if (!granted) return false;
-  enabledOrigins.add(origin);
-  clearError();
-  return true;
-}
-
 cdmApi.action.setTitle({title: "Core Download Manager"});
-cdmApi.action.onClicked?.addListener(async tab => {
-  // Kept for browsers/embedders that disable default_popup at runtime.
-  const origin = originFor(tab.url || "");
-  if (origin) await setSessionOrigin(origin, !enabledOrigins.has(origin));
+cdmApi.action.onClicked?.addListener(async () => {
+  // For embedders that disable the default popup.
+  if (!sessionSharing && await CdmSessionSharing.request(cdmApi).catch(() => false))
+    await refreshSessionSharing();
 });
 
 cdmApi.runtime.onInstalled.addListener(async () => {
@@ -737,6 +797,9 @@ cdmApi.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.menuItemId === "cdm-download-link" ? info.linkUrl :
     info.menuItemId === "cdm-download-page" ? info.pageUrl || tab?.url : "";
   if (!originFor(url)) return;
+  if (!tab?.incognito && !sessionSharing &&
+      await CdmSessionSharing.request(cdmApi).catch(() => false))
+    await refreshSessionSharing();
   await offerDownload({referrer: info.pageUrl || "", incognito: !!tab?.incognito}, url);
 });
 
@@ -890,6 +953,14 @@ function dailymotionMasterUrl(url) {
 }
 
 function observeMediaRedirect(details) {
+  if (!details.incognito && details.method === "GET" &&
+      originFor(details.url) === "https://drive.google.com" &&
+      originFor(details.redirectUrl) === "https://drive.usercontent.google.com" &&
+      safeValue(details.url, 2047) && safeValue(details.redirectUrl, 2047)) {
+    const key = JSON.stringify([details.cookieStoreId || "", details.url]);
+    driveRedirects.set(key, {url: details.redirectUrl, at: Date.now()});
+    if (driveRedirects.size > 128) driveRedirects.delete(driveRedirects.keys().next().value);
+  }
   if (details.incognito || details.tabId < 0 || !dailymotionMasterUrl(details.url)) return;
   dailymotionRedirects.set(details.requestId, {
     tabId: details.tabId, frameId: details.frameId, at: Date.now()
@@ -973,9 +1044,7 @@ async function readManifest(candidate) {
   let bytes;
   try {
     const origin = originFor(url);
-    const consent = enabledOrigins.has(origin) &&
-      await cdmApi.permissions.contains({permissions: ["cookies"], origins: [`${origin}/*`]}).catch(() => false);
-    const authenticated = consent && enabledOrigins.has(origin);
+    const authenticated = !!origin && await sharesBrowserSession();
     const authorization = authenticated && policy.authorizationOrigins.has(origin)
       ? candidate.context?.authorization : "";
     const limit = CdmMediaManifest.MAX_BYTES;
@@ -1034,10 +1103,9 @@ function mediaAllowed(url, pageUrl) {
 
 // Keep recent offers available when Chromium suspends its service worker.
 // Session storage is extension-only and cleared when the browser exits.
-const mediaStorage = cdmApi.storage.session;
 const restoredMedia = new WeakSet();
 const mediaReady = (async () => {
-  const stored = await mediaStorage?.get("mediaCandidates");
+  const stored = await extensionSessionStorage?.get("mediaCandidates");
   for (const [key, candidate] of stored?.mediaCandidates || []) {
     if (Date.now() - candidate.at <= MEDIA_TTL_MS) {
       const {tracks, supported, reason, ...metadata} = candidate;
@@ -1050,7 +1118,7 @@ const mediaReady = (async () => {
 let mediaWrite = Promise.resolve();
 
 function saveMedia() {
-  if (!mediaStorage) return;
+  if (!extensionSessionStorage) return;
   mediaWrite = mediaWrite.then(() => {
     const snapshot = [];
     for (const [key, candidate] of mediaCandidates) {
@@ -1058,7 +1126,7 @@ function saveMedia() {
       const {context, pageUrl, tracks, supported, reason, thumbnailUrl, ...metadata} = candidate;
       snapshot.push([key, {...metadata, pageUrl: originFor(pageUrl) || ""}]);
     }
-    return mediaStorage.set({mediaCandidates: snapshot});
+    return extensionSessionStorage.set({mediaCandidates: snapshot});
   }).catch(() => {});
   return mediaWrite;
 }
@@ -1160,6 +1228,23 @@ async function captureMedia(details) {
 }
 
 function observeMediaHeaders(details) {
+  if (!details.incognito && details.method === "GET" &&
+      [200, 206].includes(details.statusCode) && originFor(details.url) &&
+      safeValue(details.url, 2047)) {
+    const filename = CdmMediaManifest.contentDispositionFilename(details.responseHeaders);
+    const key = JSON.stringify([details.cookieStoreId || "", details.url.split("#")[0]]);
+    responseFilenames.delete(key);
+    if (filename) {
+      // A partial response's Content-Length counts only that range.
+      const length = details.statusCode === 200 && details.responseHeaders.find(
+        header => header.name.toLowerCase() === "content-length")?.value;
+      const bytes = Number(length);
+      const totalBytes = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0;
+      responseFilenames.set(key, {filename, totalBytes, at: Date.now()});
+      if (responseFilenames.size > 128)
+        responseFilenames.delete(responseFilenames.keys().next().value);
+    }
+  }
   return captureMedia(details).catch(() => {});
 }
 
@@ -1238,7 +1323,7 @@ function registerRequestObservers() {
         {urls: ["http://*/*", "https://*/*"]}, ["responseHeaders"]);
       mediaObserverRegistered = true;
       webRequest.onBeforeRedirect?.addListener(observeMediaRedirect,
-        {urls: ["https://*.dailymotion.com/cdn/manifest/video/*"]});
+        {urls: ["https://*.dailymotion.com/cdn/manifest/video/*", "https://drive.google.com/*"]});
     } catch (_) { /* Retry if the browser enables access. */ }
   }
   if (!youtubeObserverRegistered && webRequest.onBeforeRequest) {
@@ -1250,13 +1335,15 @@ function registerRequestObservers() {
   }
 }
 registerRequestObservers();
-cdmApi.permissions?.onAdded?.addListener(registerRequestObservers);
+cdmApi.permissions?.onAdded?.addListener(() => {
+  registerRequestObservers();
+  void refreshSessionSharing();
+});
 cdmApi.permissions?.onRemoved?.addListener(change => {
-  if (change.permissions?.includes("cookies")) {
-    enabledOrigins.clear();
-    observedHeaders.clear();
-    for (const candidate of mediaCandidates.values()) candidate.context = {};
-  }
+  clearSessionContext();
+  driveRedirects.clear();
+  responseFilenames.clear();
+  void refreshSessionSharing();
   if (change.origins?.length || change.permissions?.includes("webRequest")) {
     mediaRequests.clear();
     mediaFrames.clear();
@@ -1488,7 +1575,6 @@ async function popupMedia(refresh = false) {
 async function popupSite() {
   const tab = await activeTab(), origin = originFor(tab?.url || "");
   return {origin: origin || "", mode: origin ? siteMode(origin) : "ask",
-    session: !!origin && enabledOrigins.has(origin),
     authorization: !!origin && policy.authorizationOrigins.has(origin)};
 }
 
@@ -1513,21 +1599,12 @@ cdmApi.runtime.onMessage.addListener((message, sender, reply) => {
       reply({ok: true});
       return;
     }
-    if (message.type === "cdm_popup_set_session") {
-      const tab = await activeTab(), origin = originFor(tab?.url || "");
-      reply({ok: await setSessionOrigin(origin, message.enabled === true)});
-      return;
-    }
     if (message.type === "cdm_popup_set_authorization") {
       const tab = await activeTab(), origin = originFor(tab?.url || "");
       if (!origin) { reply({ok: false}); return; }
       const origins = new Set(policy.authorizationOrigins);
-      if (message.enabled === true) {
-        const granted = await cdmApi.permissions.request({permissions: ["cookies"],
-          origins: [`${origin}/*`]}).catch(() => false);
-        if (!granted) { reply({ok: false}); return; }
-        origins.add(origin);
-      } else origins.delete(origin);
+      if (message.enabled === true) origins.add(origin);
+      else origins.delete(origin);
       const values = [...origins];
       await storageSet({authorizationOrigins: values});
       policy.authorizationOrigins = new Set(values);

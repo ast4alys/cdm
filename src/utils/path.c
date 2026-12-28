@@ -89,6 +89,16 @@ static bool valid_utf8(const unsigned char *p) {
   return true;
 }
 
+static bool clean_disposition_name(char *name) {
+  const char *start = name + strspn(name, " \t");
+  size_t length = strlen(start);
+  while (length > 0 && (start[length - 1] == ' ' || start[length - 1] == '\t'))
+    length--;
+  memmove(name, start, length);
+  name[length] = '\0';
+  return safe_disposition_name(name) && valid_utf8((const unsigned char *)name);
+}
+
 static bool decode_extended_name(const char *value, char *out, size_t cap) {
   if (strncasecmp(value, "UTF-8'", 6) != 0)
     return false;
@@ -114,8 +124,7 @@ static bool decode_extended_name(const char *value, char *out, size_t cap) {
     out[n++] = (char)ch;
   }
   out[n] = '\0';
-  return safe_disposition_name(out) &&
-         valid_utf8((const unsigned char *)out);
+  return clean_disposition_name(out);
 }
 
 bool path_filename_from_disposition(const char *header, char *out,
@@ -153,7 +162,7 @@ bool path_filename_from_disposition(const char *header, char *out,
     while (*p == ' ' || *p == '\t')
       p++;
 
-    char value[512];
+    char value[3 * sizeof(extended) + 32];
     size_t n = 0;
     bool valid = true;
     if (*p == '"') {
@@ -189,7 +198,7 @@ bool path_filename_from_disposition(const char *header, char *out,
     value[n] = '\0';
     size_t key_len = (size_t)(key_end - key);
     if (valid && key_len == 8 && strncasecmp(key, "filename", 8) == 0 &&
-        safe_disposition_name(value))
+        clean_disposition_name(value) && strlen(value) < sizeof(plain))
       strcpy(plain, value);
     else if (valid && key_len == 9 &&
              strncasecmp(key, "filename*", 9) == 0) {

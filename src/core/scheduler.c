@@ -142,9 +142,12 @@ static int download_thread_fn(void *arg) {
   }
 
   if (rc == -3 || rc == -4 || rc == -5 || rc == -6 || rc == -8 || rc == -9 ||
-      rc == -10) {
+      rc == -10 || rc == ENGINE_PROXY_AUTH_REQUIRED) {
     dl->retry_count = 0;
     dl->next_retry_at = 0;
+    if (rc == ENGINE_PROXY_AUTH_REQUIRED)
+      queue_manager_set_site_error(
+          dl->id, "Proxy authentication required (HTTP 407). Check the proxy settings and credentials.");
     if (rc == -8)
       queue_manager_set_site_error(dl->id, "External site downloads are no longer supported");
     if (rc == -6) {
@@ -167,6 +170,7 @@ static int download_thread_fn(void *arg) {
                           rc == -5 ? "Fresh browser session required" : "Error",
                           dl->progress);
     LOG_WARN("Download %u failed — %s, not retrying: %s", dl->id,
+             rc == ENGINE_PROXY_AUTH_REQUIRED ? "proxy authentication required" :
              rc == -10 ? "manifest unavailable" :
              rc == -9 ? "unsupported media manifest" :
              rc == -8 ? "external site downloads are unsupported" :
@@ -425,11 +429,12 @@ DownloadTransferMetrics scheduler_advance_transfer_metrics(
       instant >= (long double)UINT64_MAX ? UINT64_MAX : (uint64_t)instant;
   if (previous.speed_bps == 0)
     next.speed_bps = instantaneous;
-  else
-    next.speed_bps = (instantaneous / 10) * 3 +
-                     (previous.speed_bps / 10) * 7 +
-                     ((instantaneous % 10) * 3 +
-                      (previous.speed_bps % 10) * 7) / 10;
+  else {
+    // Keep the EMA's time constant independent of the scheduler tick rate.
+    long double retained = 2700.0L / (2700.0L + elapsed_ms);
+    long double smoothed = retained * previous.speed_bps + (1.0L - retained) * instantaneous;
+    next.speed_bps = smoothed >= (long double)UINT64_MAX ? UINT64_MAX : (uint64_t)smoothed;
+  }
 
   if (total_bytes > 0 && next.speed_bps > 0) {
     uint64_t remaining =

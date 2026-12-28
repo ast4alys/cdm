@@ -7,6 +7,7 @@
 #include "../persistence/db.h"
 #include "../platform/curl_client.h"
 #include "../platform/file_io.h"
+#include "../platform/ipc_socket.h"
 #include "../platform/diskspace.h"
 #include "../platform/paths.h"
 #include "../platform/thread.h"
@@ -486,8 +487,12 @@ static int stage_http_output(Download *d, char *partial, FileIdentity *identity)
 }
 
 static int prepare_http_output(Download *d, const FileInfo *info, FileHandle *out) {
-  if (d->http_output == HTTP_OUTPUT_DIRECT && resolve_auto_filename(d, info) != 0)
-    return -1;
+  if (d->http_output == HTTP_OUTPUT_DIRECT && atomic_load(&d->auto_filename)) {
+    if (resolve_auto_filename(d, info) != 0)
+      return -1;
+    if (d->id)
+      ipc_broadcast_status(d->id, "Downloading", 0);
+  }
 
   char partial[sizeof(d->dest_path)];
   FileIdentity identity;

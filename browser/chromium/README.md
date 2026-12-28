@@ -10,8 +10,8 @@ erases accepted handoffs, and restores a rejected native offer once. Partial
 files created before cancellation are not guaranteed to be removed.
 
 The toolbar popup shows detected media and track choices plus per-site
-Ask/Always/Never policy; the daemon queue stays in cdm. Browser-session cookies and
-request context require site consent; Authorization requires separate consent.
+Ask/Always/Never policy; the daemon queue stays in cdm. Enable **Allow CDM to access download session** to include cookies and request context.
+Authorization headers require separate consent for each site.
 POST bodies, Blob/data URLs, and browser-internal pages remain unsupported.
 Secrets stay in memory and never enter extension storage. Inspect the extension
 service-worker console if a red `!` reports a native-host or download error.

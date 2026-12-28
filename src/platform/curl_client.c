@@ -130,9 +130,9 @@ static size_t probe_body_callback(char *data, size_t size, size_t nmemb,
                                   void *userdata) {
   (void)data;
   ProbeState *state = userdata;
-  state->body_aborted = true;
   (void)size;
   (void)nmemb;
+  state->body_aborted = true;
   return 0; /* Headers are enough; never download an ignored full response. */
 }
 
@@ -163,6 +163,9 @@ CURLcode curl_apply_proxy(CURL *curl, const DownloadManagerConfig *config) {
   if (code == CURLE_OK && config->proxy_password[0])
     code = curl_easy_setopt(curl, CURLOPT_PROXYPASSWORD,
                             config->proxy_password);
+  if (code == CURLE_OK && config->proxy_mode == PROXY_HTTP &&
+      (config->proxy_username[0] || config->proxy_password[0]))
+    code = curl_easy_setopt(curl, CURLOPT_PROXYAUTH, (long)CURLAUTH_ANY);
   return code;
 }
 

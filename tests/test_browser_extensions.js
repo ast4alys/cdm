@@ -48,7 +48,8 @@ async function verify(directory, globalName, expectedBrowser) {
   const hellos = [];
   const canceled = [];
   const badges = [];
-  let granted = true;
+  let granted = false;
+  const local = {};
   let filterSettings;
   let siteExclusions;
   const configurations = [];
@@ -56,6 +57,7 @@ async function verify(directory, globalName, expectedBrowser) {
   let storageFails = false;
   let cookieReads = 0;
   let cookieRows = [{name: "session", value: "fixture"}];
+  const cookieQueries = [];
   const permissionRequests = [];
   const port = {
     postMessage(message) {
@@ -72,7 +74,10 @@ async function verify(directory, globalName, expectedBrowser) {
       return storageFails ? Promise.reject(new Error("fixture storage failure"))
         : Promise.resolve({interceptionFilters: filterSettings, siteExclusions,
             ...(expectedBrowser === "firefox" && {mediaDetection: false})});
-    }}, session: {
+    }}, local: {
+      get(key) { return Promise.resolve({[key]: local[key]}); },
+      set(values) { Object.assign(local, values); return Promise.resolve(); }
+    }, session: {
       get() { return Promise.resolve(structuredClone(sessionMedia)); },
       set(value) { sessionMedia = structuredClone(value); return Promise.resolve(); }
     }},
@@ -126,11 +131,11 @@ async function verify(directory, globalName, expectedBrowser) {
       onRemoved: {addListener(listener) { permissionRemovedListener = listener; }},
       request(request) { permissionRequests.push(request);
         return Promise.resolve(granted); },
-      contains() { return Promise.resolve(granted); },
+      contains(details) { return Promise.resolve(details.origins?.includes("<all_urls>") ? granted : true); },
       remove() { return Promise.resolve(true); }
     },
     cookies: {
-      getAll() { cookieReads++; return Promise.resolve(cookieRows); }
+      getAll(query) { cookieReads++; cookieQueries.push(query); return Promise.resolve(cookieRows); }
     },
     webRequest: {onBeforeRequest: {addListener(listener, filter, options) {
       if (options?.includes("requestBody")) youtubeRequestListener = listener;
@@ -207,10 +212,11 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(messages[0].user_agent, undefined);
   assert.equal(messages[0].referer, undefined);
   assert.equal(messages[0].referrer, "");
+  granted = true;
   await actionListener({url: "https://example.invalid/page"});
   assert.equal(permissionRequests.length, 1);
-  assert.equal(permissionRequests[0].origins[0], "https://example.invalid/*");
-  assert.deepEqual(Array.from(permissionRequests[0].permissions), ["cookies"]);
+  assert.deepEqual(Array.from(permissionRequests[0].origins), ["<all_urls>"]);
+  assert.equal(permissionRequests[0].permissions, undefined);
   headerListener({url: "https://example.invalid/private.zip",
     requestHeaders: [{name: "User-Agent", value: "Browser UA"},
       {name: "Referer", value: "https://example.invalid/page"}]});
@@ -240,17 +246,21 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(messages.at(-1).cookie, undefined);
   assert.equal(cookieReads, 3);
   granted = false; // Browser permissions revoked while the toggle is on.
+  permissionRemovedListener({origins: ["<all_urls>"]});
   await downloadListener({id: 15, state: "in_progress",
     url: "https://example.invalid/revoked.zip"});
   assert.equal(messages.at(-1).cookie, undefined);
   assert.equal(cookieReads, 3);
   granted = true;
+  permissionAddedListener({origins: ["<all_urls>"]});
+  await new Promise(setImmediate);
   await actionListener({url: "https://example.invalid/page"});
   await downloadListener({id: 10, state: "in_progress",
     url: "https://example.invalid/off.zip"});
-  assert.equal(messages.at(-1).cookie, undefined);
-  assert.equal(cookieReads, 3);
+  assert.equal(permissionRequests.length, 1, "an existing grant skips the prompt");
+  assert.equal(cookieReads, 4);
   granted = false;
+  permissionRemovedListener({origins: ["<all_urls>"]});
   await actionListener({url: "https://denied.invalid/page"});
   await downloadListener({id: 11, state: "in_progress",
     url: "https://denied.invalid/file.zip"});
@@ -355,6 +365,25 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(typeof runtimeListener, "function");
   siteExclusions = undefined;
   filterSettings = undefined;
+  const driveUrl = "https://drive.usercontent.google.com/download?id=fixture";
+  await mediaListener({url: driveUrl, method: "GET", statusCode: 200, tabId: -1,
+    responseHeaders: [{name: "Content-Disposition",
+      value: "attachment; filename=\"fallback.pdf\"; FILENAME*=Utf-8''DM%20Book.pdf"},
+      {name: "Content-Length", value: "8192"}]});
+  await automatic({url: "https://drive.google.com/file", finalUrl: driveUrl,
+    filename: "download", mime: "application/pdf", totalBytes: -1}, true);
+  assert.equal(messages.at(-1).total_bytes, 8192);
+  assert.equal(messages.at(-1).filename, "DM Book.pdf");
+  assert.equal(messages.at(-1).suggested_filename, "DM Book.pdf");
+  const driveSource = "https://drive.google.com/uc?id=fixture";
+  mediaRedirectListener({url: driveSource, redirectUrl: driveUrl, method: "GET", tabId: 7});
+  await automatic({url: driveSource, filename: "download", mime: "application/pdf"}, true);
+  assert.equal(messages.at(-1).url, driveUrl);
+  assert.equal(messages.at(-1).suggested_filename, "DM Book.pdf");
+  assert(cookieQueries.some(query => query.url === driveUrl));
+  await automatic({url: "https://drive.usercontent.google.com/download?id=unresolved",
+    filename: "download", mime: "application/pdf"}, true);
+  assert.equal(messages.at(-1).suggested_filename, undefined);
   const response = {url: "https://example.invalid/master.M3U8?fixture=1", tabId: 7,
     method: "GET", statusCode: 200, responseHeaders: []};
   const beforeMedia = messages.length;
@@ -390,8 +419,9 @@ async function verify(directory, globalName, expectedBrowser) {
     assert.equal(await callRuntime({type: "cdm_popup_media_offer", id: candidates[0].id,
       frameId: 0}, sender), undefined);
   }
-  // Existing site-specific consent is on; turning it off clears cached context.
-  await actionListener({url: "https://example.invalid/page"});
+  granted = false;
+  permissionRemovedListener({permissions: ["cookies"]});
+  await new Promise(setImmediate);
   const selected = await offerMedia(candidates[0]);
   assert.equal(selected.ok, true);
   assert.equal(messages.at(-1).type, "media_offer");
@@ -658,6 +688,28 @@ high.m3u8
   assert.equal((await listMedia()).length, 0);
   assert.equal((await offerMedia(candidates[0])).ok, false);
 
+  granted = true;
+  await actionListener({url: "https://example.invalid/page"});
+  cookieRows = [{name: "session", value: "pdf-fixture", httpOnly: true}];
+  for (const [url, referer] of [
+    ["https://elms.uiu.ac.bd/pluginfile.php/fixture/notes.pdf", "https://elms.uiu.ac.bd/course/fixture"],
+    ["https://drive.google.com/uc?id=fixture", "https://drive.google.com/file/d/fixture/view"]
+  ]) {
+    await headerListener({url, requestHeaders: [
+      {name: "Referer", value: referer},
+      {name: "User-Agent", value: "Browser UA"},
+      {name: "Authorization", value: "Bearer not-opted-in"}
+    ]});
+    const firstQuery = cookieQueries.length;
+    await downloadListener({id: nextAutomaticId++, state: "in_progress", url,
+      filename: "notes.pdf", mime: "application/pdf"});
+    assert.equal(cookieQueries[firstQuery].url, url);
+    assert.equal(messages.at(-1).url, url);
+    assert.equal(messages.at(-1).cookie, "session=pdf-fixture");
+    assert.equal(messages.at(-1).referer, referer);
+    assert.equal(messages.at(-1).user_agent, "Browser UA");
+    assert.equal(messages.at(-1).authorization, undefined);
+  }
 }
 
 async function verifyOptions(directory, globalName) {
@@ -767,9 +819,77 @@ async function verifyOptions(directory, globalName) {
     filters.normalize({mimeAllow: ["*/*"]})), "");
 }
 
+async function verifySessionPopup(directory, globalName) {
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {
+      listeners: {}, classList: {toggle() {}}, replaceChildren() {},
+      addEventListener(name, listener) { this.listeners[name] = listener; }
+    });
+    return elements.get(id);
+  };
+  let granted = true, allow = false, userGesture = false;
+  let onAdded, onRemoved;
+  const requests = [];
+  function allSites({origins, permissions}) {
+    assert.deepEqual(Array.from(origins), ["<all_urls>"]);
+    assert.equal(permissions, undefined);
+  }
+  const api = {
+    runtime: {sendMessage(message) {
+      return Promise.resolve(message.type === "cdm_popup_site" ? {origin: ""} : []);
+    }},
+    permissions: {
+      async contains(details) { allSites(details); return granted; },
+      async request(details) {
+        assert(userGesture, "permission requests must start in the click handler");
+        allSites(details);
+        requests.push(details);
+        if (allow) {
+          granted = true;
+          await onAdded();
+        }
+        return allow;
+      },
+      async remove(details) {
+        allSites(details);
+        granted = false;
+        await onRemoved();
+        return true;
+      },
+      onAdded: {addListener(listener) { onAdded = listener; }},
+      onRemoved: {addListener(listener) { onRemoved = listener; }}
+    }
+  };
+  const sandbox = vm.createContext({[globalName]: api, document: {getElementById: element}});
+  for (const file of ["session_sharing.js", "popup.js"])
+    vm.runInContext(fs.readFileSync(path.join(directory, file), "utf8"), sandbox);
+  const button = element("session");
+  async function click() {
+    userGesture = true;
+    const operation = button.listeners.click();
+    userGesture = false;
+    await operation;
+  }
+  await new Promise(setImmediate);
+  assert.equal(button.hidden, true, "existing browser permission enables sharing");
+  assert.equal(requests.length, 0);
+  granted = false;
+  await onRemoved();
+  assert.equal(button.hidden, false);
+  await click();
+  assert.equal(button.hidden, false);
+  allow = true;
+  await click();
+  assert.equal(button.hidden, true);
+  assert.equal(requests.length, 2);
+}
+
 async function verifyEarlyInterception(directory) {
-  let earlyListener, createdListener, nativeListener, actionListener;
+  let earlyListener, createdListener, nativeListener, actionListener, permissionRemoved, observeHeaders;
   const order = [], offers = [], erased = [], restored = [];
+  const session = {}, local = {}, warnings = [], errors = [];
+  let globalPermission = false;
   let cookieReads = 0, suggests = 0;
   const port = {
     postMessage(message) {
@@ -791,16 +911,39 @@ async function verifyEarlyInterception(directory) {
       erase(query) { erased.push(query.id); return Promise.resolve(); },
       download(options) { restored.push(options); return Promise.resolve(99); }
     },
-    cookies: {getAll() { cookieReads++; order.push("cookies"); return Promise.resolve([]); }},
-    storage: {sync: {get() { return Promise.resolve({}); }, set() { return Promise.resolve(); }},
+    cookies: {getAll({url, partitionKey}) {
+      cookieReads++;
+      order.push("cookies");
+      const site = new URL(url);
+      if (site.pathname.endsWith("/notes.pdf") && partitionKey)
+        throw new Error("Partition query unavailable");
+      if (partitionKey) return Promise.resolve([]);
+      const value = site.hostname === "drive.google.com" ? "drive-fixture-cookie" :
+        site.pathname.endsWith("/notes.pdf") ? "fixture-cookie" : "";
+      return Promise.resolve(value ? [{name: "session", value, httpOnly: true}] : []);
+    }},
+    storage: {sync: {get() {
+      return Promise.resolve({authorizationOrigins: ["https://example.invalid"]});
+    }, set() { return Promise.resolve(); }},
+      local: {
+        get(key) { return Promise.resolve({[key]: local[key]}); },
+        set(values) { Object.assign(local, values); return Promise.resolve(); }
+      }, session: {
+        get(key) { return Promise.resolve({[key]: session[key]}); },
+        set(values) { Object.assign(session, values); return Promise.resolve(); }
+      },
       onChanged: {addListener() {}}},
     runtime: {connectNative() { return port; },
       getManifest() { return {version: "test"}; },
       getURL: name => `extension://cdm/${name}`,
       onInstalled: {addListener() {}}, onMessage: {addListener() {}}},
-    permissions: {request() { return Promise.resolve(true); },
-      contains() { return Promise.resolve(true); }, remove() { return Promise.resolve(true); },
-      onAdded: {addListener() {}}, onRemoved: {addListener() {}}},
+    permissions: {request(details) {
+      assert.deepEqual(Array.from(details.origins), ["<all_urls>"]);
+      globalPermission = true;
+      return Promise.resolve(true);
+    }, contains() { return Promise.resolve(globalPermission); },
+    remove() { globalPermission = false; return Promise.resolve(true); },
+      onAdded: {addListener() {}}, onRemoved: {addListener(listener) { permissionRemoved = listener; }}},
     contextMenus: {onClicked: {addListener() {}}},
     scripting: {getRegisteredContentScripts() { return Promise.resolve([]); },
       registerContentScripts() { return Promise.resolve(); },
@@ -808,16 +951,21 @@ async function verifyEarlyInterception(directory) {
       executeScript() { return Promise.resolve([]); }},
     webRequest: {
       onBeforeRequest: {addListener() {}}, onHeadersReceived: {addListener() {}},
-      onSendHeaders: {addListener() {}}
+      onSendHeaders: {addListener(listener) { observeHeaders = listener; }}
     }
   };
-  const sandbox = vm.createContext({chrome: api, URL, TextEncoder, console,
-    crypto: {randomUUID: () => "early-request"},
-    importScripts(...names) {
-      for (const name of names)
-        vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), sandbox);
-    }});
-  runBackground(directory, sandbox);
+  function startWorker() {
+    const sandbox = vm.createContext({chrome: api, URL, TextEncoder,
+      navigator: {userAgent: "Fixture Chromium"},
+      console: {...console, warn: (...args) => warnings.push(args), error: (...args) => errors.push(args)},
+      crypto: {randomUUID: () => "early-request"},
+      importScripts(...names) {
+        for (const name of names)
+          vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), sandbox);
+      }});
+    runBackground(directory, sandbox);
+  }
+  startWorker();
   assert.equal(typeof earlyListener, "function");
   assert.equal(typeof createdListener, "function");
   await actionListener({url: "https://example.invalid/page"});
@@ -845,6 +993,63 @@ async function verifyEarlyInterception(directory) {
   assert.equal(restored.length, 1);
   assert.equal(restored[0].url, second.url);
   assert.equal(erased.length, 1, "a rejected offer must not erase the browser entry");
+
+  // A PDF viewer save can wake a new worker without an observable request.
+  // The still-authorized origin must get a fresh cookie read in that worker.
+  startWorker();
+  const pdf = {id: 9, state: "in_progress", url: "https://elms.uiu.ac.bd/pluginfile.php/fixture/notes.pdf",
+    filename: "notes.pdf", mime: "application/pdf", referrer: "https://elms.uiu.ac.bd/course/fixture"};
+  await createdListener(pdf);
+  assert.equal(offers.at(-1).cookie, "session=fixture-cookie",
+    "the new worker dropped the user's global session opt-in");
+  assert.equal(offers.at(-1).referer, pdf.referrer);
+  assert.equal(offers.at(-1).user_agent, "Fixture Chromium");
+  assert.equal(offers.at(-1).authorization, undefined);
+  assert(!JSON.stringify(session).includes("fixture-cookie"));
+
+  errors.length = 0;
+  nativeListener({type: "offer_state", request_id: "early-request", state: "error"});
+  assert.equal(restored.length, 2);
+  assert.equal(errors.length, 0, "a daemon download failure is not an extension error");
+  assert(warnings.some(args => args.includes("The cdm download failed")));
+
+  const drivePdf = {...pdf, id: 13, url: "https://drive.google.com/uc?id=fixture",
+    referrer: "https://drive.google.com/file/d/fixture/view"};
+  await createdListener(drivePdf);
+  assert.equal(offers.at(-1).url, drivePdf.url);
+  assert.equal(offers.at(-1).cookie, "session=drive-fixture-cookie");
+  assert.equal(offers.at(-1).referer, drivePdf.referrer);
+  assert.equal(offers.at(-1).user_agent, "Fixture Chromium");
+  assert.equal(offers.at(-1).authorization, undefined);
+
+  const unnamed = {...drivePdf, id: 17, filename: "download", finalUrl: "https://drive.usercontent.google.com/download?id=17"};
+  const countBefore = offers.length;
+  await createdListener(unnamed);
+  assert.equal(offers.length, countBefore);
+  earlyListener({...unnamed, filename: "Lecture notes.pdf"}, () => {});
+  await new Promise(setImmediate);
+  assert.equal(offers.length, countBefore + 1);
+  assert.equal(offers.at(-1).filename, "Lecture notes.pdf");
+
+  const observedPdf = {...pdf, id: 10, url: "https://example.invalid/pluginfile.php/second/notes.pdf"};
+  await observeHeaders({url: observedPdf.url, requestHeaders: [
+    {name: "Authorization", value: "Bearer observed-pdf-fixture"},
+    {name: "Origin", value: "https://example.invalid"},
+    {name: "User-Agent", value: "Observed browser UA"}
+  ]});
+  await createdListener(observedPdf);
+  assert.equal(offers.at(-1).url, observedPdf.url);
+  assert.equal(offers.at(-1).authorization, "Bearer observed-pdf-fixture");
+  assert.equal(offers.at(-1).origin, "https://example.invalid");
+  assert.equal(offers.at(-1).user_agent, "Observed browser UA");
+  assert(!JSON.stringify(session).includes("observed-pdf-fixture"));
+
+  globalPermission = false;
+  permissionRemoved({origins: ["<all_urls>"]});
+  await new Promise(setImmediate);
+  startWorker();
+  await createdListener({...pdf, id: 11});
+  assert.equal(offers.at(-1).cookie, undefined, "revocation must survive a worker restart");
 }
 
 async function verifyWithUnavailableWebRequest(directory, globalName) {
@@ -996,8 +1201,8 @@ for (const directory of [chromiumDir, firefoxDir]) {
   assert(fs.readFileSync(path.join(directory, "filters.js"), "utf8")
     .includes("globalThis.cdmLog"));
   assert(manifest.permissions.includes("webRequest"));
-  assert.deepEqual(manifest.optional_permissions, ["cookies"]);
-  assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
+  assert(manifest.permissions.includes("cookies"));
+  assert.deepEqual(manifest.host_permissions, ["<all_urls>"]);
   assert.equal(manifest.content_scripts, undefined);
   assert.equal(manifest.commands, undefined);
   for (const name of ["media_overlay.js", "media_pill.js", "media_pill_policy.js"])
@@ -1011,6 +1216,8 @@ Promise.all([
   verifyWithUnavailableWebRequest(firefoxDir, "browser"),
   verifyOptions(chromiumDir, "chrome"),
   verifyOptions(firefoxDir, "browser"),
+  verifySessionPopup(chromiumDir, "chrome"),
+  verifySessionPopup(firefoxDir, "browser"),
   verifyYouTubeProbe(chromiumDir),
   verifyYouTubeProbe(firefoxDir)
 ]).catch(error => { console.error(error); process.exitCode = 1; });

@@ -2,6 +2,8 @@
 //! confirmation options use bounded JSON messages introduced in protocol v20.
 
 use std::io::Read as _;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -15,14 +17,8 @@ pub const BROWSER_PROGRESS_SIZE: usize = 1336;
 pub const BROWSER_REQUEST_ID_CAPACITY: usize = 128;
 pub const BROWSER_FILENAME_CAPACITY: usize = 512;
 pub const BROWSER_MIME_CAPACITY: usize = 128;
-
-pub const HAS_COOKIE: u32 = 1;
-pub const HAS_USER_AGENT: u32 = 2;
-pub const HAS_REFERER: u32 = 4;
-pub const HAS_EXTRA_HEADERS: u32 = 8;
-pub const HAS_AUTHORIZATION: u32 = 16;
-pub const HAS_ORIGIN: u32 = 32;
-pub const HAS_ACCEPT: u32 = 64;
+// Manifest inspection can take longer than a local queue command.
+const OFFER_METADATA_TIMEOUT: Duration = Duration::from_secs(17);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BrowserOfferState {
@@ -347,17 +343,6 @@ impl IpcClient {
         Ok((offer.offer_id != 0).then_some(offer))
     }
 
-    pub fn browser_context_info_v1(&mut self, offer_id: u32) -> Result<u32> {
-        if self.version < 8 {
-            return Ok(0);
-        }
-        self.send(&super::encode_id_command(
-            MsgType::BrowserContextInfoV1,
-            offer_id,
-        ))?;
-        super::read_u32(&mut self.stream)
-    }
-
     pub fn browser_kind_info_v1(&mut self, offer_id: u32) -> Result<BrowserMediaKind> {
         if self.version < 10 {
             return Ok(BrowserMediaKind::None);
@@ -433,7 +418,11 @@ impl IpcClient {
         self.command(&super::encode_id_command(MsgType::BrowserDismiss, offer_id))
     }
 
-    pub fn browser_media_info(&mut self, offer_id: u32) -> Result<BrowserMediaInfo> {
+    pub fn fetch_browser_media_info(path: PathBuf, offer_id: u32) -> Result<BrowserMediaInfo> {
+        Self::connect_at(path, OFFER_METADATA_TIMEOUT, None)?.browser_media_info(offer_id)
+    }
+
+    fn browser_media_info(&mut self, offer_id: u32) -> Result<BrowserMediaInfo> {
         if self.version < 20 {
             return Err(IpcError::Unsupported {
                 feature: "media information",
@@ -457,6 +446,11 @@ impl IpcClient {
         let mut bytes = [0u8; BROWSER_PROGRESS_SIZE];
         self.stream.read_exact(&mut bytes)?;
         let initial = decode_browser_progress(&bytes)?;
+        if initial.download_id != download_id || initial.status == "NOT_FOUND" {
+            return Err(IpcError::Protocol(format!(
+                "no progress subscription for download {download_id}"
+            )));
+        }
         if self.version >= 2 {
             self.subscribe()?;
         }
@@ -480,6 +474,41 @@ impl IpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn offer_metadata_can_arrive_after_the_default_ipc_timeout() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("cdm-offer-meta-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let socket = path.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            std::fs::remove_file(socket).unwrap();
+            let mut hello = [0; 8];
+            stream.read_exact(&mut hello).unwrap();
+            stream
+                .write_all(&super::super::PROTOCOL_VERSION.to_ne_bytes())
+                .unwrap();
+            let mut request = [0; 12];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(
+                request.to_vec(),
+                super::super::encode_id_command(MsgType::BrowserMediaInfoV1, 42)
+            );
+            std::thread::sleep(super::super::DEFAULT_TIMEOUT + Duration::from_millis(300));
+            let reply =
+                br#"{"ok":true,"offer_version":2,"status":"automatic","filename":"DM Book.pdf"}"#;
+            stream.write_all(&(reply.len() as u32).to_ne_bytes())?;
+            stream.write_all(reply)
+        });
+
+        let info = IpcClient::fetch_browser_media_info(path, 42);
+        assert_eq!(info.unwrap().filename.as_deref(), Some("DM Book.pdf"));
+        server.join().unwrap().unwrap();
+    }
 
     #[test]
     fn raw_offer_uses_native_offsets() {

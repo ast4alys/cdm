@@ -10,13 +10,14 @@ use crate::model::{
     StatusFilter, Tab, TransferControl, default_download_folder,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex,
+    ActiveTheme as _, StyledExt as _, TITLE_BAR_HEIGHT, TitleBar, VirtualListScrollHandle,
+    WindowExt as _, h_flex,
     input::{InputEvent, InputState},
     notification::Notification,
 };
 use gpui_kit::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable as _, Render, ScrollStrategy,
-    Subscription, Window, div, prelude::*,
+    Subscription, Window, WindowButton, div, prelude::*,
 };
 
 use super::commands::{RowCommand, command_enabled};
@@ -1268,6 +1269,37 @@ fn connect_live() -> (AppModel, Option<DaemonClient>) {
     }
 }
 
+fn main_title_bar(window: &Window, cx: &gpui_kit::App) -> TitleBar {
+    use gpui_kit::assets::IconName;
+
+    // GNOME's button layout can omit minimize and maximize. Fill in supported
+    // controls that GPUI Kit's title bar leaves out of the desktop layout.
+    let missing = crate::platform::missing_client_window_buttons(window, cx);
+    let maximized = window.is_maximized();
+    let buttons = missing.into_iter().map(|button| {
+        let (label, icon) = match button {
+            WindowButton::Minimize => ("Minimize", IconName::WindowMinimize),
+            WindowButton::Maximize if maximized => ("Restore", IconName::WindowRestore),
+            WindowButton::Maximize => ("Maximize", IconName::WindowMaximize),
+            WindowButton::Close => ("Close", IconName::WindowClose),
+        };
+        super::components::icon_target(button.id(), icon, label, true).on_click(
+            move |_, window, _| match button {
+                WindowButton::Minimize => window.minimize_window(),
+                WindowButton::Maximize => window.zoom_window(),
+                WindowButton::Close => window.remove_window(),
+            },
+        )
+    });
+    TitleBar::new().child(
+        h_flex()
+            .size_full()
+            .justify_between()
+            .child(Text::Action.style(div()).child("CDM"))
+            .child(h_flex().children(buttons)),
+    )
+}
+
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // GPUI Kit's Root applies the theme's base font as the window rem
@@ -1293,6 +1325,7 @@ impl Render for RootView {
         let foreground = cx.theme().foreground;
         let font_family = cx.theme().font_family.clone();
         let font_size = cx.theme().font_size;
+        let draws_title_bar = crate::platform::draws_main_titlebar(window);
         div()
             .relative()
             .size_full()
@@ -1314,6 +1347,9 @@ impl Render for RootView {
             .on_action(cx.listener(Self::on_sidebar_activate))
             .on_action(cx.listener(Self::on_toggle_pause))
             .on_action(cx.listener(Self::on_delete_selected))
+            .when(draws_title_bar, |shell| {
+                shell.child(main_title_bar(window, cx))
+            })
             .child(
                 h_flex()
                     .id("workspace")
@@ -1361,6 +1397,7 @@ impl Render for RootView {
                     div()
                         .absolute()
                         .inset_0()
+                        .when(draws_title_bar, |drawer| drawer.top(TITLE_BAR_HEIGHT))
                         .flex()
                         .child(
                             div()

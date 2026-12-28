@@ -37,6 +37,23 @@ pub const MAX_SEARCH_CHARS: usize = 255;
 /// `UINT64_MAX` in `IpcProgressV2` means "no estimate".
 pub const UNKNOWN_ETA: u64 = u64::MAX;
 
+pub(crate) fn transfer_eta_seconds(
+    total: u64,
+    received: u64,
+    speed: u64,
+    estimate: u64,
+) -> Option<u64> {
+    if speed == 0 || (total != 0 && received >= total) {
+        return None;
+    }
+    if (1..UNKNOWN_ETA).contains(&estimate) {
+        return Some(estimate);
+    }
+    let remaining = total.checked_sub(received).filter(|&bytes| bytes > 0)?;
+    let seconds = remaining.div_ceil(speed);
+    (seconds != UNKNOWN_ETA).then_some(seconds)
+}
+
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
@@ -214,19 +231,15 @@ impl DownloadRow {
 
     /// Uses the daemon estimate when available, falling back to live byte metrics.
     pub(crate) fn active_eta_seconds(&self) -> Option<u64> {
-        if self.status != Status::Active
-            || self.speed_bps == 0
-            || self.bytes_received >= self.total_bytes
-        {
+        if self.status != Status::Active {
             return None;
         }
-
-        if (1..UNKNOWN_ETA).contains(&self.eta_seconds) {
-            return Some(self.eta_seconds);
-        }
-
-        let seconds = (self.total_bytes - self.bytes_received).div_ceil(self.speed_bps);
-        (seconds != UNKNOWN_ETA).then_some(seconds)
+        transfer_eta_seconds(
+            self.total_bytes,
+            self.bytes_received,
+            self.speed_bps,
+            self.eta_seconds,
+        )
     }
 
     /// `filename_for_row()`: the last path component, falling back to the URL

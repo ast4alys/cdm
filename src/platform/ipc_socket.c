@@ -1118,7 +1118,6 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
 typedef struct {
   IpcConnection client_fd;
   uint32_t offer_id, offer_version, media_kind;
-  bool probe_filename;
   char url[IPC_MAX_URL_LEN];
   RequestOptions context;
 } MediaInfoJob;
@@ -1276,24 +1275,6 @@ static void media_info_dash(cJSON *root, const DashManifest *manifest) {
 static int media_info_worker(void *argument) {
   MediaInfoJob *job = argument;
   unsigned char *buffer = NULL;
-  if (job->probe_filename) {
-    const RequestOptions *options = &job->context;
-    RequestContext context = {
-        .cookie = options->cookie,
-        .referrer = options->referrer,
-        .user_agent = options->user_agent[0] ? options->user_agent : NULL,
-        .extra_headers = options->extra_headers,
-        .sensitive = options->browser_context,
-    };
-    FileInfo info;
-    char filename[512];
-    cJSON *root = media_info_envelope(job->offer_id, job->offer_version, "automatic");
-    if (root && curl_client_head(job->url, &context, &info) == 0 &&
-        path_filename_from_disposition(info.content_disposition, filename, sizeof(filename)))
-      cJSON_AddStringToObject(root, "filename", filename);
-    media_info_json_reply(job->client_fd, root);
-    goto finished;
-  }
   buffer = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
   if (!buffer) {
     media_info_simple(job->client_fd, job->offer_id, job->offer_version,
@@ -1383,8 +1364,7 @@ static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
     media_info_simple(client_fd, offer_id, 0, "error", "Offer not found");
     return;
   }
-  bool probe_filename = slot->offer.state == IPC_BROWSER_WAITING && browser_http_file_offer(slot);
-  if (slot->offer_version < 3 && !probe_filename) {
+  if (slot->offer_version < 3) {
     media_info_simple(client_fd, offer_id, slot->offer_version, "automatic", NULL);
     return;
   }
@@ -1397,11 +1377,8 @@ static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
   job->offer_id = offer_id;
   job->offer_version = slot->offer_version;
   job->media_kind = slot->media_kind;
-  job->probe_filename = probe_filename;
   snprintf(job->url, sizeof(job->url), "%s", slot->offer.url);
   job->context = slot->context;
-  if (probe_filename && !job->context.referrer[0])
-    strcpy(job->context.referrer, slot->offer.referrer);
   job->client_fd = retain_connection(client_fd);
   if (!ipc_connection_valid(job->client_fd)) {
     browser_clear(job, sizeof(*job));
@@ -3469,6 +3446,7 @@ static void browser_broadcast_offer(const IpcBrowserOffer *offer) {
 
 void ipc_broadcast_status(uint32_t download_id, const char *status,
                           float progress) {
+  call_once(&g_client_mutex_once, initialize_client_mutex);
   const char *text = status ? status : "";
   size_t status_len = strlen(text);
   size_t payload_len =

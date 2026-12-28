@@ -410,10 +410,12 @@ static bool parse_offer(const cJSON *root, IpcBrowserOffer *offer,
     return false;
   memset(offer, 0, sizeof(*offer));
   memset(context, 0, sizeof(*context));
+  const char *name_key = cJSON_GetObjectItemCaseSensitive(root, "suggested_filename")
+                             ? "suggested_filename" : "filename";
   if (!copy_field(root, "request_id", offer->request_id,
                   sizeof(offer->request_id), true) ||
       !copy_field(root, "url", offer->url, sizeof(offer->url), true) ||
-      !copy_field(root, "filename", offer->filename,
+      !copy_field(root, name_key, offer->filename,
                   sizeof(offer->filename), false) ||
       !copy_field(root, "mime", offer->mime, sizeof(offer->mime), false) ||
       !copy_field(root, "referrer", offer->referrer,
@@ -543,6 +545,7 @@ static char *context_offer_json(const IpcBrowserOffer *offer,
             cJSON_AddStringToObject(root, "accept", context->accept) &&
             cJSON_AddStringToObject(root, "authorization",
                                     context->authorization);
+
   if (media_kind) {
     const char *kind = media_kind == IPC_BROWSER_MEDIA_HLS ? "hls" :
                        media_kind == IPC_BROWSER_MEDIA_DASH ? "dash" : "video";
@@ -969,7 +972,7 @@ static bool handle_message_impl(const char *json) {
       (media_kind == IPC_BROWSER_MEDIA_HLS ||
        media_kind == IPC_BROWSER_MEDIA_DASH);
   IpcBrowserOffer registered = {0};
-  int result = use_json ? forward_context_offer(daemon,
+  int result = use_json && daemon_version >= 8 ? forward_context_offer(daemon,
       has_youtube_session ? MSG_BROWSER_OFFER_YOUTUBE_V2 :
       youtube_itag ? MSG_BROWSER_OFFER_YOUTUBE_V1 :
       media_v3 ? MSG_BROWSER_OFFER_MEDIA_V3 : MSG_BROWSER_OFFER_V2,

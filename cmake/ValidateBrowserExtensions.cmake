@@ -1,7 +1,7 @@
 set(shared "${ROOT}/browser/shared")
 foreach(asset IN ITEMS background.js filters.js media_manifest.js
                        options.html options.js popup.css popup.html popup.js
-                       youtube_probe.js youtube_sabr_capture.js)
+                       session_sharing.js youtube_probe.js youtube_sabr_capture.js)
     if(NOT EXISTS "${shared}/${asset}" OR IS_DIRECTORY "${shared}/${asset}")
         message(FATAL_ERROR "Missing shared browser asset: ${shared}/${asset}")
     endif()
@@ -37,7 +37,8 @@ foreach(browser IN ITEMS chromium firefox)
             message(FATAL_ERROR "Missing browser service worker: ${dir}/service_worker.js")
         endif()
     else()
-        set(scripts filters.js youtube_probe.js youtube_sabr_capture.js media_manifest.js background.js)
+        set(scripts filters.js youtube_probe.js youtube_sabr_capture.js media_manifest.js
+                    session_sharing.js background.js)
         string(JSON count ERROR_VARIABLE error LENGTH "${manifest}" background scripts)
         list(LENGTH scripts expected_count)
         if(error OR NOT count EQUAL expected_count)

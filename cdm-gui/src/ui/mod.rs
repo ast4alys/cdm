@@ -61,12 +61,10 @@ pub fn run() {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
-                    // Native decorations keep drag/resize behavior platform
-                    // correct; only the title and the layout minimum are ours.
-                    titlebar: Some(gpui_kit::TitlebarOptions {
-                        title: Some("CDM".into()),
-                        ..Default::default()
-                    }),
+                    // GPUI falls back to client decorations when the Wayland
+                    // compositor does not provide a server-side frame.
+                    titlebar: Some(crate::platform::main_window_titlebar()),
+                    window_decorations: Some(gpui_kit::WindowDecorations::Server),
                     window_min_size: Some(minimum_size),
                     ..Default::default()
                 },
@@ -113,6 +111,7 @@ pub(crate) fn add_root_window(
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(crate::platform::main_window_titlebar()),
                 ..Default::default()
             },
             cx,
@@ -130,6 +129,40 @@ pub(crate) fn add_root_window(
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn window_regression_title_bar_follows_negotiated_decorations(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Decorations, Tiling};
+
+        let (_, cx) = add_root_window(cx);
+        let handle = cx.windows()[0];
+        cx.simulate_window_decorations_change(handle, Decorations::Server);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("title-bar").is_none());
+        });
+        cx.simulate_window_decorations_change(
+            handle,
+            Decorations::Client {
+                tiling: Tiling::default(),
+            },
+        );
+        cx.simulate_window_resize(handle, size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)));
+        let title = cx.update(|window, cx| {
+            window.render_frame(cx);
+            for id in ["title-bar", "minimize", "maximize", "close"] {
+                assert!(window.find(id).visible());
+            }
+            window.click("navigation", cx);
+            window.find("title-bar").bounds()
+        });
+        assert!(cx.debug_bounds("sidebar").unwrap().top() >= title.bottom());
+        cx.update(|window, cx| window.click("close", cx));
+        assert!(cx.windows().is_empty());
+    }
 
     #[gpui_kit::test]
     fn shell_keeps_actions_reachable_with_a_drawer_at_minimum_width(

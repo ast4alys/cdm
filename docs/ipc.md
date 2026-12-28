@@ -176,11 +176,18 @@ shutdown clears the pending copy. A download can retain context across a pause
 or retry in the same daemon process. SQLite stores only the
 `requires_browser_context` marker for these captured fields. After restart,
 resuming a marked download requires a fresh confirmed offer for the same URL.
-Contextual requests keep captured headers scoped to the offered URL.
+Regular HTTP transfers keep captured headers within the offered origin
+(scheme, host, and port). A cross-origin redirect discards the browser
+context for all following requests in that chain. Completion, cancellation,
+deletion, and terminal errors clear the download's in-memory context.
 
 Type 12 JSON accepts `request_id` (required string, max 127 bytes), `url` (required HTTP(S) string, max 2047), `filename` (optional string, max 511), `mime` (optional string, max 127), `referrer` (optional string, max 2047), and `total_bytes` (optional nonnegative JSON number up to 2^53−1, bytes). The raw `IpcBrowserOffer` reply (`src/platform/ipc_socket.h:28`) has `uint32_t offer_id` (`0` means absent/failure), `uint32_t download_id` (`0` until confirmed), `uint64_t total_bytes` (bytes; `0` unknown), `IpcBrowserOfferState state` (`WAITING=0`, `CONFIRMED=1`, `DISMISSED=2`), and NUL-terminated arrays `request_id[128]`, `url[2048]`, `filename[512]`, `mime[128]`, `referrer[2048]`. Offers are held in 64 in-memory slots for 600 seconds; the same `request_id`/URL retrieves the same offer. Confirming a waiting offer queues once; repeat confirm returns its download ID. Dismiss is idempotent for a dismissed offer (`src/platform/ipc_socket.c:34`, `src/platform/ipc_socket.c:242`, `src/platform/ipc_socket.c:571`).
 
 The socket carries sensitive options and `MSG_GET_DETAILS` can return plaintext cookies and headers. Only connect trusted same-user processes; the protocol has no additional peer authentication or encryption. Raw structs and enum widths must match between client and daemon builds.
+
+The native host accepts `suggested_filename` from the extension and carries it
+in the existing offer filename field. The first transfer response resolves an
+automatic destination and the browser progress event includes its path.
 
 ## Link refresh (v9)
 
@@ -191,7 +198,7 @@ or size/validator changes with existing resume chunks yield REJECTED. Probe or
 persistence failure yields ERROR and leaves the record unchanged. Partial
 resources with changed validators must be re-downloaded. Refresh leaves status,
 chunks, destination, and file contents unchanged; resume remains explicit.
-Captured browser context still cannot follow redirects. The row menu dispatches
+Link refresh probes with browser context stop at redirects. The row menu dispatches
 through the GUI controller worker; stopped browser popups expose the same action.
 Probing is synchronous in the daemon IPC handler and bounded by curl timeouts;
 other IPC commands wait for the probe. Existing messages remain compatible.
