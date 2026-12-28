@@ -182,6 +182,33 @@ fn select_item(path: &Path) -> bool {
     }
 }
 
+/// Resolve the Windows monitor hosting the invoking foreground window, then
+/// fall back to the pointer if Explorer has already released foreground focus.
+pub(super) fn invoking_display_id() -> Option<gpui_kit::DisplayId> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+
+    // GPUI represents a Windows DisplayId with the same HMONITOR handle.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let mut monitor = if foreground.is_null() {
+            std::ptr::null_mut()
+        } else {
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL)
+        };
+        if monitor.is_null() {
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor) != 0 {
+                monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
+            }
+        }
+        (!monitor.is_null()).then(|| gpui_kit::DisplayId::new(monitor as u64))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,32 +302,5 @@ mod tests {
         std::fs::remove_dir(folder).unwrap();
         let output = result.unwrap();
         assert!(output.status.success(), "{output:?}");
-    }
-}
-
-/// Resolve the Windows monitor hosting the invoking foreground window, then
-/// fall back to the pointer if Explorer has already released foreground focus.
-pub(super) fn invoking_display_id() -> Option<gpui_kit::DisplayId> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{
-        MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
-
-    // GPUI represents a Windows DisplayId with the same HMONITOR handle.
-    unsafe {
-        let foreground = GetForegroundWindow();
-        let mut monitor = if foreground.is_null() {
-            std::ptr::null_mut()
-        } else {
-            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL)
-        };
-        if monitor.is_null() {
-            let mut cursor = POINT::default();
-            if GetCursorPos(&mut cursor) != 0 {
-                monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
-            }
-        }
-        (!monitor.is_null()).then(|| gpui_kit::DisplayId::new(monitor as u64))
     }
 }
