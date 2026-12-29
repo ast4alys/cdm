@@ -137,7 +137,7 @@ def test_tray(executable, root, mode, notification_log):
                 until(lambda: read_log().count("Tray fixture: icon added") == expected,
                       f"tray icon was not restored on taskbar recreation {expected - 1}")
             with connect(executable, env) as pipe:
-                assert exchange(pipe, MSG_HELLO, b"", 2) == struct.pack("<H", 21)
+                assert exchange(pipe, MSG_HELLO, b"", 2) == struct.pack("<H", 22)
                 assert pipe.write(struct.pack("<II", 0, MSG_SUBSCRIBE_V2)) == 8
                 url = origin + "/gated.bin"
                 job = add(executable, env, url, downloads)

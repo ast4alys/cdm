@@ -21,6 +21,8 @@ async function verify(directory, globalName, expectedBrowser) {
   let mediaRedirectListener;
   let mediaRequestListener;
   let historyListener;
+  let fragmentListener;
+  let committedListener;
   let youtubeRequestListener;
   let tabUpdatedListener;
   let runtimeListener;
@@ -102,8 +104,18 @@ async function verify(directory, globalName, expectedBrowser) {
       setBadgeBackgroundColor() {},
       setTitle() {}
     },
-    webNavigation: {onHistoryStateUpdated: {addListener(listener) { historyListener = listener; }}},
-    tabs: {onUpdated: {addListener(listener) { tabUpdatedListener = listener; }},
+    webNavigation: {
+      onCommitted: {addListener(listener) { committedListener = listener; }},
+      onReferenceFragmentUpdated: {addListener(listener) { fragmentListener = listener; }},
+      onHistoryStateUpdated: {addListener(listener) { historyListener = listener; }}
+    },
+    tabs: {onUpdated: {addListener(listener) {
+      tabUpdatedListener = (tabId, change) => {
+        listener(tabId, change);
+        if (tabId === 7 && (change.url || change.status === "loading"))
+          committedListener({tabId, frameId: 0, url: change.url || activeTabUrl});
+      };
+    }},
       query() { return Promise.resolve([{id: activeTabId, url: activeTabUrl, title: "Fixture page"}]); }},
     scripting: {
       unregisterContentScripts({ids}) {
@@ -311,6 +323,30 @@ async function verify(directory, globalName, expectedBrowser) {
     assert.equal(canceled.length - cancels, expected ? 1 : 0);
     if (!expected) assert.equal(badges.at(-1), "SKIP");
   }
+  const armedPage = "http://127.0.0.1:8765/#cdm-refresh=refresh-1234567890abcdef-";
+  const link = "http://127.0.0.1:8765/refresh-test.bin?token=fresh";
+  const target = link + "&redirected=1";
+  if (expectedBrowser === "firefox") {
+    fragmentListener({tabId: 73, frameId: 0, url: armedPage});
+    await automatic({tabId: 17}, true);
+    assert.equal(messages.at(-1).request_id, "browser-test-request");
+    const request = {tabId: 73, frameId: 0, requestId: "refresh-click", method: "GET"};
+    mediaRequestListener({...request, url: link});
+    await mediaListener({...request, url: target, statusCode: 200, responseHeaders: []});
+    await automatic({url: link, cookieStoreId: "firefox-container-1"}, true);
+    assert.equal(messages.at(-1).request_id, "browser-test-request");
+    // Firefox does not expose tabId on DownloadItem. Its default store can be
+    // present here even when the matching webRequest omitted the store.
+    await automatic({url: link, cookieStoreId: "firefox-default", referrer: armedPage.split("#")[0]}, true);
+    assert.equal(messages.at(-1).url, target);
+  } else {
+    tabUpdatedListener(73, {url: armedPage});
+    await automatic({tabId: 73}, true);
+  }
+  assert.equal(messages.at(-1).request_id, "refresh-1234567890abcdef-browser-test-request");
+  tabUpdatedListener(73, {url: armedPage});
+  await automatic({tabId: 73}, true);
+  assert.equal(messages.at(-1).request_id, "browser-test-request");
   filterSettings = {minSizeBytes: 128};
   await automatic({totalBytes: 127}, false);
   await automatic({totalBytes: 128}, true);
@@ -887,6 +923,7 @@ async function verifySessionPopup(directory, globalName) {
 
 async function verifyEarlyInterception(directory) {
   let earlyListener, createdListener, nativeListener, actionListener, permissionRemoved, observeHeaders;
+  let updateTab, updateFragment, beforeRequest, receiveHeaders;
   const order = [], offers = [], erased = [], restored = [];
   const session = {}, local = {}, warnings = [], errors = [];
   let globalPermission = false;
@@ -949,8 +986,16 @@ async function verifyEarlyInterception(directory) {
       registerContentScripts() { return Promise.resolve(); },
       unregisterContentScripts() { return Promise.resolve(); },
       executeScript() { return Promise.resolve([]); }},
+    tabs: {onUpdated: {addListener(listener) { updateTab = listener; }}},
+    webNavigation: {
+      onCommitted: {addListener() {}},
+      onReferenceFragmentUpdated: {addListener(listener) { updateFragment = listener; }}
+    },
     webRequest: {
-      onBeforeRequest: {addListener() {}}, onHeadersReceived: {addListener() {}},
+      onBeforeRequest: {addListener(listener, _, options) {
+        if (!options?.includes("requestBody")) beforeRequest = listener;
+      }},
+      onHeadersReceived: {addListener(listener) { receiveHeaders = listener; }},
       onSendHeaders: {addListener(listener) { observeHeaders = listener; }}
     }
   };
@@ -1050,6 +1095,48 @@ async function verifyEarlyInterception(directory) {
   startWorker();
   await createdListener({...pdf, id: 11});
   assert.equal(offers.at(-1).cookie, undefined, "revocation must survive a worker restart");
+
+  const page = "http://127.0.0.1:8765/";
+  const token = "refresh-9961aff83c1d3106-";
+  const capture = {id: 30, url: page + "refresh-test.bin?token=new",
+    state: "in_progress", totalBytes: 128};
+  // The address bar (including a pasted URL) can report the fragment through
+  // tabs.onUpdated even when webNavigation.onCommitted is available.
+  updateTab(73, {url: page + "#cdm-refresh=" + token});
+  await new Promise(setImmediate);
+  startWorker();
+  // The first request wakes the worker before session storage has resolved.
+  const request = {requestId: "refresh-click", url: capture.url, tabId: 73,
+    frameId: 0, method: "GET"};
+  beforeRequest(request);
+  await receiveHeaders({...request, statusCode: 200, responseHeaders: []});
+  const beforeCapture = offers.length;
+  await createdListener(capture);
+  earlyListener({...capture, filename: "refresh-test.bin"}, () => {});
+  assert.equal(offers.length, beforeCapture + 1);
+  assert.equal(offers.at(-1).request_id, token + "early-request");
+  assert.equal(order.filter(step => step === "cancel:30").length, 1);
+
+  // A duplicate navigation notification on wake must not re-arm a used token.
+  await new Promise(setImmediate);
+  startWorker();
+  updateFragment({tabId: 73, frameId: 0, url: page + "#cdm-refresh=" + token});
+  const ordinary = {...capture, id: 31, filename: "refresh-test.bin"};
+  beforeRequest({...request, requestId: "later-click"});
+  await createdListener(ordinary);
+  assert.equal(offers.at(-1).request_id, "early-request");
+
+  // A fragment-only navigation can arm a new token without a page load.
+  const nextToken = "refresh-0123456789abcdef-";
+  updateFragment({tabId: 73, frameId: 0, url: page + "#cdm-refresh=" + nextToken});
+  const nextCapture = {...capture, id: 32, url: capture.url + "er", filename: "refresh-test.bin"};
+  beforeRequest({...request, requestId: "second-refresh", url: nextCapture.url});
+  const beforeEarly = offers.length;
+  earlyListener(nextCapture, () => {});
+  await createdListener(nextCapture);
+  await new Promise(setImmediate);
+  assert.equal(offers.length, beforeEarly + 1);
+  assert.equal(offers.at(-1).request_id, nextToken + "early-request");
 }
 
 async function verifyWithUnavailableWebRequest(directory, globalName) {

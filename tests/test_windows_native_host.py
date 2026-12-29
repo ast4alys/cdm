@@ -79,7 +79,7 @@ def messaging(host, env, root):
         output = threading.Thread(target=read_replies, args=(process.stdout, replies), daemon=True)
         output.start()
         send(process, encode(HELLO))
-        expect(replies, "hello", daemon_version=21)
+        expect(replies, "hello", daemon_version=22)
         yield process, replies
 
         process.stdin.close()
@@ -213,7 +213,7 @@ def main(executable, host, fixture, gui=None):
             if gui:
                 check_expired_offer(executable, host, fixture, gui, env, root)
             with connect(executable, env) as pipe:
-                assert exchange(pipe, 41, b"", 2) == struct.pack("<H", 21)
+                assert exchange(pipe, 41, b"", 2) == struct.pack("<H", 22)
         finally:
             if "Daemon: running" in status(executable, env):
                 command(executable, env, "daemon", "stop")

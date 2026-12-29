@@ -326,7 +326,7 @@ Test(db, version_four_fixture_migrates_to_named_queues) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 19);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 20);
   sqlite3_finalize(statement);
   cr_assert_eq(sqlite3_prepare_v2(reader,
       "SELECT name,extensions,default_dir FROM categories WHERE id=1",
@@ -426,7 +426,7 @@ Test(db, version_five_migrates_and_categories_round_trip) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 19);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 20);
   sqlite3_finalize(statement);
   sqlite3_close(reader);
   db_close();
@@ -461,7 +461,7 @@ Test(db, legacy_schema_migrates_transactionally) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 19);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 20);
   sqlite3_finalize(statement);
 
   cr_assert_eq(sqlite3_prepare_v2(
@@ -600,4 +600,36 @@ Test(db, checkpoints_coalesce_overlapping_and_adjacent_intervals) {
   cr_assert_eq(db_load_intervals(id, 100, 100, &loaded, &count), 0);
   cr_assert_eq(count, 2);
   free(loaded);
+}
+
+Test(db, replace_address_preserves_intervals_and_replaces_session_atomically) {
+  const uint32_t id = 807;
+  const ByteInterval saved[] = {{0, 10}, {90, 100}};
+  RequestOptions options = {.extra_headers = "X-Session: replacement",
+                            .referrer = "https://example.org/source"};
+  cr_assert_eq(db_insert_download(id, "http://localhost/old", "/tmp/refresh", NULL), 0);
+  cr_assert_eq(db_save_intervals(id, saved, 2, NULL), 0);
+  cr_assert_eq(db_update_status(id, "PAUSED"), 0);
+  cr_assert_eq(db_replace_address(id, "http://localhost/new", 100, "\"tag\"", "",
+                                  &options, false), 0);
+  options.browser_context = true;
+  // Already queued. Even a forced refresh must roll back on a state conflict.
+  cr_assert_eq(db_replace_address(id, "http://localhost/other", 200, "", "",
+                                  &options, true), -1);
+  IpcDownloadDetails details = {0};
+  cr_assert_eq(db_get_download_details(id, &details), 0);
+  cr_assert_str_eq(details.extra_headers, options.extra_headers);
+  cr_assert_str_eq(details.referrer, options.referrer);
+  DbChunkRow chunks[2];
+  cr_assert_eq(db_load_chunks(id, chunks, 2), 2);
+  cr_assert_eq(chunks[0].bytes_done, 10);
+  cr_assert_eq(chunks[1].range_start, 90);
+  cr_assert_eq(chunks[1].bytes_done, 10);
+  cr_assert_eq(db_update_status(id, "ERROR"), 0);
+  cr_assert_eq(db_replace_address(id, "http://localhost/other", 200, "", "",
+                                  &options, true), 0);
+  cr_assert_eq(db_load_chunks(id, chunks, 2), 0);
+  cr_assert_eq(db_get_download_details(id, &details), 0);
+  cr_assert_str_eq(details.extra_headers, "");
+  cr_assert_str_eq(details.referrer, "");
 }

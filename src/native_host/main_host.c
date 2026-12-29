@@ -907,7 +907,8 @@ static bool handle_message_impl(const char *json) {
   bool has_selection = context.media_video[0] || context.media_audio[0] ||
                        context.media_subtitle[0];
   bool has_youtube_session = context.youtube_height != 0;
-  bool use_json = has_context || media_kind || youtube_itag;
+  bool refreshing = strncmp(offered.request_id, "refresh-", 8) == 0;
+  bool use_json = refreshing || has_context || media_kind || youtube_itag;
   char *context_json = use_json
       ? context_offer_json(&offered, &context, media_kind,
                            youtube_itag) : NULL;
@@ -936,11 +937,16 @@ static bool handle_message_impl(const char *json) {
     return send_error(offered.request_id, tr("host.error.daemon_start"));
   }
   uint16_t daemon_version = 1;
-  IpcConnection daemon = ipc_client_connect_compatible(1500, &daemon_version);
+  IpcConnection daemon = ipc_client_connect_compatible(refreshing ? 15000 : 1500, &daemon_version);
   if (!ipc_connection_valid(daemon)) {
     clear_json(context_json);
     LOG_WARN("Browser offer could not reach the cdm daemon");
     return send_error(offered.request_id, tr("host.error.daemon_unavailable"));
+  }
+  if (refreshing && daemon_version < 22) {
+    ipc_client_disconnect(daemon);
+    clear_json(context_json);
+    return send_error(offered.request_id, "Update cdm daemon for address recovery");
   }
   if (media_kind && daemon_version < 10) {
     ipc_client_disconnect(daemon);
@@ -993,6 +999,8 @@ static bool handle_message_impl(const char *json) {
   log_context_set("offer", offer_context);
   LOG_DEBUG("Browser offer %u registered", registered.offer_id);
   bool sent = send_registered(&registered);
+  if (sent && registered.state != IPC_BROWSER_WAITING)
+    sent = send_state(&registered, NULL, NULL);
   const char *error = NULL;
   if (launch && sent) {
     char popup_path[4096];

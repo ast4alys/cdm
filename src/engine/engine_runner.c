@@ -549,7 +549,7 @@ static int open_http_resume(Download *d, FileHandle *file, ByteInterval **comple
   if (!d->total_size || d->total_size > INT64_MAX ||
       !http_download_validator(d->etag, d->last_modified,
                                !d->etag[0] && db_http_has_strong_date(d->id))[0])
-    return 0;
+    return d->verified_address ? ENGINE_ADDRESS_EXPIRED : 0;
   char partial[sizeof(d->dest_path)];
   FileIdentity identity;
   int staged = stage_http_output(d, partial, &identity);
@@ -600,7 +600,7 @@ static int open_http_resume(Download *d, FileHandle *file, ByteInterval **comple
   *count = 0;
   file_close(*file);
   *file = INVALID_FILE_HANDLE;
-  return loaded < 0 ? -1 : 0;
+  return loaded < 0 ? -1 : d->verified_address ? -4 : 0;
 }
 
 static int publish_http_output(Download *d) {
@@ -700,7 +700,8 @@ static int engine_run_download_impl(struct Download *d) {
                            ? request->auth_password
                            : NULL,
       .user_agent = request && request->user_agent[0] ? request->user_agent : NULL,
-      .sensitive = request && request->browser_context,
+      .sensitive = request && (request->browser_context ||
+          (d->verified_address && (request->extra_headers[0] || request->referrer[0]))),
   };
 
   FileHandle file = INVALID_FILE_HANDLE;

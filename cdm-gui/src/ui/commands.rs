@@ -101,9 +101,9 @@ pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
     ));
     items.push(command(
         RowCommand::RefreshUrl,
-        "Refresh URL",
+        "Refresh Download Address…",
         IconName::RefreshCw,
-        !active,
+        paused || matches!(row.status, Status::Error | Status::Expired),
     ));
     if row.can_pause() || paused {
         items.push(command(
@@ -350,16 +350,7 @@ impl RootView {
                 self.request_control(row_id, crate::model::TransferControl::Cancel, window, cx)
             }
             RowCommand::Redownload => self.redownload(&row, window, cx),
-            RowCommand::RefreshUrl => {
-                let applied = command_applies(
-                    self.daemon
-                        .as_mut()
-                        .map(|daemon| daemon.refresh_url(row_id)),
-                );
-                if applied {
-                    self.model.downloads.sync_selection();
-                }
-            }
+            RowCommand::RefreshUrl => self.open_address_refresh(row_id, window, cx),
             RowCommand::Details => {
                 self.show_details(row_id, window, cx);
             }
@@ -441,7 +432,7 @@ mod tests {
                 "Open folder",
                 "Re-download",
                 "Show details",
-                "Refresh URL",
+                "Refresh Download Address…",
                 "Remove from list",
                 "Delete file",
             ]

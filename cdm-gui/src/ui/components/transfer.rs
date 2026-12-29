@@ -16,6 +16,7 @@ pub(in crate::ui) fn status_badge(
         Status::Queued => ("Queued", cx.theme().muted_foreground),
         Status::Paused => ("Paused", cx.theme().warning),
         Status::Done => ("Completed", cx.theme().success),
+        Status::Expired => ("Address expired", cx.theme().warning),
         Status::Error => ("Failed", cx.theme().danger),
         Status::Canceled => ("Canceled", cx.theme().muted_foreground),
         Status::Unknown(label) => (label.as_str(), cx.theme().muted_foreground),
@@ -84,6 +85,7 @@ pub(in crate::ui) fn status_icon(status: &Status) -> IconName {
         Status::Queued => IconName::Clock,
         Status::Paused => IconName::Pause,
         Status::Done => IconName::CircleCheck,
+        Status::Expired => IconName::RefreshCw,
         Status::Error => IconName::CircleAlert,
         Status::Canceled | Status::Unknown(_) => IconName::CircleX,
     }

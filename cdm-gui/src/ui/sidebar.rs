@@ -155,7 +155,7 @@ fn status_counts(model: &AppModel) -> [usize; 7] {
             Status::Queued => 2,
             Status::Paused => 3,
             Status::Done => 4,
-            Status::Error => 5,
+            Status::Error | Status::Expired => 5,
             Status::Canceled => 6,
             Status::Unknown(_) => continue,
         };

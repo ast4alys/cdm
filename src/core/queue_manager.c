@@ -3,6 +3,7 @@
 
 #include "queue_manager.h"
 #include "../engine/hls.h"
+#include "../engine/http_download.h"
 #include "../engine/dash.h"
 #include "../engine/media_assets.h"
 #include "../engine/media_publication.h"
@@ -13,6 +14,7 @@
 #include "../platform/paths.h"
 #include "../utils/log.h"
 #include "../utils/path.h"
+#include "../utils/url.h"
 
 #include <errno.h>
 #ifndef CDM_WINDOWS_LIFECYCLE
@@ -200,6 +202,16 @@ static void ensure_mutex(void) { call_once(&g_mutex_once, initialize_mutex); }
 
 /* Lifecycle */
 
+static void remember_source_page(Download *download, const RequestOptions *options) {
+  if (!options || !options->referrer[0]) return;
+  char page[sizeof(download->source_page)];
+  if (!url_normalize(options->referrer, page, sizeof(page))) return;
+  char *authority = strstr(page, "://") + 3;
+  if (memchr(authority, '@', strcspn(authority, "/?#"))) return;
+  if (options->browser_context) page[strcspn(page, "?#")] = 0;
+  strcpy(download->source_page, page);
+}
+
 static uint32_t add_download(const char *url, const char *dest_path,
                              const RequestOptions *opts, bool auto_filename) {
   ensure_mutex();
@@ -229,6 +241,7 @@ static uint32_t add_download(const char *url, const char *dest_path,
     d->browser_expected_size = opts->browser_expected_size;
   }
   d->requires_browser_context = opts && opts->browser_context;
+  remember_source_page(d, opts);
 
   if (request_options_present(opts) || d->requires_browser_context) {
     d->request = malloc(sizeof(*d->request));
@@ -682,6 +695,7 @@ bool queue_manager_get_runtime_snapshot(uint32_t id,
   dm_mutex_lock(&g_mutex);
   for (Download *cur = g_head; cur != NULL; cur = cur->next) {
     if (cur->id == id) {
+      out->address_expired = cur->status == DOWNLOAD_ERROR && !strcmp(cur->last_error, DOWNLOAD_ADDRESS_EXPIRED_ERROR);
       out->media_kind = cur->media_kind;
       out->finishing = atomic_load(&cur->finishing);
       out->status = cur->status;
@@ -1008,5 +1022,125 @@ clear:
   curl_head_cache_release(cache);
   /* The snapshot may contain browser cookies or authentication credentials. */
   for (size_t i = 0; i < sizeof(options); i++) secret[i] = 0;
+  return result;
+}
+
+static bool address_refreshable(const Download *d) {
+  return d && !d->worker_owned && !d->strict_stream && !d->site_grab && !d->site_format_id[0] &&
+      (d->media_kind == DOWNLOAD_MEDIA_NONE || d->media_kind == DOWNLOAD_MEDIA_VIDEO) &&
+      d->http_output != HTTP_OUTPUT_READY &&
+      (d->status == DOWNLOAD_PAUSED || d->status == DOWNLOAD_ERROR);
+}
+
+bool queue_manager_refresh_source(uint32_t id, char source[2049]) {
+  ensure_mutex();
+  dm_mutex_lock(&g_mutex);
+  Download *d = g_head;
+  while (d && d->id != id) d = d->next;
+  bool ok = address_refreshable(d);
+  if (ok) {
+    if (d->source_page[0])
+      snprintf(source, 2049, "%s", d->source_page);
+    else {
+      snprintf(source, 2049, "%s", d->url);
+      char *authority = strstr(source, "://");
+      if (!authority) ok = false;
+      else {
+        authority += 3;
+        authority[strcspn(authority, "/?#")] = 0;
+        ok = !strchr(authority, '@');
+        strcat(source, "/");
+      }
+    }
+  }
+  dm_mutex_unlock(&g_mutex);
+  char normalized[2049];
+  return ok && url_normalize(source, normalized, sizeof(normalized));
+}
+
+int queue_manager_replace_address(uint32_t id, const char *url,
+                                  const RequestOptions *session, bool force) {
+  char normalized[2048];
+  if (strlen(url) >= sizeof(normalized) || !url_normalize(url, normalized, sizeof(normalized)))
+    return IPC_RESULT_REJECTED;
+  ensure_mutex();
+  dm_mutex_lock(&g_mutex);
+  Download *d = g_head;
+  while (d && d->id != id) d = d->next;
+  bool eligible = address_refreshable(d);
+  dm_mutex_unlock(&g_mutex);
+  if (!eligible)
+    return IPC_RESULT_REJECTED;
+
+  RequestContext ctx = {.cookie = session->cookie, .referrer = session->referrer,
+      .extra_headers = session->extra_headers, .probe_range = true,
+      .sensitive = session->browser_context || session->extra_headers[0] || session->cookie[0] || session->referrer[0],
+      .user_agent = session->user_agent[0] ? session->user_agent : NULL};
+  FileInfo info;
+  if (curl_client_head(url, &ctx, &info) != 0 || info.html_response ||
+      !url_normalize(info.effective_url, normalized, sizeof(normalized)))
+    return IPC_RESULT_ERROR;
+  int result = IPC_RESULT_REJECTED;
+  dm_mutex_lock(&g_mutex);
+  d = g_head;
+  while (d && d->id != id) d = d->next;
+  if (address_refreshable(d)) {
+    bool partial = d->chunk_count || atomic_load(&d->bytes_downloaded);
+    bool same_date = !d->etag[0] && info.strong_last_modified && db_http_has_strong_date(id) &&
+        !strcmp(d->last_modified, info.last_modified);
+    bool same = d->total_size == info.total_size && info.total_size &&
+        info.supports_ranges && (same_date ||
+        (http_download_validator(d->etag, "", false)[0] && !strcmp(d->etag, info.etag)));
+    bool mismatch = (partial && !same) ||
+        (d->total_size && d->total_size != info.total_size) ||
+        (d->etag[0] && strcmp(d->etag, info.etag));
+    if (mismatch && !force) {
+      result = IPC_REFRESH_MISMATCH;
+    } else {
+      RequestOptions *replacement = malloc(sizeof(*replacement));
+      result = IPC_RESULT_ERROR;
+      if (replacement) {
+        *replacement = *session;
+        IpcDownloadDetails saved = {0};
+        if (db_get_download_details(id, &saved) != 0) {
+          free(replacement);
+          dm_mutex_unlock(&g_mutex);
+          return IPC_RESULT_ERROR;
+        }
+        strcpy(replacement->expected_sha256, saved.expected_sha256);
+        replacement->speed_limit_bps = saved.speed_limit_bps;
+        if (db_replace_address(id, info.effective_url, info.total_size, info.etag,
+                               info.last_modified, replacement, mismatch) == 0) {
+          clear_browser_request(d);
+          free(d->request);
+          d->request = replacement;
+          remember_source_page(d, replacement);
+          d->verified_address = true;
+          d->requires_browser_context = replacement->browser_context;
+          d->browser_expected_size = 0;
+          strcpy(d->url, info.effective_url);
+          strcpy(d->etag, info.etag);
+          strcpy(d->last_modified, info.last_modified);
+          d->total_size = info.total_size;
+          if (mismatch) {
+            d->progress = 0;
+            d->chunk_count = 0;
+            atomic_store(&d->bytes_downloaded, 0);
+          }
+          d->last_error[0] = 0;
+          d->schedule_paused = false;
+          atomic_store(&d->pause_requested, false);
+          atomic_store(&d->cancel_requested, false);
+          d->retry_count = 0;
+          d->next_retry_at = 0;
+          d->status = DOWNLOAD_QUEUED;
+          result = IPC_RESULT_OK;
+        } else {
+          free(replacement);
+        }
+      }
+    }
+  }
+  dm_mutex_unlock(&g_mutex);
   return result;
 }

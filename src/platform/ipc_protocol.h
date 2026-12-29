@@ -86,9 +86,12 @@ typedef enum {
   MSG_BROWSER_OFFER_MEDIA_V3 = 80, // JSON offer with optional media selection
   MSG_BROWSER_CONFIRM_MEDIA_V1 = 81, // JSON destination/selection -> IpcAddResponse
   MSG_BROWSER_CONFIRM_AUTO_V1 = 82, // v2 confirmation layout, resolve HTTP filename
+  MSG_REPLACE_ADDRESS_V1 = 83, // JSON -> byte result, 4 = mismatch
+  MSG_REFRESH_WAIT_V1 = 84, // JSON -> length-prefixed JSON
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 21
+#define IPC_PROTOCOL_VERSION 22
+#define IPC_REFRESH_MISMATCH 4 // replacement requires explicit restart
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u
 #define IPC_BROWSER_HAS_REFERER 4u

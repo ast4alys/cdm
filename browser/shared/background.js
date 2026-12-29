@@ -587,9 +587,71 @@ function describeMedia(media, url, headers, cover) {
   };
 }
 
+// A desktop-armed tab carries a short-lived correlation token in its fragment.
+const refreshTabs = new Map();
+const REFRESH_WINDOW_MS = 120000;
+let restoringRefreshTabs = !!extensionSessionStorage;
+let refreshWrite = Promise.resolve();
+const refreshReady = (async () => {
+  try {
+    const stored = await extensionSessionStorage?.get("refreshTabs");
+    for (const [tabId, wait] of stored?.refreshTabs || []) {
+      if (wait.until > Date.now()) refreshTabs.set(tabId, wait);
+    }
+  } catch (_) { /* Navigation can still arm recovery in this worker. */ }
+  finally { restoringRefreshTabs = false; }
+})();
+
+function saveRefreshTabs() {
+  if (!extensionSessionStorage) return;
+  for (const [tabId, wait] of refreshTabs) {
+    if (wait.until <= Date.now()) refreshTabs.delete(tabId);
+  }
+  const snapshot = [...refreshTabs].map(([tabId, wait]) => [tabId, {...wait}]);
+  refreshWrite = refreshWrite.then(() => extensionSessionStorage.set({refreshTabs: snapshot}))
+    .catch(() => {});
+}
+
+function trackRefreshPage(details) {
+  if (details.frameId !== 0) return;
+  if (restoringRefreshTabs) {
+    void refreshReady.then(() => trackRefreshPage(details));
+    return;
+  }
+  const {tabId, url} = details;
+  const fragment = originFor(url) ? new URL(url).hash.slice(1) : "";
+  const prefix = /(?:^|&)cdm-refresh=(refresh-[a-f0-9]{16}-)(?:&|$)/.exec(fragment)?.[1];
+  if (prefix && prefix !== refreshTabs.get(tabId)?.prefix) {
+    refreshTabs.set(tabId, {prefix, until: Date.now() + REFRESH_WINDOW_MS, used: false});
+    saveRefreshTabs();
+  } else if (!prefix && refreshTabs.delete(tabId)) {
+    saveRefreshTabs();
+  }
+}
+
+function observingRefreshRequests() {
+  return restoringRefreshTabs || [...refreshTabs.values()].some(
+    wait => !wait.used && wait.until > Date.now());
+}
+
+function refreshPrefix(tabId) {
+  const wait = refreshTabs.get(tabId);
+  return wait && !wait.used && wait.until > Date.now() ? wait.prefix : "";
+}
+
 async function offerDownload(item, url, options = {}) {
   const {automatic = false, media = null, selection = null, record = null, current} = options;
-  const id = requestId();
+  if (!media) await refreshReady;
+  const observed = observedDownloadResponse(item, url);
+  const directTab = Number.isInteger(item.tabId) && item.tabId >= 0;
+  const tabId = directTab ? item.tabId : observed?.tabId;
+  const prefix = !media && !item.incognito && (directTab || !observed?.ambiguous)
+    ? refreshPrefix(tabId) : "";
+  if (prefix) {
+    refreshTabs.get(tabId).used = true;
+    saveRefreshTabs();
+  }
+  const id = prefix + requestId();
   const response = record ? null : observedDownloadResponse(item, url);
   const observedName = response?.filename;
   const entry = record || {itemId: null, url,
@@ -673,13 +735,21 @@ async function offerDownload(item, url, options = {}) {
 // redirect observed in this browser store and read cookies for the target URL.
 function downloadTarget(item) {
   if (item.finalUrl || item.incognito) return item.finalUrl || item.url || "";
+  const response = observedDownloadResponse(item, item.url || "");
+  if (response && !response.ambiguous && refreshPrefix(response.tabId))
+    return response.finalUrl;
   const key = JSON.stringify([item.cookieStoreId || "", item.url]);
   const redirect = driveRedirects.get(key);
   return redirect && Date.now() - redirect.at < HEADER_WINDOW_MS ? redirect.url : item.url || "";
 }
 
+function downloadResponseKey(store, url) {
+  // Firefox can omit the default store in webRequest, but include it in DownloadItem.
+  return JSON.stringify([store === "firefox-default" ? "" : store || "", url.split("#")[0]]);
+}
+
 function observedDownloadResponse(item, url) {
-  const response = !item.incognito && responseFilenames.get(JSON.stringify([item.cookieStoreId || "", url.split("#")[0]]));
+  const response = !item.incognito && responseFilenames.get(downloadResponseKey(item.cookieStoreId, url));
   return response && Date.now() - response.at < HEADER_WINDOW_MS ? response : null;
 }
 
@@ -761,6 +831,7 @@ if (CDM_BROWSER === "chromium" && cdmApi.downloads.onDeterminingFilename) {
 // browser versions/situations where onDeterminingFilename was not dispatched.
 cdmApi.downloads.onCreated.addListener(async item => {
   if (interceptedItems.has(item.id)) return;
+  await refreshReady;
   // Chromium may announce creation before it has decided the filename.
   // Leave this item to the filename listener so cancellation preserves its name.
   if (CDM_BROWSER === "chromium" && cdmApi.downloads.onDeterminingFilename &&
@@ -800,7 +871,7 @@ cdmApi.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!tab?.incognito && !sessionSharing &&
       await CdmSessionSharing.request(cdmApi).catch(() => false))
     await refreshSessionSharing();
-  await offerDownload({referrer: info.pageUrl || "", incognito: !!tab?.incognito}, url);
+  await offerDownload({referrer: info.pageUrl || "", tabId: tab?.id, incognito: !!tab?.incognito}, url);
 });
 
 function pruneMedia() {
@@ -1150,7 +1221,12 @@ function beginMediaRequest(details) {
   const frame = mediaFrame(details.tabId, details.frameId);
   if (frame.documentId && details.documentId && frame.documentId !== details.documentId) return;
   if (mediaRequests.size >= 2048) mediaRequests.delete(mediaRequests.keys().next().value);
-  mediaRequests.set(details.requestId, {tabId: details.tabId, frameId: details.frameId, frame});
+  mediaRequests.set(details.requestId, {
+    tabId: details.tabId, frameId: details.frameId, frame, initialUrl: details.url
+  });
+  // A download may be announced before the asynchronous response observer.
+  if (details.method === "GET" && originFor(details.url) && observingRefreshRequests())
+    rememberDownloadResponse(details, details.url, "", 0);
 }
 
 function endMediaRequest(details) {
@@ -1227,22 +1303,35 @@ async function captureMedia(details) {
   }
 }
 
+function rememberDownloadResponse(details, url, filename, totalBytes) {
+  const key = downloadResponseKey(details.cookieStoreId, url);
+  const previous = responseFilenames.get(key);
+  const recent = previous && Date.now() - previous.at < HEADER_WINDOW_MS;
+  const ambiguous = recent && (previous.ambiguous || previous.tabId !== details.tabId);
+  responseFilenames.set(key, {filename, totalBytes, tabId: details.tabId, finalUrl: details.url,
+    ambiguous, at: Date.now()});
+  if (responseFilenames.size > 128)
+    responseFilenames.delete(responseFilenames.keys().next().value);
+}
+
 function observeMediaHeaders(details) {
   if (!details.incognito && details.method === "GET" &&
       [200, 206].includes(details.statusCode) && originFor(details.url) &&
       safeValue(details.url, 2047)) {
     const filename = CdmMediaManifest.contentDispositionFilename(details.responseHeaders);
-    const key = JSON.stringify([details.cookieStoreId || "", details.url.split("#")[0]]);
-    responseFilenames.delete(key);
-    if (filename) {
+    if (filename || observingRefreshRequests()) {
       // A partial response's Content-Length counts only that range.
       const length = details.statusCode === 200 && details.responseHeaders.find(
         header => header.name.toLowerCase() === "content-length")?.value;
       const bytes = Number(length);
       const totalBytes = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0;
-      responseFilenames.set(key, {filename, totalBytes, at: Date.now()});
-      if (responseFilenames.size > 128)
-        responseFilenames.delete(responseFilenames.keys().next().value);
+      rememberDownloadResponse(details, details.url, filename, totalBytes);
+      const initial = mediaRequests.get(details.requestId)?.initialUrl;
+      if (initial && initial !== details.url &&
+          (restoringRefreshTabs || refreshPrefix(details.tabId)))
+        rememberDownloadResponse(details, initial, filename, totalBytes);
+    } else {
+      responseFilenames.delete(downloadResponseKey(details.cookieStoreId, details.url));
     }
   }
   return captureMedia(details).catch(() => {});
@@ -1675,6 +1764,7 @@ function clearMediaFrame(tabId, frameId) {
 }
 
 function navigateMediaFrame(details) {
+  trackRefreshPage(details);
   clearMediaFrame(details.tabId, details.frameId === 0 ? undefined : details.frameId);
   Object.assign(mediaFrame(details.tabId, details.frameId),
     {documentId: details.documentId, url: details.url});
@@ -1683,8 +1773,15 @@ function navigateMediaFrame(details) {
 cdmApi.webNavigation?.onCommitted?.addListener(navigateMediaFrame);
 cdmApi.webNavigation?.onHistoryStateUpdated?.addListener(navigateMediaFrame);
 cdmApi.webNavigation?.onReferenceFragmentUpdated?.addListener(navigateMediaFrame);
-cdmApi.tabs?.onRemoved?.addListener(tabId => clearMediaFrame(tabId));
+cdmApi.tabs?.onRemoved?.addListener(tabId => {
+  void refreshReady.then(() => {
+    if (refreshTabs.delete(tabId)) saveRefreshTabs();
+  });
+  clearMediaFrame(tabId);
+});
 cdmApi.tabs?.onUpdated?.addListener((tabId, change) => {
+  if (change.url)
+    trackRefreshPage({tabId, frameId: 0, url: change.url});
   if (!cdmApi.webNavigation?.onCommitted && (change.url || change.status === "loading"))
     clearMediaFrame(tabId);
 });

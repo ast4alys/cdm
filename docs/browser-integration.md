@@ -34,6 +34,21 @@ browser offer windows. See the
 [browser context IPC contract](ipc.md#browser-context-extension-protocol-v8)
 for field validation and ownership.
 
+For a paused or failed HTTP download, choose **Refresh Download Address…**
+and select **Refresh via Browser**. CDM opens the source page, or the download
+origin when the source page is unavailable. Trigger the download in that tab
+within two minutes. CDM checks the replacement before attaching it to the same
+download ID. Use **Cancel** to end the wait. Capture uses the extension's
+existing download and session-sharing settings. Captured Referer values stay
+in memory, so after daemon restart CDM falls back to the download origin
+when it has no saved source page.
+
+You can also paste a replacement URL and request headers, or run
+`cdm refresh ID URL --header 'Name: value'`. CDM resumes saved ranges when the
+server confirms the expected size and a strong validator. If verification finds
+a different representation, the dialog offers **Restart Download from Scratch**.
+The CLI equivalent is `--force`.
+
 The extension prefers the response's Content-Disposition filename, then the
 browser's suggested filename. A generic URL basename appears as **Resolving
 filename…**. When automatic naming is active, the daemon checks the first

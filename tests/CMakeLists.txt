@@ -142,6 +142,10 @@ if(UNIX AND NOT WIN32)
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_http_overlap.py
                          $<TARGET_FILE:cdm>)
         set_tests_properties(test_http_overlap PROPERTIES TIMEOUT 30)
+        add_test(NAME test_http_refresh
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_http_segmented.py
+                         $<TARGET_FILE:cdm> refresh)
         add_test(NAME test_http_segmented
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_http_segmented.py

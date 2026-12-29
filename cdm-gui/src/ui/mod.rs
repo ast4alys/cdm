@@ -8,6 +8,7 @@ mod dialogs;
 mod forms;
 mod menu;
 mod offer;
+mod refresh;
 mod root;
 mod settings;
 mod sidebar;

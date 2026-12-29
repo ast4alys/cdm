@@ -32,6 +32,10 @@ typedef struct {
   uint64_t range_total;
   bool has_range_total;
   bool body_aborted;
+  bool non_identity;
+  unsigned range_headers;
+  unsigned etag_headers;
+  char date[128];
 } ProbeState;
 
 static void copy_header_value(char *out, size_t capacity, const char *data,
@@ -82,6 +86,9 @@ static size_t probe_header_callback(void *data, size_t size, size_t nmemb,
   if (total >= 5 && strncasecmp(data, "HTTP/", 5) == 0) {
     memset(state->info, 0, sizeof(*state->info));
     state->has_range_total = false;
+    state->date[0] = 0;
+    state->non_identity = false;
+    state->range_headers = state->etag_headers = 0;
   }
   if (total >= 19 &&
       strncasecmp((char *)data, "Accept-Ranges: bytes", 19) == 0) {
@@ -92,8 +99,18 @@ static size_t probe_header_callback(void *data, size_t size, size_t nmemb,
                       sizeof(state->info->content_disposition), data, total,
                       20);
   }
+  if (total > 5 && strncasecmp(data, "Date:", 5) == 0)
+    copy_header_value(state->date, sizeof(state->date), data, total, 5);
   curl_client_read_validators(state->info, data, total);
+  if (total > 5 && strncasecmp(data, "ETag:", 5) == 0 && ++state->etag_headers > 1)
+    state->info->etag[0] = 0;
+  if (total > 17 && strncasecmp(data, "Content-Encoding:", 17) == 0) {
+    char encoding[32];
+    copy_header_value(encoding, sizeof(encoding), data, total, 17);
+    state->non_identity |= strcasecmp(encoding, "identity") != 0;
+  }
   if (total > 14 && strncasecmp(data, "Content-Range:", 14) == 0) {
+    state->range_headers++;
     char value[96];
     size_t n = total - 14;
     if (n >= sizeof(value))
@@ -364,6 +381,15 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
   }
 
   curl_easy_setopt(curl, CURLOPT_URL, url);
+  if (ctx && ctx->probe_range) {
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+  }
   curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
   /* Captured context belongs to the offered final URL, not redirect targets. */
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, ctx && ctx->sensitive ? 0L : 1L);
@@ -372,7 +398,7 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &state);
   curl_easy_setopt(curl, CURLOPT_USERAGENT,
                    ctx && ctx->user_agent ? ctx->user_agent : config.user_agent);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)config.transfer_timeout_sec);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, ctx && ctx->probe_range ? 10L : (long)config.transfer_timeout_sec);
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,
                    (long)config.connect_timeout_sec);
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
@@ -400,7 +426,7 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
   /* Serialize HEAD decisions within a download; range probes can run in parallel. */
   if (cache)
     dm_mutex_lock(&cache->mutex);
-  if (!host || !head_rejected(cache, host)) {
+  if (!(ctx && ctx->probe_range) && (!host || !head_rejected(cache, host))) {
     HeadConnection connection = {.curl = curl, .cache = cache};
     if (cache && !strict) {
       curl_easy_setopt(curl, CURLOPT_PREREQDATA, &connection);
@@ -453,7 +479,8 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
                (res == CURLE_WRITE_ERROR && state.body_aborted)) &&
               (http_status == 206 || http_status == 200);
     if (success && http_status == 206) {
-      success = state.has_range_total;
+      success = state.has_range_total && (!(ctx && ctx->probe_range) ||
+          (state.range_headers == 1 && !state.non_identity));
       if (success) {
         out->total_size = state.range_total;
         out->supports_ranges = true;
@@ -471,6 +498,13 @@ int curl_client_head_interruptible(const char *url, const RequestContext *ctx,
   }
 
   if (success) {
+    time_t modified = curl_getdate(out->last_modified, NULL);
+    time_t date = curl_getdate(state.date, NULL);
+    out->strong_last_modified = !state.etag_headers && modified >= 0 && date >= 0 &&
+        difftime(date, modified) >= 60;
+    char *type = NULL;
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &type);
+    out->html_response = type && strncasecmp(type, "text/html", 9) == 0;
     char *effective = NULL;
     if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective) != CURLE_OK ||
         !effective || strlen(effective) >= sizeof(out->effective_url))

@@ -142,9 +142,11 @@ static int download_thread_fn(void *arg) {
   }
 
   if (rc == -3 || rc == -4 || rc == -5 || rc == -6 || rc == -8 || rc == -9 ||
-      rc == -10 || rc == ENGINE_PROXY_AUTH_REQUIRED) {
+      rc == -10 || rc == ENGINE_ADDRESS_EXPIRED || rc == ENGINE_PROXY_AUTH_REQUIRED) {
     dl->retry_count = 0;
     dl->next_retry_at = 0;
+    if (rc == ENGINE_ADDRESS_EXPIRED)
+      queue_manager_set_site_error(dl->id, DOWNLOAD_ADDRESS_EXPIRED_ERROR);
     if (rc == ENGINE_PROXY_AUTH_REQUIRED)
       queue_manager_set_site_error(
           dl->id, "Proxy authentication required (HTTP 407). Check the proxy settings and credentials.");
@@ -163,13 +165,14 @@ static int download_thread_fn(void *arg) {
     }
     queue_manager_update_status(dl->id, DOWNLOAD_ERROR);
     db_update_status(dl->id, "ERROR");
-    ipc_broadcast_status(dl->id, rc == -10 ? "Manifest unavailable" :
+    ipc_broadcast_status(dl->id, rc == ENGINE_ADDRESS_EXPIRED ? "Address expired" : rc == -10 ? "Manifest unavailable" :
                           rc == -9 ? "Unsupported media" :
                           rc == -8 ? "Unsupported site download" :
                           rc == -6 ? "Blocked by scanner" :
                           rc == -5 ? "Fresh browser session required" : "Error",
                           dl->progress);
     LOG_WARN("Download %u failed — %s, not retrying: %s", dl->id,
+             rc == ENGINE_ADDRESS_EXPIRED ? "address expired" :
              rc == ENGINE_PROXY_AUTH_REQUIRED ? "proxy authentication required" :
              rc == -10 ? "manifest unavailable" :
              rc == -9 ? "unsupported media manifest" :

@@ -40,10 +40,12 @@ def main() -> int:
         )
         return 1
 
-    assert c_version == 21, f"Update the protocol 21 fixtures for v{c_version}"
-    assert struct.pack("<H", c_version) == b"\x15\x00"
+    assert c_version == 22, f"Update the protocol 22 fixtures for v{c_version}"
+    assert struct.pack("<H", c_version) == b"\x16\x00"
     assert re.search(r"typedef struct\s*\{\s*uint32_t length;\s*MsgType type;\s*\} MsgHeader;", header)
     for c_name, rust_name, wire in (
+        ("MSG_REPLACE_ADDRESS_V1", "ReplaceAddressV1", b"\0\0\0\0\x53\0\0\0"),
+        ("MSG_REFRESH_WAIT_V1", "RefreshWaitV1", b"\0\0\0\0\x54\0\0\0"),
         ("MSG_HELLO", "Hello", b"\0\0\0\0\x29\0\0\0"),
         ("MSG_SUBSCRIBE_V2", "SubscribeV2", b"\0\0\0\0\x22\0\0\0"),
         ("MSG_BROWSER_CONFIRM_MEDIA_V1", "BrowserConfirmMediaV1", b"\0\0\0\0\x51\0\0\0"),

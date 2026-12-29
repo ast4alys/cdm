@@ -129,6 +129,8 @@ int db_get_posix_output(uint32_t id, FileIdentity *identity);
 #endif
 int db_update_total_size(uint32_t id, uint64_t total_size);
 /* One SQL statement; failure leaves all metadata unchanged. */
+int db_replace_address(uint32_t id, const char *url, uint64_t size, const char *etag,
+                       const char *modified, const RequestOptions *options, bool restart);
 int db_refresh_download(uint32_t id, const char *url, uint64_t total_size,
                          const char *etag, const char *last_modified);
 int db_update_http_validators(uint32_t id, const char *etag,

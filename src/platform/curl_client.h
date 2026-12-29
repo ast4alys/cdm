@@ -27,6 +27,7 @@ typedef struct {
   const char *auth_password;
   const char *user_agent;
   bool sensitive; // redact request URL in diagnostics
+  bool probe_range; // Verify actual range behavior with a one-byte GET.
   bool compact_range; // Write a single strict remote range starting at local offset zero.
   uint64_t required_range_total; // Require an exact Content-Range if nonzero.
   CurlHeadCache *head_cache; // Optional download-owned HEAD rejection cache.
@@ -36,6 +37,7 @@ typedef struct {
 typedef struct {
   uint64_t total_size; // 0 = unknown
   bool supports_ranges;
+  bool html_response;
   bool strong_last_modified; // established by the streaming HTTP probe
   char content_disposition[4096]; // Room for a percent-encoded UTF-8 name and fallback.
   char etag[256]; // Raw ETag value, including quotes or W/ prefix.

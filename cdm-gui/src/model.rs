@@ -66,6 +66,7 @@ pub enum Status {
     Paused,
     Done,
     Error,
+    Expired,
     Canceled,
     /// Any status this build does not know about, kept verbatim.
     Unknown(String),
@@ -79,6 +80,7 @@ impl Status {
             "PAUSED" => Status::Paused,
             "DONE" => Status::Done,
             "ERROR" => Status::Error,
+            "ADDRESS EXPIRED" => Status::Expired,
             "CANCELED" => Status::Canceled,
             _ => Status::Unknown(value.to_string()),
         }
@@ -91,6 +93,7 @@ impl Status {
             Status::Paused => "PAUSED",
             Status::Done => "DONE",
             Status::Error => "ERROR",
+            Status::Expired => "Address expired",
             Status::Canceled => "CANCELED",
             Status::Unknown(value) => value,
         }
@@ -338,7 +341,7 @@ impl StatusFilter {
             Self::Paused => row.status == Status::Paused,
             Self::Queued => row.status == Status::Queued,
             Self::Completed => row.status == Status::Done,
-            Self::Failed => row.status == Status::Error,
+            Self::Failed => matches!(row.status, Status::Error | Status::Expired),
             Self::Canceled => row.status == Status::Canceled,
         }
     }
@@ -485,7 +488,7 @@ fn status_rank(status: &Status) -> u8 {
         Status::Queued => 1,
         Status::Paused => 2,
         Status::Done => 3,
-        Status::Error => 4,
+        Status::Error | Status::Expired => 4,
         Status::Canceled => 5,
         Status::Unknown(_) => 6,
     }

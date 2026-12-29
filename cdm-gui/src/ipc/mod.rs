@@ -49,7 +49,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 /// Protocol version advertised by this client's build of the daemon.
-pub const PROTOCOL_VERSION: u16 = 21;
+pub const PROTOCOL_VERSION: u16 = 22;
 
 /// Maximum request payload accepted by the daemon (`IPC_MAX_FRAME_SIZE`).
 pub const MAX_FRAME_SIZE: u32 = 32 * 1024;
@@ -163,6 +163,8 @@ pub enum MsgType {
     BrowserOfferMediaV3 = 80,
     BrowserConfirmMediaV1 = 81,
     BrowserConfirmAutoV1 = 82,
+    ReplaceAddressV1 = 83,
+    RefreshWaitV1 = 84,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -237,6 +239,8 @@ impl TryFrom<u32> for MsgType {
             80 => BrowserOfferMediaV3,
             81 => BrowserConfirmMediaV1,
             82 => BrowserConfirmAutoV1,
+            83 => ReplaceAddressV1,
+            84 => RefreshWaitV1,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }

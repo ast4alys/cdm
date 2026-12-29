@@ -10,7 +10,9 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 import re
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -77,8 +79,14 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path.startswith("/expiring") and server.expiry_code:
+            self.send_error(server.expiry_code)
+            return
+        if self.path == "/fresh.bin" and self.headers.get("X-Session") != "new":
+            self.send_error(401)
+            return
         body = REPLACEMENT if self.path == "/different.bin" else BODY
-        etag = TAG
+        etag = '"different"' if self.path == "/other-tag.bin" else TAG
         if self.path == "/drive-ramp.bin":
             body = TAIL_BODY * 2
         if self.path == "/tarpit.bin":
@@ -604,6 +612,82 @@ def check_crash(cdm, root, env, origin, output, config, database, redirect=False
         assert len({request[4] for request in origin.requests}) == 1, origin.requests
 
 
+def expire_with_progress(cdm, env, database, job, saved):
+    if os.name == "nt":
+        command(cdm, env, "resume", str(job))
+        return
+    with socket.socket(socket.AF_UNIX) as subscription:
+        subscription.settimeout(5)
+        subscription.connect(str(Path(env["XDG_RUNTIME_DIR"], "cdm.sock")))
+        subscription.sendall(struct.pack("=II", 0, 34))  # MSG_SUBSCRIBE_V2
+        subscription.sendall(struct.pack("=II", 0, 41))  # MSG_HELLO barrier
+        with subscription.makefile("rb") as events:
+            assert len(events.read(2)) == 2
+            command(cdm, env, "resume", str(job))
+            while True:
+                length, kind = struct.unpack("=II", events.read(8))
+                payload = events.read(length)
+                if kind != 33:
+                    continue
+                event_id, received, total, _, _, progress, status = struct.unpack_from(
+                    "=I4xQQQQf24s", payload
+                )
+                if event_id == job and status.rstrip(b"\0") == b"Address expired":
+                    assert received == sum(count for _, count in saved) > 0
+                    assert total == len(BODY)
+                    assert abs(progress - received / total) < 1e-6
+                    break
+    wait_for(lambda: job_state(database, job) == "ERROR", "expiry was not persisted")
+
+
+def check_refresh(cdm, root, env, origin, output, config, database):
+    config.write_text("[downloads]\nmax_connections_per_download = 1\n", encoding="utf-8")
+    base = f"http://127.0.0.1:{origin.server_port}"
+    with daemon_for(cdm, root, env):
+        for code in (403, 410):
+            name = f"expiring-{code}.bin"
+            origin.expiry_code = 0
+            origin.hold = True
+            origin.release.clear()
+            job = add(cdm, env, origin, output, name, checksum=False)
+            wait_for(lambda: coverage(database, job), "no checkpoint before expiry")
+            command(cdm, env, "pause", str(job))
+            wait_for(lambda: job_state(database, job) == "PAUSED", "pause failed")
+            origin.hold = False
+            origin.release.set()
+            saved = coverage(database, job)
+            partial = output / f".cdm-{job}.cdm.part"
+            contents = partial.read_bytes()
+            origin.expiry_code = code
+            expire_with_progress(cdm, env, database, job, saved)
+            wait_for(lambda: job_state(database, job) == "ERROR", "expiry was not terminal")
+            with closing(sqlite3.connect(database)) as db:
+                assert "expired" in db.execute("SELECT last_error FROM downloads WHERE id=?", (job,)).fetchone()[0]
+            for path in ("other-tag.bin", "cap-small.bin"):
+                # The scheduler may still be joining the expired worker.
+                def rejected():
+                    reply = subprocess.run([cdm, "refresh", str(job), f"{base}/{path}"],
+                                           env=env, capture_output=True, text=True, timeout=12)
+                    return reply.returncode and "--force" in reply.stderr
+                wait_for(rejected, f"{path} did not require explicit restart")
+                assert coverage(database, job) == saved and partial.read_bytes() == contents
+            origin.requests.clear()
+            if code == 403:
+                command(cdm, env, "refresh", str(job), base + "/fresh.bin", "--header", "X-Session: new")
+                expected = BODY
+            else:
+                command(cdm, env, "refresh", str(job), base + "/cap-small.bin", "--force")
+                expected = BODY[:1024]
+            wait_for(lambda: job_state(database, job) == "DONE", "replacement did not finish")
+            assert (output / name).read_bytes() == expected
+            assert origin.requests[0][1] == "bytes=0-0", origin.requests
+            if code == 403:
+                start, length = saved[0]
+                assert start == 0 and origin.requests[1][1] == f"bytes={length}-{len(BODY)-1}", origin.requests
+            else:
+                assert origin.requests[1][1] == "bytes=0-", origin.requests
+
+
 def check_publication_recovery(cdm, root, env, origin, output, database):
     destination = output / "unknown-length.bin"
     with daemon_for(cdm, root, env):
@@ -652,6 +736,9 @@ def main(cdm, only=None):
         origin.recent_modified = formatdate(time.time(), usegmt=True)
         origin.hold = origin.changed = False
         threading.Thread(target=origin.serve_forever, daemon=True).start()
+        if only == "refresh":
+            check_refresh(cdm, root, env, origin, output, config, database)
+            return
         if only == "drive-ramp.bin":
             check_drive_ramp(cdm, root, env, origin, output, config, database)
             return

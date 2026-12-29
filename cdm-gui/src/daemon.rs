@@ -247,11 +247,6 @@ impl DaemonClient {
         self.retry(|client| client.remove_download(id, delete_file))
     }
 
-    /// Re-probe the source URL; the daemon's equivalent of "redownload".
-    pub fn refresh_url(&mut self, id: u32) -> ipc::Result<IpcResult> {
-        self.retry(|client| client.refresh_url(id))
-    }
-
     /// Fetch the persisted request options for the details dialog.
     pub fn details(&mut self, id: u32) -> ipc::Result<Option<ipc::DownloadDetails>> {
         self.retry(|client| client.get_details(id))

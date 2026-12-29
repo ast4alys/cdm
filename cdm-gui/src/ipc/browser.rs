@@ -20,6 +20,78 @@ pub const BROWSER_MIME_CAPACITY: usize = 128;
 // Manifest inspection can take longer than a local queue command.
 const OFFER_METADATA_TIMEOUT: Duration = Duration::from_secs(17);
 
+/// Outcomes of manual and browser-assisted address replacement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    Waiting(Option<String>),
+    Resumed,
+    Mismatch,
+    Expired,
+}
+
+impl IpcClient {
+    fn send_refresh(&mut self, kind: MsgType, body: Value) -> Result<()> {
+        if self.version < 22 {
+            return Err(IpcError::Unsupported {
+                feature: "Refresh Download Address",
+                required: 22,
+                daemon: self.version,
+            });
+        }
+        self.send(&super::frame(kind, body.to_string().into_bytes())?)
+    }
+
+    pub fn replace_address(
+        &mut self,
+        id: u32,
+        url: &str,
+        headers: &str,
+        restart: bool,
+    ) -> Result<RefreshOutcome> {
+        self.send_refresh(
+            MsgType::ReplaceAddressV1,
+            serde_json::json!({"id": id, "url": url, "headers": headers, "force": restart}),
+        )?;
+        match super::read_u8(&mut self.stream)? {
+            0 => Ok(RefreshOutcome::Resumed),
+            4 => Ok(RefreshOutcome::Mismatch),
+            2 => Err(IpcError::Protocol(
+                "Invalid headers or download is no longer paused or failed.".into(),
+            )),
+            _ => Err(IpcError::Protocol(
+                "Could not verify or save the replacement address.".into(),
+            )),
+        }
+    }
+
+    pub fn browser_refresh(&mut self, id: u32, action: &str) -> Result<RefreshOutcome> {
+        self.send_refresh(
+            MsgType::RefreshWaitV1,
+            serde_json::json!({"id": id, "action": action}),
+        )?;
+        let reply = self.read_json_reply()?;
+        match reply["state"].as_str() {
+            Some("waiting") => {
+                let source =
+                    reply["source"]
+                        .as_str()
+                        .zip(reply["token"].as_str())
+                        .map(|(url, token)| {
+                            let delimiter = if url.contains('#') { '&' } else { '#' };
+                            format!("{url}{delimiter}cdm-refresh={token}")
+                        });
+                Ok(RefreshOutcome::Waiting(source))
+            }
+            Some("resumed") => Ok(RefreshOutcome::Resumed),
+            Some("mismatch") => Ok(RefreshOutcome::Mismatch),
+            Some("expired" | "canceled") => Ok(RefreshOutcome::Expired),
+            _ => Err(IpcError::Protocol(
+                "Could not verify the captured download.".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BrowserOfferState {
     #[default]

@@ -349,7 +349,10 @@ fn row_view(
     } else {
         UNAVAILABLE.into()
     };
-    let reason = (row.status == Status::Error).then(|| {
+    let reason = matches!(row.status, Status::Error | Status::Expired).then(|| {
+        if row.status == Status::Expired {
+            return "Saved segments can be resumed with a refreshed address.".to_owned();
+        }
         if row.error.is_empty() {
             "Download failed".to_owned()
         } else {
@@ -691,7 +694,7 @@ fn row_actions(
         Status::Active => Some(RowCommand::Pause),
         Status::Paused => Some(RowCommand::Resume),
         Status::Done => Some(RowCommand::OpenFolder),
-        Status::Error => Some(RowCommand::Redownload),
+        Status::Error | Status::Expired => Some(RowCommand::RefreshUrl),
         _ => None,
     }
     .and_then(|command| command_spec(row, command));
@@ -705,11 +708,7 @@ fn row_actions(
             lane.opacity(0.).group_hover(group, |lane| lane.opacity(1.))
         })
         .when_some(primary.filter(|_| !stacked), |lane, spec| {
-            let label = if row.status == Status::Error {
-                "Retry"
-            } else {
-                spec.label
-            };
+            let label = spec.label;
             lane.child(
                 components::icon_target(("primary-row-action", id), spec.icon, label, true)
                     .accessibility_label(format!("{label}: {}", row.filename()))

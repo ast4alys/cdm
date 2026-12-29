@@ -29,6 +29,7 @@
 
 #include "cdm_version.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -330,7 +331,24 @@ static void browser_clear(void *data, size_t length) {
   for (size_t i = 0; i < length; i++) bytes[i] = 0;
 }
 
+/* Owned by the IPC dispatcher. Only the first capture from the armed source
+ * is consumed. A mismatching session lives here until confirmation or expiry. */
+static struct {
+  uint32_t id;
+  int64_t until;
+  char source[2049], candidate[2048], prefix[32];
+  RequestOptions session;
+  int result;
+  bool captured;
+} refresh_wait;
+
+static void expire_refresh_wait(void) {
+  if (refresh_wait.id && dm_monotonic_ms() >= refresh_wait.until)
+    browser_clear(&refresh_wait, sizeof(refresh_wait));
+}
+
 static void browser_expire_offers(void) {
+  expire_refresh_wait();
   time_t now = time(NULL);
   for (size_t i = 0; i < MAX_BROWSER_OFFERS; i++) {
     BrowserOfferSlot *slot = &g_browser_offers[i];
@@ -660,7 +678,8 @@ static IpcBrowserProgress browser_progress_snapshot(uint32_t id,
     snprintf(event.status, sizeof(event.status), "FINISHING");
   event.total_bytes = snapshot.total_size;
   memcpy(event.dest_path, snapshot.dest_path, sizeof(event.dest_path));
-  if (snapshot.status == DOWNLOAD_ACTIVE || snapshot.media_kind != DOWNLOAD_MEDIA_NONE)
+  if (snapshot.status == DOWNLOAD_ACTIVE ||
+      (!snapshot.address_expired && snapshot.media_kind != DOWNLOAD_MEDIA_NONE))
     event.bytes_received = snapshot.bytes_downloaded;
   else if (snapshot.status == DOWNLOAD_DONE)
     event.bytes_received = snapshot.total_size ? snapshot.total_size
@@ -783,6 +802,7 @@ static void remove_client(int index) {
 
 typedef struct {
   IpcConnection client_fd;
+  bool show_expiry;
 } ListResponseContext;
 
 typedef struct {
@@ -801,7 +821,7 @@ static float snapshot_progress(const DownloadRuntimeSnapshot *snapshot) {
     return 0.0f;
 
   bool live_bytes = snapshot->status == DOWNLOAD_ACTIVE ||
-                    snapshot->media_kind != DOWNLOAD_MEDIA_NONE;
+                    (!snapshot->address_expired && snapshot->media_kind != DOWNLOAD_MEDIA_NONE);
   uint64_t done = live_bytes ? snapshot->bytes_downloaded : 0;
   if (!live_bytes) {
     for (int i = 0; i < snapshot->chunk_count; i++)
@@ -821,6 +841,7 @@ static int send_download_row(const DbDownloadRow *row, void *ctx) {
   if (live) {
     strncpy(status, status_to_string(snapshot.status), sizeof(status) - 1);
     status[sizeof(status) - 1] = '\0';
+    if (response->show_expiry && snapshot.address_expired) strcpy(status, "Address expired");
     progress = snapshot_progress(&snapshot);
   } else {
     strncpy(status, row->status, sizeof(status) - 1);
@@ -1539,6 +1560,82 @@ static bool reject_deferred_request(IpcConnection client, const MsgHeader *heade
 }
 #endif
 
+static bool refresh_headers_valid(const char *headers) {
+  while (*headers) {
+    size_t length = strcspn(headers, "\n");
+    const char *colon = memchr(headers, ':', length);
+    if (!colon || colon == headers) return false;
+    for (const char *p = headers; p < headers + length; ++p) {
+      unsigned char ch = (unsigned char)*p;
+      if (ch < 32 || ch == 127 || (p < colon && !isalnum(ch) && ch != '-'))
+        return false;
+    }
+    headers += length;
+    if (*headers) headers++;
+  }
+  return true;
+}
+
+static void handle_refresh(IpcConnection client, MsgHeader *hdr) {
+  char json[IPC_MAX_FRAME_SIZE + 1];
+  if (ipc_read_exact(client, json, hdr->length) != 0) return;
+  json[hdr->length] = 0;
+  cJSON *root = !memchr(json, 0, hdr->length) && !strstr(json, "\\u0000")
+      ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
+  const cJSON *number = cJSON_GetObjectItemCaseSensitive(root, "id");
+  uint32_t id = cJSON_IsNumber(number) && number->valuedouble >= 1 &&
+      number->valuedouble <= UINT32_MAX ? (uint32_t)number->valuedouble : 0;
+  if (id && id != number->valuedouble) id = 0;
+  if (hdr->type == MSG_REPLACE_ADDRESS_V1) {
+    RequestOptions options = {0};
+    char url[2048];
+    const cJSON *force = cJSON_GetObjectItemCaseSensitive(root, "force");
+    int result = IPC_RESULT_REJECTED;
+    if (id && (!force || cJSON_IsBool(force)) &&
+        browser_json_string(root, "url", url, sizeof(url), true) &&
+        browser_json_string(root, "headers", options.extra_headers, sizeof(options.extra_headers), false) &&
+        browser_json_string(root, "referrer", options.referrer, sizeof(options.referrer), false) &&
+        browser_header_valid(options.referrer) && refresh_headers_valid(options.extra_headers))
+      result = queue_manager_replace_address(id, url, &options, cJSON_IsTrue(force));
+    uint8_t reply = (uint8_t)result;
+    ipc_write_exact(client, &reply, 1);
+    browser_clear(&options, sizeof(options));
+  } else {
+    char action[16];
+    expire_refresh_wait();
+    cJSON *reply = cJSON_CreateObject();
+    const char *state = "expired";
+    if (id && browser_json_string(root, "action", action, sizeof(action), true)) {
+      if (!strcmp(action, "start") && !refresh_wait.id &&
+          queue_manager_refresh_source(id, refresh_wait.source)) {
+        refresh_wait.id = id;
+        refresh_wait.until = dm_monotonic_ms() + 120000;
+        snprintf(refresh_wait.prefix, sizeof(refresh_wait.prefix), "refresh-%08x%08x-",
+                 browser_random_id(), browser_random_id());
+        cJSON_AddStringToObject(reply, "source", refresh_wait.source);
+        cJSON_AddStringToObject(reply, "token", refresh_wait.prefix);
+      }
+      if (refresh_wait.id == id) {
+        if (!strcmp(action, "cancel"))
+          browser_clear(&refresh_wait, sizeof(refresh_wait));
+        else if (!strcmp(action, "restart") && refresh_wait.captured &&
+                 refresh_wait.result == IPC_REFRESH_MISMATCH)
+          refresh_wait.result = queue_manager_replace_address(id, refresh_wait.candidate,
+              &refresh_wait.session, true);
+        state = !refresh_wait.id ? "canceled" : !refresh_wait.captured ? "waiting" :
+            refresh_wait.result == IPC_RESULT_OK ? "resumed" :
+            refresh_wait.result == IPC_REFRESH_MISMATCH ? "mismatch" : "failed";
+        if (refresh_wait.captured && refresh_wait.result != IPC_REFRESH_MISMATCH)
+          browser_clear(&refresh_wait, sizeof(refresh_wait));
+      }
+    }
+    cJSON_AddStringToObject(reply, "state", state);
+    media_info_json_reply(client, reply);
+  }
+  cJSON_Delete(root);
+  browser_clear(json, sizeof(json));
+}
+
 /** Dispatch an incoming message. */
 static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
 #ifdef CDM_WINDOWS_LIFECYCLE
@@ -1546,6 +1643,10 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     return;
 #endif
   switch (hdr->type) {
+  case MSG_REPLACE_ADDRESS_V1:
+  case MSG_REFRESH_WAIT_V1:
+    handle_refresh(client_fd, hdr);
+    break;
   case MSG_HELLO: {
     uint16_t version = IPC_PROTOCOL_VERSION;
     ipc_write_exact(client_fd, &version, sizeof(version));
@@ -1698,6 +1799,10 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
           (youtube_itag != 0))) &&
         ((hdr->type == MSG_BROWSER_OFFER_YOUTUBE_V2) ==
          (context.youtube_height != 0))) {
+      expire_refresh_wait();
+      bool refreshing = strncmp(proposed.request_id, "refresh-", 8) == 0;
+      bool armed = refresh_wait.id && !refresh_wait.captured && !media_kind &&
+          strncmp(proposed.request_id, refresh_wait.prefix, strlen(refresh_wait.prefix)) == 0;
       BrowserOfferSlot *slot = browser_find_request(proposed.request_id);
       if (slot && (strcmp(slot->offer.url, proposed.url) != 0 ||
                    slot->media_kind != media_kind ||
@@ -1709,7 +1814,7 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
                           context.youtube_request_b64) != 0)) {
         LOG_WARN("Browser request ID reused with different offer metadata");
         slot = NULL;
-      } else if (!slot) {
+      } else if (!slot && (!refreshing || armed)) {
         for (size_t i = 0; i < MAX_BROWSER_OFFERS; i++) {
           if (!g_browser_offers[i].offer.offer_id) {
             slot = &g_browser_offers[i];
@@ -1734,6 +1839,26 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
             slot->youtube_itag = youtube_itag;
             slot->offer.offer_id = id;
             slot->touched_at = time(NULL);
+            if (armed) {
+              refresh_wait.captured = true;
+              refresh_wait.result = queue_manager_replace_address(refresh_wait.id,
+                  proposed.url, &context, false);
+              if (refresh_wait.result == IPC_REFRESH_MISMATCH) {
+                strcpy(refresh_wait.candidate, proposed.url);
+                refresh_wait.session = context;
+                // The desktop dialog owns the decision. Conclude this browser
+                // offer so a mismatch cannot also start a browser replay.
+                slot->offer.state = IPC_BROWSER_DISMISSED;
+              }
+              if (refresh_wait.result == IPC_RESULT_OK) {
+                slot->offer.state = IPC_BROWSER_CONFIRMED;
+                slot->offer.download_id = refresh_wait.id;
+              } else if (refresh_wait.result != IPC_REFRESH_MISMATCH) {
+                browser_clear(slot, sizeof(*slot));
+                slot = NULL;
+              }
+              if (slot) browser_clear(&slot->context, sizeof(slot->context));
+            }
             LOG_INFO("Browser offer %u registered", id);
           } else {
             slot = NULL;
@@ -2331,7 +2456,8 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     uint32_t returned = (uint32_t)page.count;
     ipc_write_exact(client_fd, &total, sizeof(total));
     ipc_write_exact(client_fd, &returned, sizeof(returned));
-    ListResponseContext response = {.client_fd = client_fd};
+    ListResponseContext response = {.client_fd = client_fd,
+        .show_expiry = hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V1};
     for (int i = 0; i < page.count; i++) {
       if (send_download_row(&page.rows[i], &response) != 0)
         break;
@@ -2559,7 +2685,9 @@ int ipc_server_start(void) {
     g_client_browser_download[i] = 0;
     g_client_header_bytes[i] = 0;
   }
+  browser_clear(&refresh_wait, sizeof(refresh_wait));
   browser_clear(g_browser_offers, sizeof(g_browser_offers));
+  browser_clear(&refresh_wait, sizeof(refresh_wait));
   g_client_count = 0;
 
   call_once(&g_client_mutex_once, initialize_client_mutex);
@@ -2768,7 +2896,9 @@ void ipc_server_stop(void) {
   get_socket_path(socket_path, sizeof(socket_path));
   unlink(socket_path);
 #endif
+  browser_clear(&refresh_wait, sizeof(refresh_wait));
   browser_clear(g_browser_offers, sizeof(g_browser_offers));
+  browser_clear(&refresh_wait, sizeof(refresh_wait));
 }
 
 /* Client lifecycle */
@@ -3529,6 +3659,14 @@ void ipc_broadcast_status(uint32_t download_id, const char *status,
   if (payload_len > IPC_MAX_FRAME_SIZE)
     return;
 
+  IpcBrowserProgress browser_event = browser_progress_snapshot(
+      download_id, strcmp(text, "Error") == 0 ||
+                           strcmp(text, "Verification failed") == 0
+                       ? text
+                       : NULL);
+  if (strcmp(text, "Address expired") == 0)
+    progress = browser_event.progress;
+
   unsigned char frame[sizeof(MsgHeader) + IPC_MAX_FRAME_SIZE];
   MsgHeader hdr = {.length = (uint32_t)payload_len, .type = MSG_STATUS_EVENT};
   size_t offset = 0;
@@ -3544,11 +3682,6 @@ void ipc_broadcast_status(uint32_t download_id, const char *status,
   memcpy(frame + offset, text, status_len);
   offset += status_len;
 
-  IpcBrowserProgress browser_event = browser_progress_snapshot(
-      download_id, strcmp(text, "Error") == 0 ||
-                           strcmp(text, "Verification failed") == 0
-                       ? text
-                       : NULL);
   unsigned char browser_frame[sizeof(MsgHeader) + sizeof(browser_event)];
   MsgHeader browser_hdr = {.length = sizeof(browser_event),
                            .type = MSG_BROWSER_PROGRESS_EVENT};

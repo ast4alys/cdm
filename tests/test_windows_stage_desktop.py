@@ -43,7 +43,7 @@ class StageDesktopTest(unittest.TestCase):
             [sys.executable, "-B", ROOT / "scripts/version.py", "show"], text=True
         ).splitlines())
         (cls.build / "fixture-leaf.c").write_text(
-            "__declspec(dllexport) int fixture_protocol(void) { return 21; }\n"
+            "__declspec(dllexport) int fixture_protocol(void) { return 22; }\n"
         )
         cls.compile("/LD", "fixture-leaf.c", f"/Fe:{runtime / 'fixture-leaf.dll'}")
         (cls.build / "fixture-dll.c").write_text(
@@ -202,7 +202,7 @@ class StageDesktopTest(unittest.TestCase):
             hashes = json.loads(receipt)
             hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
             self.receipt.write_text(json.dumps(hashes), encoding="utf-8")
-            self.stage("old GUI protocol", "cdm-gui.exe reports IPC protocol '20'; expected 21")
+            self.stage("old GUI protocol", "cdm-gui.exe reports IPC protocol '21'; expected 22")
         finally:
             path.write_bytes(original)
             self.receipt.write_text(receipt, encoding="utf-8")

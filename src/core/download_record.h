@@ -8,6 +8,7 @@
 
 /* SHA-256 hex for the root, video, audio and caption manifests. */
 #define STREAM_LAYOUT_SIZE 257
+#define DOWNLOAD_ADDRESS_EXPIRED_ERROR "Address may have expired. Refresh Download Address to resume saved segments."
 
 #ifdef __cplusplus
 extern "C" {

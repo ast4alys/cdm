@@ -1783,6 +1783,56 @@ static int run_log(int argc, char **argv) {
 
 /* Public API */
 
+static int run_refresh(IpcConnection sock, uint16_t version, int argc, char **argv) {
+  uint32_t id;
+  if (version < 22) {
+    fputs("Address replacement requires daemon protocol 22.\n", stderr);
+    return 1;
+  }
+  if (argc < 4 || !parse_id(argv[2], &id)) goto usage;
+  char headers[4096] = "";
+  const char *referrer = "";
+  bool force = false;
+  for (int i = 4; i < argc; ++i) {
+    if (!strcmp(argv[i], "--force")) force = true;
+    else if (!strcmp(argv[i], "--referrer") && i + 1 < argc) referrer = argv[++i];
+    else if (!strcmp(argv[i], "--header") && i + 1 < argc) {
+      const char *line = argv[++i];
+      if (!strchr(line, ':') || strpbrk(line, "\r\n") ||
+          strlen(headers) + strlen(line) + 2 > sizeof(headers)) goto usage;
+      if (headers[0]) strcat(headers, "\n");
+      strcat(headers, line);
+    } else goto usage;
+  }
+  cJSON *request = cJSON_CreateObject();
+  bool valid = request && cJSON_AddNumberToObject(request, "id", id) &&
+      cJSON_AddStringToObject(request, "url", argv[3]) &&
+      cJSON_AddStringToObject(request, "headers", headers) &&
+      cJSON_AddStringToObject(request, "referrer", referrer) &&
+      cJSON_AddBoolToObject(request, "force", force);
+  char *body = valid ? cJSON_PrintUnformatted(request) : NULL;
+  cJSON_Delete(request);
+  if (!body) return 1;
+  size_t length = strlen(body);
+  MsgHeader frame = {.type = MSG_REPLACE_ADDRESS_V1, .length = (uint32_t)length};
+  uint8_t result = IPC_RESULT_ERROR;
+  bool sent = length <= IPC_MAX_FRAME_SIZE && ipc_write_exact(sock, &frame, sizeof(frame)) == 0 &&
+      ipc_write_exact(sock, body, length) == 0 && ipc_read_exact(sock, &result, 1) == 0;
+  cJSON_free(body);
+  if (sent && result == IPC_RESULT_OK) {
+    printf("Address verified. Download %u queued.\n", id);
+    return 0;
+  }
+  fputs(result == IPC_REFRESH_MISMATCH
+      ? "Size, validator, or range support differs. Partial data kept. Use --force to restart from scratch.\n"
+      : result == IPC_RESULT_REJECTED ? "Invalid request or download is not paused or failed.\n"
+      : "Could not verify or save the replacement address.\n", stderr);
+  return 1;
+usage:
+  fputs("Usage: cdm refresh ID URL [--header 'Name: value'] [--referrer URL] [--force]\n", stderr);
+  return 2;
+}
+
 int run_cli(int argc, char **argv) {
   if (argc >= 2)
     log_context_set("cmd", argv[1]);
@@ -1818,6 +1868,7 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.help.batch"));
     puts(tr("cli.help.pause"));
     puts(tr("cli.help.resume"));
+    puts("  refresh ID URL [--header HEADER] [--force]  Replace address and resume");
     puts(tr("cli.help.cancel"));
     puts(tr("cli.help.list"));
     puts(tr("cli.help.export"));
@@ -1914,6 +1965,8 @@ int run_cli(int argc, char **argv) {
       ret = 1;
     }
 
+  } else if (strcmp(cmd, "refresh") == 0) {
+    ret = run_refresh(sock, daemon_version, argc, argv);
   } else if (strcmp(cmd, "resume") == 0 && argc >= 3) {
     uint32_t id = 0;
     if (!parse_id(argv[2], &id)) {

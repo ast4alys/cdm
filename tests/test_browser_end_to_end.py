@@ -106,6 +106,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if authenticated:
                 self.wfile.write(CONTENT)
             return
+        old_address = self.path == "/refresh-test.bin?expired"
+        if old_address and self.server.refresh_expired.is_set():
+            self.send_error(403)
+            return
         if not self.check_context():
             return
         if self.path == "/browser-size.bin":
@@ -131,10 +135,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = CONTENT[start : end + 1]
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Accept-Ranges", "bytes")
+        if old_address or self.path == "/protected.bin?fresh":
+            self.send_header("ETag", '"refresh-test"')
         if self.path.startswith("/file-name.png?"):
             self.send_header("Content-Disposition",
                              'attachment; filename="fallback.png"; filename*=Utf-8\'\'file-name.png')
         self.end_headers()
+        if old_address:
+            self.wfile.write(payload[:16384])
+            self.server.refresh_expired.wait(10)
+            return
         self.wfile.write(payload)
 
 
@@ -216,6 +226,106 @@ def check_pdf_session(host, socket_path, root, base_url):
     for log in logs:
         data = log.read_bytes()
         assert all(value.encode() not in data for value in PDF_HEADERS.values()), log
+
+
+def check_address_recovery(cdm, host, env, socket_path, root, server):
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    old = base_url + "/refresh-test.bin?expired"
+    server.refresh_expired = threading.Event()
+    result = subprocess.run([cdm, "cli", "add", old, str(root), "--referrer",
+                             base_url + "/source"], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    database = root / ".local/share/cdm/downloads.db"
+    with sqlite3.connect(database) as reader:
+        job, destination = reader.execute("SELECT id,dest_path FROM downloads WHERE url=?", (old,)).fetchone()
+        def wait_for_row(query, expected):
+            deadline = time.monotonic() + 8
+            while True:
+                row = reader.execute(query, (job,)).fetchone()
+                if row and expected(row[0]):
+                    return row[0]
+                assert time.monotonic() < deadline, (query, row)
+                time.sleep(0.05)
+
+        status_query = "SELECT status FROM downloads WHERE id=?"
+        bytes_query = "SELECT SUM(bytes_done) FROM chunks WHERE download_id=?"
+        saved = wait_for_row(bytes_query, lambda value: value is not None and value > 0)
+        subprocess.run([cdm, "cli", "pause", str(job)], env=env, check=True, capture_output=True)
+        wait_for_row(status_query, lambda value: value == "PAUSED")
+        server.refresh_expired.set()
+        with socket.socket(socket.AF_UNIX) as subscription:
+            subscription.connect(str(socket_path))
+            subscription.sendall(struct.pack("=IIII", 0, 34, 0, 41))
+            deadline = time.monotonic() + 5
+            read_exact(subscription.fileno(), 2, deadline)
+            subprocess.run([cdm, "cli", "resume", str(job)], env=env, check=True, capture_output=True)
+            while True:
+                size, kind = struct.unpack("=II", read_exact(subscription.fileno(), 8, deadline))
+                payload = read_exact(subscription.fileno(), size, deadline)
+                if kind != 33:
+                    continue
+                event_id, received, total, _, _, progress, status = struct.unpack_from(
+                    "=I4xQQQQf24s", payload
+                )
+                if event_id == job and status.rstrip(b"\0") == b"Address expired":
+                    assert received >= saved > 0 and total == len(CONTENT)
+                    assert abs(progress - received / total) < 1e-6
+                    break
+
+        def wait_command(action):
+            body = json.dumps({"id": job, "action": action}).encode()
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(socket_path))
+                client.sendall(struct.pack("=II", len(body), 84) + body)
+                deadline = time.monotonic() + 5
+                size, = struct.unpack("=I", read_exact(client.fileno(), 4, deadline))
+                return json.loads(read_exact(client.fileno(), size, deadline))
+        deadline = time.monotonic() + 5
+        while True:
+            wait = wait_command("start")
+            if "token" in wait: break
+            assert time.monotonic() < deadline, wait
+            time.sleep(0.05)
+        assert wait["source"] == base_url + "/source"
+        stale_token = wait["token"]
+        assert wait_command("cancel")["state"] == "canceled"
+        assert wait_command("status")["state"] == "expired"
+        wait = wait_command("start")
+        request = wait["token"] + "capture"
+        url = base_url + "/protected.bin?fresh"
+        count = reader.execute("SELECT COUNT(*) FROM downloads").fetchone()[0]
+
+        def send_capture(request_id, browser):
+            offer = json.dumps({"type": "download_offer", "request_id": request_id, "url": url,
+                                "browser": browser, "filename": "replacement.bin", **CONTEXT}).encode()
+            host.stdin.write(struct.pack("=I", len(offer)) + offer)
+            host.stdin.flush()
+
+        # A buffered capture from a canceled tab must never open a new offer.
+        for browser in ("chromium", "firefox"):
+            stale = stale_token + browser
+            send_capture(stale, browser)
+            deadline = time.monotonic() + 5
+            while True:
+                event = native_reply(host, deadline)
+                if event.get("request_id") == stale:
+                    assert event["type"] == "error", event
+                    break
+            assert wait_command("status")["state"] == "waiting"
+        send_capture(request, "chromium")
+        deadline = time.monotonic() + 10
+        while True:
+            event = native_reply(host, deadline)
+            if event.get("request_id") != request: continue
+            assert event["type"] != "error", event
+            if event.get("state") == "complete":
+                assert event["download_id"] == job
+                break
+        assert wait_command("status")["state"] == "resumed"
+        assert reader.execute("SELECT id,cookie,referrer,extra_headers FROM downloads WHERE url=?",
+                              (url,)).fetchall() == [(job, "", "", "")]
+        assert Path(destination).read_bytes() == CONTENT
+        assert reader.execute("SELECT COUNT(*) FROM downloads").fetchone()[0] == count
 
 
 def check_popup_eta(socket_path, download_id):
@@ -485,6 +595,7 @@ def main(cdm: str, native_host: str) -> None:
                                             f"http://127.0.0.1:{server.server_port}")
                     check_pdf_session(host, socket_path, root_path,
                                       f"http://127.0.0.1:{server.server_port}")
+                    check_address_recovery(cdm, host, environment, socket_path, root_path, server)
                 finally:
                     public.shutdown()
                     worker.join()

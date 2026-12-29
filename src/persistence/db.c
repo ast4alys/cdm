@@ -160,7 +160,7 @@ int db_init(const char *db_path) {
                                           "site_format_id", "site_format_has_audio", "site_grab_public",
                                           "windows_file_identity", "windows_companion_identity",
                                           "http_resume_fingerprint", "posix_file_identity",
-                                          "http_strong_date", "http_output", "strict_stream", "stream_layout"};
+                                          "http_strong_date", "http_output", "strict_stream", "stream_layout", "verified_address", "source_page"};
   static const char *migration_types[] = {"TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "INTEGER DEFAULT 0", "INTEGER DEFAULT 0",
@@ -185,6 +185,8 @@ int db_init(const char *db_path) {
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(http_strong_date IN (0,1))",
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(http_output BETWEEN 0 AND 2)",
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(strict_stream IN (0,1))",
+                                          "TEXT NOT NULL DEFAULT ''",
+                                          "INTEGER NOT NULL DEFAULT 0 CHECK(verified_address IN (0,1))",
                                           "TEXT NOT NULL DEFAULT ''"};
 
   char *migration_error = NULL;
@@ -310,7 +312,7 @@ int db_init(const char *db_path) {
       NULL, NULL, &migration_error) != SQLITE_OK)
     goto action_migration_failed;
 
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 19; COMMIT;", NULL, NULL,
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 20; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -1335,6 +1337,46 @@ int db_update_total_size(uint32_t id, uint64_t total_size) {
   return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
+/* Keep the staged file identity. An explicit restart drops its interval map;
+ * prepare_http_output truncates only after reopening the owned file. */
+int db_replace_address(uint32_t id, const char *url, uint64_t size, const char *etag,
+                       const char *modified, const RequestOptions *options, bool restart) {
+  if (!db_ready() || size > INT64_MAX || !options)
+    return -1;
+  sqlite3_mutex *mutex = sqlite3_db_mutex(g_db);
+  sqlite3_mutex_enter(mutex);
+  bool begun = sqlite3_get_autocommit(g_db) &&
+      sqlite3_exec(g_db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
+  sqlite3_stmt *stmt = NULL;
+  /* An empty fingerprint makes the resume engine bind its ranges to url. */
+  const char *sql = "UPDATE downloads SET url=?,total_size=?,etag=?,last_modified=?,"
+      "verified_address=1,http_resume_fingerprint='',cookie=?,referrer=?,extra_headers=?,requires_browser_context=?,"
+      "source_page=CASE WHEN ?6<>'' THEN ?6 WHEN source_page='' THEN COALESCE(referrer,'') ELSE source_page END,"
+      "auth_user='',auth_password='',status='QUEUED',schedule_paused=0,last_error='' "
+      "WHERE id=?9 AND status IN ('PAUSED','ERROR')";
+  bool ephemeral = options->browser_context;
+  bool ok = begun && sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 1, url, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_int64(stmt, 2, (sqlite3_int64)size) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 3, etag, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 4, modified, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 5, ephemeral ? "" : options->cookie, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 6, ephemeral ? "" : options->referrer, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 7, ephemeral ? "" : options->extra_headers, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_int(stmt, 8, ephemeral) == SQLITE_OK &&
+      sqlite3_bind_int64(stmt, 9, id) == SQLITE_OK &&
+      sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(g_db) == 1;
+  sqlite3_finalize(stmt);
+  if (ok && restart)
+    ok = db_delete_chunks(id) == 0;
+  if (ok)
+    ok = sqlite3_exec(g_db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+  if (begun && !ok)
+    sqlite3_exec(g_db, "ROLLBACK", NULL, NULL, NULL);
+  sqlite3_mutex_leave(mutex);
+  return ok ? 0 : -1;
+}
+
 int db_refresh_download(uint32_t id, const char *url, uint64_t total_size,
                          const char *etag, const char *last_modified) {
   if (!db_ready() || !url || !etag || !last_modified || total_size > INT64_MAX)
@@ -1828,7 +1870,8 @@ int db_restore_queue(void) {
                     "requires_browser_context, media_kind, site_grab, last_error, "
                     "site_format_id, site_format_has_audio, site_grab_public, windows_file_identity, "
                     "EXISTS(SELECT 1 FROM windows_media_publications p WHERE p.download_id=downloads.id "
-                    "AND p.primary_id=downloads.windows_file_identity), http_output, strict_stream, stream_layout "
+                    "AND p.primary_id=downloads.windows_file_identity), http_output, strict_stream, stream_layout, verified_address, "
+                    "COALESCE(NULLIF(source_page,''),referrer) "
                     "FROM downloads WHERE status != 'DONE'";
 
   sqlite3_stmt *stmt = NULL;
@@ -1851,6 +1894,10 @@ int db_restore_queue(void) {
     d->queue_id = (uint32_t)sqlite3_column_int(stmt, 17);
     d->created_at = (time_t)sqlite3_column_int64(stmt, 18);
     d->schedule_paused = sqlite3_column_int(stmt, 19) != 0;
+    const char *source_page = (const char *)sqlite3_column_text(stmt, 33);
+    if (source_page && strlen(source_page) < sizeof(d->source_page))
+      strcpy(d->source_page, source_page);
+    d->verified_address = sqlite3_column_int(stmt, 32) != 0;
     d->requires_browser_context = sqlite3_column_int(stmt, 20) != 0;
     d->media_kind = (DownloadMediaKind)sqlite3_column_int(stmt, 21);
     d->site_grab = sqlite3_column_int(stmt, 22) != 0;

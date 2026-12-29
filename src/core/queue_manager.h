@@ -86,6 +86,7 @@ typedef struct Download {
   bool strict_stream;
   char stream_layout[STREAM_LAYOUT_SIZE];
   bool site_format_has_audio;
+  char source_page[2049]; // navigation only; never reused as HTTP credentials
   char last_error[256]; // queue mutex; redacted diagnostic
   uint32_t queue_id; // 1 = default queue; 0 maps to default for old rows
   time_t created_at;
@@ -95,6 +96,7 @@ typedef struct Download {
   char last_modified[128];
   uint64_t total_size;
   DownloadStatus status;
+  bool verified_address; // refreshed HTTP checkpoints require explicit restart on mismatch
   bool worker_owned; // queue mutex; held until scheduler joins the worker
   int priority;
   float progress;
@@ -127,7 +129,7 @@ typedef struct Download {
 
   struct CurlHeadCache *head_cache; // queue mutex; download-owned, never persisted
   RequestOptions *request;
-  bool requires_browser_context; // immutable except on restore; persisted marker
+  bool requires_browser_context; // persisted marker for ephemeral HTTP credentials
   /* request is installed before publication or under the queue mutex. The engine
    * owns its reads until all curl workers join; terminal status then clears it. */
 } Download;
@@ -149,6 +151,7 @@ typedef struct {
 
 typedef struct {
   DownloadMediaKind media_kind;
+  bool address_expired;
   bool finishing;
   DownloadStatus status;
   uint64_t total_size;
@@ -253,6 +256,8 @@ bool queue_manager_pause(uint32_t id);
 /** Request resume. Returns true if found. */
 bool queue_manager_resume(uint32_t id);
 /* Returns IpcResult. Probe without queue lock; commit only an unchanged snapshot. */
+bool queue_manager_refresh_source(uint32_t id, char source[2049]);
+int queue_manager_replace_address(uint32_t id, const char *url, const RequestOptions *session, bool force);
 int queue_manager_refresh_url(uint32_t id);
 /* 1 = installed and resumed; 0 = not eligible; -1 = allocation/persistence error. */
 int queue_manager_refresh_browser_context(uint32_t id,

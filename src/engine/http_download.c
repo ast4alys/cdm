@@ -111,7 +111,7 @@ typedef struct {
   long status;
   bool saw_range, valid_range, saw_length, saw_etag, saw_last_modified, saw_date;
   bool advertised_ranges;
-  bool accept_body, unknown_size;
+  bool accept_body, unknown_size, unexpected_html;
   bool incompatible_encoding, headers_complete, boundary_abort;
   bool validator_changed, malformed, intentional_interrupt;
   char retry_after[96];
@@ -613,7 +613,8 @@ static bool validate_bounded(HttpWorker *worker) {
   bool use_etag = job->validator[0] == '"';
   const char *received = use_etag ? worker->response.etag : worker->response.last_modified;
   bool present = use_etag ? worker->saw_etag : worker->saw_last_modified;
-  if (present && strcmp(received, job->validator) != 0) {
+  if ((job->download->verified_address && !present) ||
+      (present && strcmp(received, job->validator) != 0)) {
     worker->validator_changed = true;
     return false;
   }
@@ -652,6 +653,18 @@ static void finish_headers(HttpWorker *worker) {
   }
   if (worker->status == 407 || worker->status == 429 || worker->status == 503)
     return;
+  if (worker->response.html_response) {
+    char *effective = NULL;
+    curl_easy_getinfo(worker->easy, CURLINFO_EFFECTIVE_URL, &effective);
+    const char *name = worker->job->download->dest_path;
+    const char *ext = strrchr(name, '.');
+    bool html_file = ext && (!strcasecmp(ext, ".html") || !strcasecmp(ext, ".htm"));
+    worker->unexpected_html = !html_file && (worker->kind == BOUNDED ||
+        worker->job->download->verified_address ||
+        (effective && strcmp(effective, worker->job->download->url)));
+    if (worker->unexpected_html)
+      return;
+  }
   if (worker->kind == BOUNDED) {
     worker->accept_body = validate_bounded(worker);
   } else if (worker->status == 200 || worker->status == 206 || worker->status == 204) {
@@ -667,6 +680,7 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
   size_t bytes = size * count;
   char value[128];
   if (bytes >= 5 && strncasecmp(data, "HTTP/", 5) == 0) {
+    worker->unexpected_html = false;
     worker->response = (FileInfo){0};
     worker->accept_body = worker->headers_complete = false;
     worker->saw_range = worker->valid_range = worker->saw_length = false;
@@ -714,6 +728,8 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
       worker->content_length = length;
     } else if (header_value(value, sizeof(value), data, bytes, "Accept-Ranges:")) {
       worker->advertised_ranges = strcasecmp(value, "bytes") == 0;
+    } else if (header_value(value, sizeof(value), data, bytes, "Content-Type:")) {
+      worker->response.html_response = strncasecmp(value, "text/html", 9) == 0;
     } else if (header_value(value, sizeof(value), data, bytes, "Content-Encoding:")) {
       worker->incompatible_encoding |= strcasecmp(value, "identity") != 0;
     } else if (header_value(worker->response.etag, sizeof(worker->response.etag),
@@ -1140,6 +1156,16 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
     goto finished;
   if (!job->error && !stopped(job) && worker->status == 407) {
     job->error = ENGINE_PROXY_AUTH_REQUIRED;
+    goto finished;
+  }
+  if (worker->status == 401 || worker->status == 403 || worker->status == 410 ||
+      worker->unexpected_html) {
+    job->error = ENGINE_ADDRESS_EXPIRED;
+    goto finished;
+  }
+  if (job->download->verified_address && worker->kind == BOUNDED &&
+      (worker->malformed || worker->validator_changed)) {
+    job->error = ENGINE_ADDRESS_EXPIRED;
     goto finished;
   }
   if (worker->validator_changed) {
