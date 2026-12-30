@@ -289,6 +289,75 @@ pub fn control_download(id: u32, control: TransferControl) -> ipc::Result<IpcRes
     }
 }
 
+/// Enqueue a batch over a dedicated command socket. A lost reply leaves the
+/// current URL unconfirmed. Subsequent items use a fresh connection.
+pub(crate) fn add_batch(requests: Vec<(String, String)>, options: AddOptions) -> BatchAddOutcome {
+    let mut result = BatchAddOutcome::default();
+    let mut client = None;
+    let mut requests = requests.into_iter();
+    while let Some((url, destination)) = requests.next() {
+        if destination.len() >= ipc::MAX_PATH_LEN {
+            result.failed += 1;
+            continue;
+        }
+        if client.is_none() {
+            client = IpcClient::connect().ok();
+        }
+        let Some(connection) = &mut client else {
+            result.failed += 1 + requests.len();
+            result.disconnected = true;
+            break;
+        };
+        match connection.add_download(&url, &destination, &options, true) {
+            Ok(outcome) if outcome.is_duplicate() => result.duplicates += 1,
+            Ok(outcome) if outcome.result.is_ok() => result.added += 1,
+            Err(ipc::IpcError::Io(_) | ipc::IpcError::Protocol(_)) => {
+                result.unconfirmed += 1;
+                client = None;
+            }
+            _ => result.failed += 1,
+        }
+    }
+    result
+}
+
+#[derive(Default)]
+pub(crate) struct BatchAddOutcome {
+    added: usize,
+    duplicates: usize,
+    failed: usize,
+    unconfirmed: usize,
+    disconnected: bool,
+}
+
+impl BatchAddOutcome {
+    pub(crate) fn with_added(added: usize) -> Self {
+        Self {
+            added,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn summary(&self, invalid_lines: usize, local_duplicates: usize) -> String {
+        let skipped = self.duplicates + local_duplicates;
+        let mut summary = format!(
+            "{} added · {skipped} duplicate URLs skipped · {invalid_lines} invalid lines skipped · {} failed",
+            self.added, self.failed,
+        );
+        if self.unconfirmed != 0 {
+            summary.push_str(&format!(" · {} unconfirmed", self.unconfirmed));
+        }
+        if self.disconnected {
+            summary.push_str(". Could not reach the daemon.");
+        }
+        summary
+    }
+
+    pub(crate) fn has_failures(&self) -> bool {
+        self.failed > 0 || self.unconfirmed > 0
+    }
+}
+
 pub fn remove_downloads(requests: &[(u32, bool)]) -> Vec<u32> {
     let Ok(mut client) = IpcClient::connect() else {
         return Vec::new();
@@ -745,6 +814,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cdm-gui-http-{}", std::process::id()));
         fs::create_dir_all(&root).expect("create HTTP root");
         fs::write(root.join("sample.bin"), b"cdm-gui live add").expect("seed HTTP file");
+        for part in ["01", "02"] {
+            fs::write(root.join(format!("part_{part}.bin")), part).expect("seed batch file");
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("reserve port");
         let port = listener.local_addr().expect("read port").port();
@@ -812,6 +884,79 @@ mod tests {
             fs::read(&destination).expect("download file exists"),
             b"cdm-gui live add"
         );
+
+        let mut batch = crate::model::batch::BatchAddDraft::new(downloads.display().to_string());
+        batch.set_text(&format!(
+            "http://127.0.0.1:{}/part_[01-02].bin",
+            server.port
+        ));
+        let requests: Vec<_> = batch
+            .preview()
+            .urls()
+            .iter()
+            .zip(["01", "02"])
+            .map(|(url, part)| {
+                (
+                    url.clone(),
+                    downloads
+                        .join(format!("part_{part}.bin"))
+                        .display()
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(requests.len(), 2);
+
+        daemon
+            .save_queue(&crate::model::Queue {
+                name: "Batch smoke".into(),
+                ..Default::default()
+            })
+            .expect("create batch queue");
+        let queue = daemon
+            .queues()
+            .unwrap()
+            .into_iter()
+            .find(|q| q.name == "Batch smoke")
+            .unwrap();
+        let category = daemon
+            .categories()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id != 0)
+            .unwrap();
+        let outcome = add_batch(
+            requests,
+            AddOptions {
+                queue_id: queue.id,
+                category_id: category.id,
+                ..Default::default()
+            },
+        );
+        assert_eq!(outcome.added, 2, "{}", outcome.summary(0, 0));
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let page = daemon.page(0, ipc::LIST_PAGE_MAX).expect("poll batch");
+            if batch.preview().urls().iter().all(|url| {
+                page.rows.iter().any(|row| {
+                    row.url == *url && row.status == "DONE" && row.category_id == category.id
+                })
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "batch did not reach DONE in the selected category"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        for part in ["01", "02"] {
+            assert_eq!(
+                fs::read(downloads.join(format!("part_{part}.bin"))).unwrap(),
+                part.as_bytes()
+            );
+        }
     }
 
     #[test]

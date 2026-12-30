@@ -2,6 +2,7 @@
 
 mod actions;
 mod bandwidth;
+mod batch;
 mod commands;
 mod components;
 mod dialogs;

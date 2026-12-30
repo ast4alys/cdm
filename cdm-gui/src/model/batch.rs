@@ -1,0 +1,309 @@
+//! Batch URL parsing and validation for the desktop Add flow.
+
+use super::{DraftError, is_http_url};
+use crate::ipc::MAX_URL_LEN;
+use std::{collections::HashSet, net::Ipv6Addr, path::Path};
+
+const MAX_BATCH_URLS: usize = 500;
+const MAX_BATCH_LINES: usize = 5000;
+pub(crate) const MAX_BATCH_TEXT_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct BatchAddDraft {
+    folder: String,
+    preview: BatchPreview,
+}
+
+impl BatchAddDraft {
+    pub(crate) fn new(folder: String) -> Self {
+        Self {
+            folder,
+            preview: BatchPreview::default(),
+        }
+    }
+
+    pub(crate) fn set_text(&mut self, text: &str) {
+        self.preview = BatchPreview::parse(text);
+    }
+
+    pub(crate) fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    pub(crate) fn set_folder(&mut self, folder: String) {
+        self.folder = folder;
+    }
+
+    pub(crate) fn folder_error(&self) -> Option<DraftError> {
+        if self.folder.trim().is_empty() {
+            return Some(DraftError::MissingFolder);
+        }
+        if crate::platform::validate_download_path(Path::new(&self.folder)).is_err() {
+            return Some(DraftError::InvalidFolder);
+        }
+        None
+    }
+
+    pub(crate) fn preview(&self) -> &BatchPreview {
+        &self.preview
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BatchPreview {
+    urls: Vec<String>,
+    notes: Vec<String>,
+    invalid_lines: usize,
+    duplicates: usize,
+}
+
+impl BatchPreview {
+    fn parse(text: &str) -> Self {
+        let mut preview = Self::default();
+        if text.len() > MAX_BATCH_TEXT_BYTES {
+            preview
+                .notes
+                .push("Use a URL list no larger than 1 MiB.".into());
+            return preview;
+        }
+
+        if text.lines().nth(MAX_BATCH_LINES).is_some() {
+            preview
+                .notes
+                .push("Use a URL list with at most 5,000 lines.".into());
+            return preview;
+        }
+        let mut seen = HashSet::new();
+        let mut remaining = MAX_BATCH_URLS;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for (ix, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match expand(line, remaining) {
+                Ok(urls) => {
+                    remaining -= urls.len();
+                    let mut duplicates = 0;
+                    for url in urls {
+                        if seen.insert(url.clone()) {
+                            preview.urls.push(url);
+                        } else {
+                            duplicates += 1;
+                        }
+                    }
+                    if duplicates > 0 {
+                        preview.duplicates += duplicates;
+                        preview.notes.push(format!(
+                            "Line {} — {duplicates} duplicate URL(s) skipped.",
+                            ix + 1
+                        ));
+                    }
+                }
+                Err(error) => {
+                    preview.invalid_lines += 1;
+                    preview.notes.push(format!("Line {} — {error}", ix + 1));
+                }
+            }
+        }
+        preview
+    }
+
+    pub(crate) fn urls(&self) -> &[String] {
+        &self.urls
+    }
+
+    pub(crate) fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    pub(crate) fn invalid_lines(&self) -> usize {
+        self.invalid_lines
+    }
+
+    pub(crate) fn duplicates(&self) -> usize {
+        self.duplicates
+    }
+}
+
+const INVALID_RANGE: &str = "Use an ascending range such as [01-20] or [a-e].";
+const EXPANSION_LIMIT: &str = "This line would exceed the 500 URL limit for one batch.";
+
+enum Range {
+    Number { start: u64, end: u64, width: usize },
+    Letter { start: u8, end: u8 },
+}
+
+impl Range {
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        let (start, end) = text.split_once('-').ok_or(INVALID_RANGE)?;
+        let digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+        if digits(start) && digits(end) {
+            let width = if [start, end]
+                .iter()
+                .any(|s| s.len() > 1 && s.starts_with('0'))
+            {
+                start.len().max(end.len())
+            } else {
+                0
+            };
+            let start = start.parse().map_err(|_| INVALID_RANGE)?;
+            let end = end.parse().map_err(|_| INVALID_RANGE)?;
+            if start <= end {
+                return Ok(Self::Number { start, end, width });
+            }
+        } else if let ([start], [end]) = (start.as_bytes(), end.as_bytes())
+            && start <= end
+            && ((start.is_ascii_lowercase() && end.is_ascii_lowercase())
+                || (start.is_ascii_uppercase() && end.is_ascii_uppercase()))
+        {
+            return Ok(Self::Letter {
+                start: *start,
+                end: *end,
+            });
+        }
+        Err(INVALID_RANGE)
+    }
+
+    fn count(&self) -> u64 {
+        match *self {
+            Self::Number { start, end, .. } => (end - start).saturating_add(1),
+            Self::Letter { start, end } => u64::from(end - start) + 1,
+        }
+    }
+
+    fn value(&self, offset: u64) -> String {
+        match *self {
+            Self::Number { start, width, .. } => format!("{:0width$}", start + offset),
+            Self::Letter { start, .. } => char::from(start + offset as u8).to_string(),
+        }
+    }
+}
+
+fn expand(line: &str, remaining: usize) -> Result<Vec<String>, &'static str> {
+    if !is_http_url(line) {
+        return Err(DraftError::InvalidUrl.message());
+    }
+    if line.len() >= MAX_URL_LEN {
+        return Err("The URL or pattern is too long.");
+    }
+
+    let mut urls = vec![String::new()];
+    let mut rest = line;
+    let after_scheme = line.split_once("://").expect("validated HTTP URL").1;
+    let authority_end = line.len() - after_scheme.len()
+        + after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+    while let Some(ix) = rest.find(['[', ']']) {
+        let (prefix, bracket) = rest.split_at(ix);
+        let pattern = bracket.strip_prefix('[').ok_or(INVALID_RANGE)?;
+        let (pattern, suffix) = pattern.split_once(']').ok_or(INVALID_RANGE)?;
+        if line.len() - bracket.len() < authority_end && pattern.parse::<Ipv6Addr>().is_ok() {
+            let literal = &rest[..rest.len() - suffix.len()];
+            for url in &mut urls {
+                url.push_str(literal);
+            }
+        } else {
+            let range = Range::parse(pattern)?;
+            if range.count() > (remaining / urls.len()) as u64 {
+                return Err(EXPANSION_LIMIT);
+            }
+            let values: Vec<_> = (0..range.count())
+                .map(|offset| range.value(offset))
+                .collect();
+            urls = urls
+                .into_iter()
+                .flat_map(|url| {
+                    values
+                        .iter()
+                        .map(move |value| format!("{url}{prefix}{value}"))
+                })
+                .collect();
+        }
+        rest = suffix;
+    }
+    if urls.len() > remaining {
+        return Err(EXPANSION_LIMIT);
+    }
+    for url in &mut urls {
+        url.push_str(rest);
+        if url.len() >= MAX_URL_LEN {
+            return Err("The expanded URL is too long.");
+        }
+    }
+    Ok(urls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_numeric_padded_and_alphabetic_ranges() {
+        for (pattern, expected) in [
+            ("[9-11]", vec!["9", "10", "11"]),
+            ("[08-10]", vec!["08", "09", "10"]),
+            ("[a-c]", vec!["a", "b", "c"]),
+            ("[X-Z]", vec!["X", "Y", "Z"]),
+            ("[a-b][01-02]", vec!["a01", "a02", "b01", "b02"]),
+            ("[9-9]", vec!["9"]),
+        ] {
+            let source = format!("https://example.com/part_{pattern}.zip");
+            let urls = expand(&source, MAX_BATCH_URLS).unwrap();
+            assert_eq!(
+                urls,
+                expected
+                    .iter()
+                    .map(|part| { format!("https://example.com/part_{part}.zip") })
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_comments_and_blank_lines_and_deduplicates_in_order() {
+        let preview = BatchPreview::parse(
+            "\u{feff}# comment\r\n\n https://example.com/[01-02] \r\nhttps://example.com/01\nhttps://[::1]/next",
+        );
+        assert_eq!(
+            preview.urls(),
+            [
+                "https://example.com/01",
+                "https://example.com/02",
+                "https://[::1]/next"
+            ]
+        );
+        assert_eq!(preview.duplicates(), 1);
+        assert!(preview.notes()[0].starts_with("Line 4"));
+    }
+
+    #[test]
+    fn reports_invalid_lines_next_to_valid_entries() {
+        let preview =
+            BatchPreview::parse("https://example.com/a\nnot-a-url\nhttps://example.com/[9-1]");
+        assert_eq!(preview.urls(), ["https://example.com/a"]);
+        assert_eq!(preview.invalid_lines(), 2);
+        assert!(preview.notes()[0].starts_with("Line 2"));
+        assert!(preview.notes()[1].starts_with("Line 3"));
+        for pattern in [
+            "[z-a]", "[A-b]", "[1-b]", "[a-]", "[a-b", "a-b]", "[-1-3]", "[[1-2]]",
+        ] {
+            let url = format!("https://example.com/{pattern}");
+            assert_eq!(expand(&url, MAX_BATCH_URLS), Err(INVALID_RANGE));
+        }
+    }
+
+    #[test]
+    fn caps_single_ranges_cartesian_products_and_total_candidates() {
+        for pattern in ["[0-500]", "[0-18446744073709551615]", "[a-z][A-Z]"] {
+            let url = format!("https://example.com/{pattern}");
+            assert_eq!(expand(&url, MAX_BATCH_URLS), Err(EXPANSION_LIMIT));
+        }
+        let preview = BatchPreview::parse(
+            "https://example.com/[1-499]\nhttps://example.com/[500-501]\nhttps://example.com/500",
+        );
+        assert_eq!(preview.urls().len(), MAX_BATCH_URLS);
+        assert_eq!(preview.invalid_lines(), 1);
+        assert!(preview.notes()[0].contains(EXPANSION_LIMIT));
+    }
+}

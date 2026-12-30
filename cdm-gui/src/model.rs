@@ -21,6 +21,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod bandwidth;
+pub(crate) mod batch;
 pub(crate) mod telemetry;
 use bandwidth::{BandwidthLimit, SpeedLimitError};
 
@@ -1001,55 +1002,6 @@ impl Default for AddDownloadDraft {
     }
 }
 
-/// Draft for the "paste multiple URLs" modal.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BatchAddDraft {
-    pub urls_text: String,
-    pub folder: String,
-    pub folder_explicit: bool,
-}
-
-impl BatchAddDraft {
-    pub fn new(default_folder: impl Into<String>) -> Self {
-        Self {
-            urls_text: String::new(),
-            folder: default_folder.into(),
-            folder_explicit: false,
-        }
-    }
-
-    /// Non-blank, non-comment lines with surrounding whitespace removed.
-    pub fn parse_urls(&self) -> Vec<String> {
-        self.urls_text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(str::to_string)
-            .collect()
-    }
-
-    /// Validates the folder and every URL, returning the URLs to enqueue.
-    pub fn validate(&self) -> Result<Vec<String>, DraftError> {
-        if self.folder.is_empty() {
-            return Err(DraftError::MissingFolder);
-        }
-        let urls = self.parse_urls();
-        if urls.is_empty() {
-            return Err(DraftError::MissingUrl);
-        }
-        if urls.iter().any(|url| !is_http_url(url)) {
-            return Err(DraftError::InvalidUrl);
-        }
-        Ok(urls)
-    }
-
-    pub fn reset(&mut self, default_folder: impl Into<String>) {
-        self.urls_text.clear();
-        self.folder = default_folder.into();
-        self.folder_explicit = false;
-    }
-}
-
 /// Draft for the queue create/edit modal (`queue_fields()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueDraft {
@@ -1183,7 +1135,6 @@ pub enum Dialog {
 pub struct DialogState {
     pub active: Option<Dialog>,
     pub add: AddDownloadDraft,
-    pub batch: BatchAddDraft,
     pub queue: QueueDraft,
     pub category: CategoryDraft,
     pub details_id: Option<u32>,
@@ -2716,38 +2667,6 @@ mod tests {
 
         draft.reset("/home/me/Downloads");
         assert_eq!(draft, AddDownloadDraft::new("/home/me/Downloads"));
-    }
-
-    #[test]
-    fn batch_draft_parses_blank_and_comment_lines() {
-        let draft = BatchAddDraft {
-            urls_text: "  https://a.example/1  \n\n# comment\nhttps://b.example/2\r\n".to_string(),
-            folder: "/tmp".to_string(),
-            folder_explicit: false,
-        };
-        assert_eq!(
-            draft.parse_urls(),
-            vec![
-                "https://a.example/1".to_string(),
-                "https://b.example/2".to_string()
-            ]
-        );
-        assert_eq!(draft.validate(), Ok(draft.parse_urls()));
-    }
-
-    #[test]
-    fn batch_draft_rejects_empty_folder_missing_urls_and_bad_urls() {
-        let mut draft = BatchAddDraft::default();
-        assert_eq!(draft.validate(), Err(DraftError::MissingFolder));
-
-        draft.folder = "/tmp".to_string();
-        assert_eq!(draft.validate(), Err(DraftError::MissingUrl));
-
-        draft.urls_text = "# only a comment\n\n".to_string();
-        assert_eq!(draft.validate(), Err(DraftError::MissingUrl));
-
-        draft.urls_text = "https://ok.example\nnot-a-url".to_string();
-        assert_eq!(draft.validate(), Err(DraftError::InvalidUrl));
     }
 
     #[test]

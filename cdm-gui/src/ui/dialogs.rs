@@ -320,28 +320,52 @@ impl RootView {
                         .child(view.clone()),
                 )
                 .footer(
-                    forms::download_footer(
-                        div().debug_selector(|| "add-cancel".into()).child(
-                            components::button("add-cancel")
-                                .outline()
-                                .caption("Cancel")
-                                .on_click(move |_, window, cx| {
-                                    if let Some(root) = cancel.upgrade() {
-                                        root.update(cx, |root, cx| root.close_add_download(cx));
-                                    }
-                                    window.close_dialog(cx);
-                                }),
-                        ),
-                        div().debug_selector(|| "add-download-submit".into()).child(
-                            components::button("add-submit")
-                                .primary()
-                                .caption("Download")
-                                .on_click(move |_, window, cx| {
-                                    submit.update(cx, |form, cx| form.submit(window, cx))
-                                }),
-                        ),
-                    )
-                    .pb(px(GAP)),
+                    div()
+                        .pb(px(GAP))
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap(px(GAP))
+                        .child(
+                            div().debug_selector(|| "open-batch-add".into()).child(
+                                components::button("open-batch-add")
+                                    .ghost()
+                                    .caption("Batch Add…")
+                                    .on_click({
+                                        let weak = weak.clone();
+                                        move |_, window, cx| {
+                                            let Some(root) = weak.upgrade() else {
+                                                return;
+                                            };
+                                            window.close_dialog(cx);
+                                            root.update(cx, |root, cx| {
+                                                root.open_batch_add(window, cx)
+                                            });
+                                        }
+                                    }),
+                            ),
+                        )
+                        .child(forms::download_footer(
+                            div().debug_selector(|| "add-cancel".into()).child(
+                                components::button("add-cancel")
+                                    .outline()
+                                    .caption("Cancel")
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(root) = cancel.upgrade() {
+                                            root.update(cx, |root, cx| root.close_add_download(cx));
+                                        }
+                                        window.close_dialog(cx);
+                                    }),
+                            ),
+                            div().debug_selector(|| "add-download-submit".into()).child(
+                                components::button("add-submit")
+                                    .primary()
+                                    .caption("Download")
+                                    .on_click(move |_, window, cx| {
+                                        submit.update(cx, |form, cx| form.submit(window, cx))
+                                    }),
+                            ),
+                        )),
                 )
                 .on_close(move |_, _, cx| {
                     if let Some(root) = weak.upgrade() {
