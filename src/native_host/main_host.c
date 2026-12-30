@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Opu Hossain
 
 #include "../platform/ipc_socket.h"
+#include "../platform/file_io.h"
 #include "../platform/spawn.h"
 #include "../platform/thread.h"
 #include "../utils/config.h"
@@ -31,6 +32,8 @@
 #define NATIVE_MAX_MESSAGE (1024 * 1024)
 #define HOST_MAX_OFFERS 64
 #define HOST_MAX_EXCLUSIONS 64
+#define HOST_BATCH_MAX_URLS 500
+#define HOST_BATCH_MAX_BYTES (512 * 1024)
 
 /* Native host stdin/event loop is the sole owner of the exclusion policy. */
 static char g_excluded_sites[HOST_MAX_EXCLUSIONS][256];
@@ -831,6 +834,65 @@ static bool handle_hello(const cJSON *root) {
   return ok;
 }
 
+static bool valid_batch_url(const char *url, CURLU *parsed) {
+  const char *fragment = strchr(url, '#');
+  if ((strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) ||
+      strlen(url) >= IPC_MAX_URL_LEN || (fragment && !fragment[1]))
+    return false;
+  for (const unsigned char *p = (const unsigned char *)url; *p; p++)
+    if (*p <= 0x20 || *p == 0x7f)
+      return false;
+  return curl_url_set(parsed, CURLUPART_URL, url, CURLU_DISALLOW_USER) == CURLUE_OK;
+}
+
+static bool handle_batch(const cJSON *root) {
+  cJSON *urls = cJSON_GetObjectItemCaseSensitive(root, "urls");
+  const cJSON *truncated = cJSON_GetObjectItemCaseSensitive(root, "truncated");
+  int count = cJSON_GetArraySize(urls);
+  if (!cJSON_IsArray(urls) || count < 1 || count > HOST_BATCH_MAX_URLS ||
+      !cJSON_IsBool(truncated))
+    return send_error(NULL, "Invalid batch link list");
+  CURLU *parsed = curl_url();
+  if (!parsed) return send_error(NULL, "Could not validate batch links");
+  bool valid = true;
+  const cJSON *item;
+  cJSON_ArrayForEach(item, urls) {
+    if (!cJSON_IsString(item) || !valid_batch_url(item->valuestring, parsed)) {
+      valid = false;
+      break;
+    }
+  }
+  curl_url_cleanup(parsed);
+  if (!valid) return send_error(NULL, "Invalid batch link");
+
+  // Pass only the URL list and its truncation flag, through private stdin.
+  cJSON *batch = cJSON_CreateObject();
+  char *body = batch && cJSON_AddItemReferenceToObject(batch, "urls", urls) &&
+      cJSON_AddBoolToObject(batch, "truncated", cJSON_IsTrue(truncated))
+      ? cJSON_PrintUnformatted(batch) : NULL;
+  cJSON_Delete(batch);
+  size_t length = body ? strlen(body) : 0;
+  FILE *input = length && length <= HOST_BATCH_MAX_BYTES ? file_open_scratch(NULL) : NULL;
+  bool staged = input && fwrite(body, 1, length, input) == length &&
+                fflush(input) == 0 && fseek(input, 0, SEEK_SET) == 0;
+  cJSON_free(body);
+  char gui_path[4096];
+  const char *error = NULL;
+  if (!staged)
+    error = "Could not prepare batch links";
+  else if (!rust_gui_executable(gui_path, sizeof(gui_path)))
+    error = tr("host.error.popup_missing");
+  else if (spawn_browser_batch_detached(gui_path, input) != 0)
+    error = tr("host.error.popup_launch");
+  if (input) fclose(input);
+  if (error) return send_error(NULL, error);
+
+  cJSON *reply = cJSON_CreateObject();
+  bool ok = reply && cJSON_AddStringToObject(reply, "type", "batch_opened") && native_send(reply);
+  cJSON_Delete(reply);
+  return ok;
+}
+
 static bool handle_message_impl(const char *json) {
   /* cJSON string values have no separate length; reject escaped NUL first. */
   for (const char *p = json; *p; p++) {
@@ -844,6 +906,11 @@ static bool handle_message_impl(const char *json) {
   if (!root)
     return send_error(NULL, tr("host.error.invalid_json"));
   const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+  if (cJSON_IsString(type) && strcmp(type->valuestring, "batch_add") == 0) {
+    bool ok = handle_batch(root);
+    cJSON_Delete(root);
+    return ok;
+  }
   if (cJSON_IsString(type) && strcmp(type->valuestring, "hello") == 0) {
     bool ok = handle_hello(root);
     cJSON_Delete(root);

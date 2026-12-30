@@ -5,6 +5,7 @@
 #define PLATFORM_SPAWN_H
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 
@@ -55,6 +56,9 @@ int spawn_daemon_detached(const char *exe_path);
 
 /** Launch a browser offer in the Rust GPUI client, or the legacy C fallback. */
 int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id);
+
+/** Open Batch Add with a rewound private request stream as the GUI's stdin. */
+int spawn_browser_batch_detached(const char *gui_path, FILE *input);
 
 /* No shell. scanner_args supports quotes/backslashes; file_path is last argv.
  * 0 clean, positive child exit (124 timeout), -1 launch/parse error,

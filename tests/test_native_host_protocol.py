@@ -5,6 +5,7 @@ import json
 import ctypes
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -52,6 +53,40 @@ def check_frame_boundaries(host, env):
         assert result.stdout == b"", "diagnostics leaked to protocol stdout"
 
 
+def check_batch_handoff(host, env, root):
+    gui = Path(root) / "batch-gui"
+    received = Path(root) / "received-batch.json"
+    gui.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys\n"
+        "if sys.argv[1:] == ['--ipc-version']:\n"
+        "    print(os.environ['CDM_TEST_IPC_VERSION'])\n"
+        "else:\n"
+        "    assert sys.argv[1:] == ['--browser-batch']\n"
+        f"    pathlib.Path({str(received)!r}).write_bytes(sys.stdin.buffer.read())\n"
+        "    os.write(int(os.environ['CDM_BROWSER_READY_FD']), b'R')\n"
+    )
+    gui.chmod(0o700)
+    header = Path(__file__).resolve().parents[1] / "src/platform/ipc_protocol.h"
+    version = re.search(r"#define IPC_PROTOCOL_VERSION (\d+)", header.read_text())[1]
+    batch_env = {**env, "CDM_GUI_BINARY": str(gui), "CDM_TEST_IPC_VERSION": version}
+
+    def request(message):
+        result = subprocess.run([host], input=frame(json.dumps(message).encode()),
+                                env=batch_env, capture_output=True, timeout=10, check=True)
+        reply, = decode_frames(result.stdout)
+        return reply
+
+    urls = [f"https://example.invalid/{i}/file?token=" + "x" * 1000 for i in range(40)]
+    batch = {"type": "batch_add", "urls": urls, "truncated": True, "cookie": "private"}
+    for rejected in ([], ["file:///etc/passwd"], ["https://user:password@example.invalid/"],
+                     ["https://example.invalid/\r\n"], urls * 13):
+        assert request({**batch, "urls": rejected})["type"] == "error"
+        assert not received.exists()
+    assert request(batch) == {"type": "batch_opened"}
+    assert json.loads(received.read_bytes()) == {"urls": urls, "truncated": True}
+
+
 def main(host: str) -> None:
     input_bytes = frame(b"{bad json") + frame(
         json.dumps({"type": "unsupported", "request_id": "second"}).encode()
@@ -74,6 +109,7 @@ def main(host: str) -> None:
                 "native-host.log").exists(), "native host did not create its log"
 
         check_frame_boundaries(host, default_env)
+        check_batch_handoff(host, default_env, root)
 
     base = {"type": "download_offer", "request_id": "context-1",
             "url": "https://example.invalid/file", "filename": "file"}

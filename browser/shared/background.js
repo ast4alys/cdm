@@ -861,10 +861,17 @@ cdmApi.runtime.onInstalled.addListener(async () => {
       contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"]});
     cdmApi.contextMenus.create({id: "cdm-download-page", title: "Download page with cdm",
       contexts: ["page"], documentUrlPatterns: ["http://*/*", "https://*/*"]});
+    cdmApi.contextMenus.create({id: "cdm-download-all-links", title: "Download all links with CDM",
+      contexts: ["page", "link", "video", "audio", "image"],
+      documentUrlPatterns: ["http://*/*", "https://*/*"]});
   } catch (_) { showError("Could not create the context menu"); }
 });
 
 cdmApi.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === "cdm-download-all-links") {
+    await offerPageLinks(tab, info.pageUrl);
+    return;
+  }
   const url = info.menuItemId === "cdm-download-link" ? info.linkUrl :
     info.menuItemId === "cdm-download-page" ? info.pageUrl || tab?.url : "";
   if (!originFor(url)) return;
@@ -873,6 +880,57 @@ cdmApi.contextMenus.onClicked.addListener(async (info, tab) => {
     await refreshSessionSharing();
   await offerDownload({referrer: info.pageUrl || "", tabId: tab?.id, incognito: !!tab?.incognito}, url);
 });
+
+// Runs in the top frame's isolated world. Keep it self-contained for scripting.
+function collectPageLinks(expectedPage) {
+  if (location.href !== expectedPage) return null;
+  const urls = new Set();
+  const encoder = new TextEncoder();
+  let bytes = 128; // JSON envelope and array delimiters.
+  let truncated = false;
+  for (const element of document.querySelectorAll("a[href], video, audio, img, source[src], track[src]")) {
+    for (const candidate of [element.currentSrc, element.getAttribute(
+      element.localName === "a" ? "href" : "src")]) {
+      const raw = candidate?.trim();
+      if (!raw || raw === "#") continue;
+      let url;
+      try { url = new URL(raw, document.baseURI); } catch (_) { continue; }
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+          (!url.hash && url.href.endsWith("#")) || urls.has(url.href)) continue;
+      if (encoder.encode(url.href).length > 2047) {
+        truncated = true;
+        continue;
+      }
+      const size = encoder.encode(JSON.stringify(url.href)).length + 1;
+      if (urls.size === 500 || bytes + size > 512 * 1024) {
+        return {urls: [...urls], truncated: true};
+      }
+      urls.add(url.href);
+      bytes += size;
+    }
+  }
+  return {urls: [...urls], truncated};
+}
+
+async function offerPageLinks(tab, pageUrl) {
+  const expectedPage = tab?.url || pageUrl;
+  if (!Number.isInteger(tab?.id) || !originFor(expectedPage)) return;
+  try {
+    const injected = await cdmApi.scripting.executeScript({
+      target: {tabId: tab.id}, func: collectPageLinks, args: [expectedPage]
+    });
+    const batch = injected?.[0]?.result;
+    if (!batch) return showError("The page changed before CDM could collect links");
+    if (!batch.urls.length) return showError("No downloadable links found on this page");
+    // Explicit URL-only handoff, including when browser session sharing is on.
+    const reply = await cdmApi.runtime.sendNativeMessage(HOST_NAME,
+      {type: "batch_add", urls: batch.urls, truncated: batch.truncated});
+    if (reply?.type !== "batch_opened") return showError("Could not open CDM Batch Add");
+    clearError();
+  } catch (_) {
+    showError("Could not send page links to CDM");
+  }
+}
 
 function pruneMedia() {
   for (const [key, value] of mediaCandidates) {

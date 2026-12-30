@@ -7,6 +7,139 @@ use std::{collections::HashSet, net::Ipv6Addr, path::Path};
 const MAX_BATCH_URLS: usize = 500;
 const MAX_BATCH_LINES: usize = 5000;
 pub(crate) const MAX_BATCH_TEXT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BROWSER_BATCH_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum LinkKind {
+    #[default]
+    All,
+    Videos,
+    Archives,
+    Documents,
+    Images,
+}
+
+impl LinkKind {
+    pub(crate) const CHOICES: [(Self, &str); 5] = [
+        (Self::All, "All"),
+        (Self::Videos, "Videos"),
+        (Self::Archives, "Archives"),
+        (Self::Documents, "Documents"),
+        (Self::Images, "Images"),
+    ];
+
+    fn matches(self, url: &str) -> bool {
+        let extensions = match self {
+            Self::All => return true,
+            Self::Videos => &[
+                "mp4", "webm", "mkv", "mov", "avi", "m4v", "mpg", "mpeg", "m3u8", "mpd",
+            ][..],
+            Self::Archives => &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "tgz"],
+            Self::Documents => &[
+                "pdf", "txt", "doc", "docx", "odt", "rtf", "epub", "xls", "xlsx", "csv", "ppt",
+                "pptx", "ods", "odp",
+            ],
+            Self::Images => &[
+                "jpg", "jpeg", "png", "gif", "webp", "svg", "avif", "bmp", "ico", "tiff", "heic",
+            ],
+        };
+        let Some((_, path)) = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .split_once("://")
+            .and_then(|(_, tail)| tail.split_once('/'))
+        else {
+            return false;
+        };
+        path.rsplit('/')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(_, ext)| extensions.iter().any(|item| ext.eq_ignore_ascii_case(item)))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BrowserBatch {
+    urls: Vec<String>,
+    truncated: bool,
+    kind: LinkKind,
+    search: String,
+    excluded: HashSet<String>,
+}
+
+impl BrowserBatch {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_BROWSER_BATCH_BYTES {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let urls = value.get("urls")?.as_array()?;
+        let truncated = value.get("truncated")?.as_bool()?;
+        if urls.is_empty() || urls.len() > MAX_BATCH_URLS {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut links = Vec::with_capacity(urls.len());
+        for url in urls {
+            let url = url.as_str()?;
+            if !is_http_url(url)
+                || url.len() >= MAX_URL_LEN
+                || url
+                    .split_once('#')
+                    .is_some_and(|(_, fragment)| fragment.is_empty())
+                || url
+                    .split_once("://")?
+                    .1
+                    .split(['/', '?', '#'])
+                    .next()?
+                    .contains('@')
+            {
+                return None;
+            }
+            if seen.insert(url) {
+                links.push(url.to_owned());
+            }
+        }
+        Some(Self {
+            urls: links,
+            truncated,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn filter(&mut self, kind: LinkKind, search: &str) {
+        self.kind = kind;
+        self.search = search.trim().to_lowercase();
+    }
+
+    pub(crate) fn matching(&self) -> impl Iterator<Item = &str> {
+        self.urls.iter().map(String::as_str).filter(|url| {
+            self.kind.matches(url)
+                && (self.search.is_empty() || url.to_lowercase().contains(&self.search))
+        })
+    }
+
+    pub(crate) fn selected(&self) -> impl Iterator<Item = &str> {
+        self.matching().filter(|url| self.is_selected(url))
+    }
+
+    pub(crate) fn is_selected(&self, url: &str) -> bool {
+        !self.excluded.contains(url)
+    }
+
+    pub(crate) fn set_selected(&mut self, url: &str, selected: bool) {
+        if selected {
+            self.excluded.remove(url);
+        } else {
+            self.excluded.insert(url.to_owned());
+        }
+    }
+}
 
 pub(crate) struct BatchAddDraft {
     folder: String,

@@ -67,6 +67,7 @@ static int split_scanner_args(char *text, char *argv[32]) {
 
 #include "file_io.h"
 #include "file_io_windows.h"
+#include <io.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -191,7 +192,7 @@ static wchar_t *windows_command_line(const char *const argv[]) {
 }
 
 static DWORD start_process_with_handles(const wchar_t *exe, wchar_t *line,
-                                        DWORD flags, HANDLE output,
+                                        DWORD flags, HANDLE input, HANDLE output,
                                         HANDLE ready, wchar_t *environment,
                                         PROCESS_INFORMATION *process) {
   SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
@@ -208,8 +209,9 @@ static DWORD start_process_with_handles(const wchar_t *exe, wchar_t *line,
   DWORD error = ERROR_NOT_ENOUGH_MEMORY;
   if (attributes && !initialized)
     error = GetLastError();
-  HANDLE handles[3] = {null_io};
+  HANDLE handles[4] = {null_io};
   size_t handle_count = 1;
+  if (input) handles[handle_count++] = input;
   if (output) handles[handle_count++] = output;
   if (ready) handles[handle_count++] = ready;
   if (initialized && UpdateProcThreadAttribute(attributes, 0,
@@ -217,7 +219,7 @@ static DWORD start_process_with_handles(const wchar_t *exe, wchar_t *line,
           handle_count * sizeof(handles[0]), NULL, NULL)) {
     STARTUPINFOEXW startup = {
         .StartupInfo = {.cb = sizeof(startup), .dwFlags = STARTF_USESTDHANDLES,
-                        .hStdInput = null_io, .hStdOutput = output ? output : null_io,
+                        .hStdInput = input ? input : null_io, .hStdOutput = output ? output : null_io,
                         .hStdError = null_io},
         .lpAttributeList = attributes,
     };
@@ -237,7 +239,7 @@ static DWORD start_process_with_handles(const wchar_t *exe, wchar_t *line,
 
 static DWORD start_process(const wchar_t *exe, wchar_t *line, DWORD flags,
                            PROCESS_INFORMATION *process) {
-  return start_process_with_handles(exe, line, flags, NULL, NULL, NULL, process);
+  return start_process_with_handles(exe, line, flags, NULL, NULL, NULL, NULL, process);
 }
 
 static bool stop_process_job(HANDLE job) {
@@ -275,13 +277,13 @@ static bool absolute_windows_path(const wchar_t *path) {
 }
 
 static bool start_gui_job(const char *const argv[], HANDLE job, DWORD flags,
-                          HANDLE output, HANDLE ready, wchar_t *environment,
+                          HANDLE input, HANDLE output, HANDLE ready, wchar_t *environment,
                           PROCESS_INFORMATION *process) {
   wchar_t *exe = file_wide_path(argv[0]);
   wchar_t *line = windows_command_line(argv);
   bool started = exe && absolute_windows_path(exe) && line && job &&
       job_kill_on_close(job, true) &&
-      start_process_with_handles(exe, line, flags | CREATE_SUSPENDED, output,
+      start_process_with_handles(exe, line, flags | CREATE_SUSPENDED, input, output,
                                  ready, environment, process) == ERROR_SUCCESS;
   free(line);
   free(exe);
@@ -391,7 +393,7 @@ int spawn_query_ipc_protocol(const char *path, int timeout_ms) {
   PROCESS_INFORMATION process;
   const char *argv[] = {path, "--ipc-version", NULL};
   bool started = SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0) &&
-      start_gui_job(argv, job, CREATE_NO_WINDOW, writer, NULL, NULL, &process);
+      start_gui_job(argv, job, CREATE_NO_WINDOW, NULL, writer, NULL, NULL, &process);
   CloseHandle(writer);
   int version = started ? capture_probe_version(output, process.hProcess, deadline) : -1;
   if (job) CloseHandle(job);
@@ -436,20 +438,24 @@ static wchar_t *ready_environment(HANDLE ready) {
   return block;
 }
 
-int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
+static int spawn_browser_gui(const char *gui_path, const char *mode,
+                             const char *argument, FILE *input) {
   if (!gui_path || !*gui_path) return -1;
   SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
   HANDLE ready = CreateEventW(&inheritable, TRUE, FALSE, NULL);
   if (!ready) return -1;
   wchar_t *environment = ready_environment(ready);
   HANDLE job = CreateJobObjectW(NULL, NULL);
-  char id[16];
-  snprintf(id, sizeof(id), "%u", offer_id);
-  const char *argv[] = {gui_path, "--offer", id, NULL};
+  HANDLE child_input = NULL;
+  bool input_ready = !input ||
+      DuplicateHandle(GetCurrentProcess(), (HANDLE)_get_osfhandle(_fileno(input)),
+                      GetCurrentProcess(), &child_input, 0, TRUE, DUPLICATE_SAME_ACCESS);
+  const char *argv[] = {gui_path, mode, argument, NULL};
   PROCESS_INFORMATION process;
   int result = -1;
-  if (environment && start_gui_job(argv, job,
-          DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, ready, environment, &process)) {
+  if (input_ready && environment && start_gui_job(argv, job,
+          DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, child_input, NULL, ready,
+          environment, &process)) {
     HANDLE signals[] = {ready, process.hProcess};
     if (WaitForMultipleObjects(2, signals, FALSE, 5000) == WAIT_OBJECT_0 &&
         job_kill_on_close(job, false)) {
@@ -461,6 +467,7 @@ int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
   }
   if (job) CloseHandle(job);
   CloseHandle(ready);
+  if (child_input) CloseHandle(child_input);
   free(environment);
   return result;
 }
@@ -896,7 +903,9 @@ int spawn_daemon_detached(const char *exe_path) {
   return 0;
 }
 
-int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
+static int spawn_browser_gui(const char *gui_path, const char *mode,
+                             const char *argument, FILE *input) {
+  int input_fd = input ? fileno(input) : -1;
   int ready_pipe[2];
   if (pipe(ready_pipe) != 0)
     return -1;
@@ -925,9 +934,10 @@ int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
         if (devnull > STDERR_FILENO)
           close(devnull);
       }
-      char id[16];
-      snprintf(id, sizeof(id), "%u", offer_id);
-      execl(gui_path, gui_path, "--offer", id, (char *)NULL);
+      if (input && dup2(input_fd, STDIN_FILENO) < 0)
+        _exit(127);
+      char *const argv[] = {(char *)gui_path, (char *)mode, (char *)argument, NULL};
+      execv(gui_path, argv);
       _exit(127);
     }
     close(ready_pipe[1]);
@@ -1031,3 +1041,13 @@ int spawn_scanner(const char *command, const char *scanner_args,
 }
 
 #endif
+
+int spawn_browser_popup_detached(const char *gui_path, unsigned int offer_id) {
+  char id[16];
+  snprintf(id, sizeof(id), "%u", offer_id);
+  return spawn_browser_gui(gui_path, "--offer", id, NULL);
+}
+
+int spawn_browser_batch_detached(const char *gui_path, FILE *input) {
+  return spawn_browser_gui(gui_path, "--browser-batch", NULL, input);
+}

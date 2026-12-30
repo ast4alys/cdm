@@ -7,19 +7,21 @@ use crate::{
     ipc::AddOptions,
     model::{
         Category, Dialog, Queue,
-        batch::{BatchAddDraft, MAX_BATCH_TEXT_BYTES},
+        batch::{BatchAddDraft, BrowserBatch, LinkKind, MAX_BATCH_TEXT_BYTES},
     },
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, WindowExt as _,
     button::ButtonVariants as _,
+    checkbox::Checkbox,
     input::{InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
-    select::{SearchableVec, SelectState},
+    pagination::Pagination,
+    select::{SearchableVec, SelectEvent, SelectState},
 };
 use gpui_kit::{
-    App, Context, Div, Entity, Focusable as _, PathPromptOptions, Render, Subscription, WeakEntity,
-    Window, div, prelude::*, px,
+    App, Context, Div, Entity, Focusable as _, PathPromptOptions, Render, SharedString,
+    Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 
 use super::{
@@ -32,6 +34,24 @@ use super::{
 
 impl RootView {
     pub(super) fn open_batch_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_batch_add(None, window, cx);
+    }
+
+    pub(super) fn open_browser_batch(
+        &mut self,
+        batch: BrowserBatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_batch_add(Some(batch), window, cx);
+    }
+
+    fn show_batch_add(
+        &mut self,
+        batch: Option<BrowserBatch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let model = &self.model.downloads;
         let queues = model
             .queues()
@@ -41,10 +61,15 @@ impl RootView {
             .collect();
         let categories = model.categories().to_vec();
         let add = &model.dialogs.add;
-        let folder = add.folder.clone();
+        let folder = if add.folder.is_empty() {
+            self.model.default_folder.clone()
+        } else {
+            add.folder.clone()
+        };
         let root = cx.entity().downgrade();
-        let view =
-            cx.new(|cx| BatchAddDialog::new(root.clone(), folder, queues, categories, window, cx));
+        let view = cx.new(|cx| {
+            BatchAddDialog::new(root.clone(), folder, queues, categories, batch, window, cx)
+        });
         self.model.downloads.dialogs.open(Dialog::BatchAdd);
         self.dialog_error = None;
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -103,6 +128,7 @@ struct BatchAddDialog {
     submitting: bool,
     import_error: Option<&'static str>,
     summary: Option<String>,
+    browser: Option<BrowserReview>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -112,6 +138,7 @@ impl BatchAddDialog {
         folder: String,
         queues: Vec<Queue>,
         categories: Vec<Category>,
+        batch: Option<BrowserBatch>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -162,6 +189,7 @@ impl BatchAddDialog {
             submitting: false,
             import_error: None,
             summary: None,
+            browser: batch.map(|batch| BrowserReview::new(batch, window, cx)),
             _subscriptions: subscriptions,
         }
     }
@@ -173,8 +201,28 @@ impl BatchAddDialog {
     fn is_ready(&self) -> bool {
         self.is_editable()
             && !self.importing
-            && !self.draft.preview().urls().is_empty()
+            && self.selected_urls().next().is_some()
             && self.draft.folder_error().is_none()
+    }
+
+    fn selected_urls(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        match &self.browser {
+            Some(browser) => Box::new(browser.batch.selected()),
+            None => Box::new(self.draft.preview().urls().iter().map(String::as_str)),
+        }
+    }
+
+    fn filter_browser_links(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = self.browser.as_mut() {
+            let value = review.kind.read(cx).selected_value();
+            let kind = LinkKind::CHOICES
+                .iter()
+                .find(|(_, label)| value.is_some_and(|value| value == label))
+                .map_or(LinkKind::All, |(kind, _)| *kind);
+            review.batch.filter(kind, &review.search.read(cx).value());
+            review.page = 1;
+            cx.notify();
+        }
     }
 
     fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -292,10 +340,9 @@ impl BatchAddDialog {
             ..Default::default()
         };
         let preview = self.draft.preview();
-        let requests: Vec<_> = preview
-            .urls()
-            .iter()
-            .map(|url| (url.clone(), destination_path(self.draft.folder(), url)))
+        let requests: Vec<_> = self
+            .selected_urls()
+            .map(|url| (url.to_owned(), destination_path(self.draft.folder(), url)))
             .collect();
         let invalid_lines = preview.invalid_lines();
         let duplicates = preview.duplicates();
@@ -336,52 +383,12 @@ impl BatchAddDialog {
         .detach();
     }
 
-    fn footer(&self, view: Entity<Self>, close: impl Fn(&mut Window, &mut App) + 'static) -> Div {
-        let finished = self.summary.is_some();
-        forms::download_footer(
-            components::button("batch-close")
-                .outline()
-                .caption(if self.is_editable() {
-                    "Cancel"
-                } else {
-                    "Close"
-                })
-                .on_click(move |_, window, cx| close(window, cx)),
-            div().when(!finished, |footer| {
-                footer.child(
-                    div().debug_selector(|| "batch-submit".into()).child(
-                        components::button("batch-submit")
-                            .primary()
-                            .caption(if self.submitting {
-                                "Adding…"
-                            } else {
-                                "Add downloads"
-                            })
-                            .disabled(!self.is_ready())
-                            .loading(self.submitting)
-                            .on_click(move |_, window, cx| {
-                                view.update(cx, |this, cx| this.submit(window, cx))
-                            }),
-                    ),
-                )
-            }),
-        )
-    }
-}
-
-impl Render for BatchAddDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editable = self.is_editable();
+    fn render_manual_urls(&self, editable: bool, cx: &mut Context<Self>) -> Div {
         let preview = self.draft.preview();
-        let narrow = window.viewport_size().width < px(FORM_WIDTH);
-        let folder_error = self.draft.folder_error().map(|error| error.message());
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .when_some(self.summary.clone(), |form, summary| {
-                form.child(Text::Body.style(div()).child(summary))
-            })
             .child(components::field(
                 "URLs and patterns",
                 Textarea::new(&self.input)
@@ -432,6 +439,57 @@ impl Render for BatchAddDialog {
                         cx,
                     )),
             )
+    }
+
+    fn footer(&self, view: Entity<Self>, close: impl Fn(&mut Window, &mut App) + 'static) -> Div {
+        let finished = self.summary.is_some();
+        forms::download_footer(
+            components::button("batch-close")
+                .outline()
+                .caption(if self.is_editable() {
+                    "Cancel"
+                } else {
+                    "Close"
+                })
+                .on_click(move |_, window, cx| close(window, cx)),
+            div().when(!finished, |footer| {
+                footer.child(
+                    div().debug_selector(|| "batch-submit".into()).child(
+                        components::button("batch-submit")
+                            .primary()
+                            .caption(if self.submitting {
+                                "Adding…"
+                            } else {
+                                "Add downloads"
+                            })
+                            .disabled(!self.is_ready())
+                            .loading(self.submitting)
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |this, cx| this.submit(window, cx))
+                            }),
+                    ),
+                )
+            }),
+        )
+    }
+}
+
+impl Render for BatchAddDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editable = self.is_editable();
+        let narrow = window.viewport_size().width < px(FORM_WIDTH);
+        let folder_error = self.draft.folder_error().map(|error| error.message());
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.summary.clone(), |form, summary| {
+                form.child(Text::Body.style(div()).child(summary))
+            })
+            .child(match &self.browser {
+                Some(review) => review.render(editable, cx),
+                None => self.render_manual_urls(editable, cx),
+            })
             .child(components::field(
                 "Save to",
                 forms::destination_controls(
@@ -476,6 +534,140 @@ impl Render for BatchAddDialog {
     }
 }
 
+struct BrowserReview {
+    batch: BrowserBatch,
+    kind: Entity<SelectState<SearchableVec<String>>>,
+    search: Entity<InputState>,
+    page: usize,
+    _subscriptions: [Subscription; 2],
+}
+
+impl BrowserReview {
+    fn new(batch: BrowserBatch, window: &mut Window, cx: &mut Context<BatchAddDialog>) -> Self {
+        let kind = cx.new(|cx| {
+            let labels = LinkKind::CHOICES
+                .map(|(_, label)| label.to_owned())
+                .to_vec();
+            SelectState::new(
+                SearchableVec::new(labels),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let search = forms::new_input(window, cx, "", "Filter URL");
+        let subscriptions = [
+            cx.subscribe(&kind, |dialog, _, event: &SelectEvent<_>, cx| {
+                if matches!(event, SelectEvent::Confirm(_)) {
+                    dialog.filter_browser_links(cx);
+                }
+            }),
+            cx.subscribe(&search, |dialog, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    dialog.filter_browser_links(cx);
+                }
+            }),
+        ];
+        Self {
+            batch,
+            kind,
+            search,
+            page: 1,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn render(&self, editable: bool, cx: &mut Context<BatchAddDialog>) -> Div {
+        const PAGE_SIZE: usize = 6;
+        let matches: Vec<_> = self.batch.matching().collect();
+        let selected = matches
+            .iter()
+            .filter(|url| self.batch.is_selected(url))
+            .count();
+        let pages = matches.len().div_ceil(PAGE_SIZE);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div().w_32().child(
+                            components::select("batch-file-type", "File type", &self.kind, cx)
+                                .disabled(!editable),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            components::input("batch-link-search", &self.search)
+                                .aria_label("Filter URL")
+                                .disabled(!editable)
+                                .w_full(),
+                        ),
+                    ),
+            )
+            .when(self.batch.truncated(), |review| {
+                review.child(
+                    Text::Help
+                        .style(div())
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Some page links exceeded the collection limits."),
+                )
+            })
+            .child(
+                Text::Help
+                    .style(div())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if matches.is_empty() {
+                        "No links match these filters.".to_owned()
+                    } else {
+                        format!("{selected} of {} matching links selected", matches.len())
+                    }),
+            )
+            .children(
+                matches
+                    .into_iter()
+                    .skip((self.page - 1) * PAGE_SIZE)
+                    .take(PAGE_SIZE)
+                    .map(|url| {
+                        let label = SharedString::from(url.to_owned());
+                        let checked = self.batch.is_selected(url);
+                        let target = label.clone();
+                        Checkbox::new(label.clone())
+                            .checked(checked)
+                            .disabled(!editable)
+                            .accessibility_label(label.clone())
+                            .tooltip(label.clone())
+                            .child(div().min_w_0().truncate().child(label))
+                            .on_change(cx.listener(move |dialog, checked, _, cx| {
+                                if let Some(review) = dialog.browser.as_mut() {
+                                    review.batch.set_selected(&target, *checked);
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+            )
+            .when(pages > 1, |review| {
+                review.child(
+                    Pagination::new("batch-link-pages")
+                        .small()
+                        .visible_pages(3)
+                        .current_page(self.page)
+                        .total_pages(pages)
+                        .disabled(!editable)
+                        .on_click(cx.listener(|dialog, page, _, cx| {
+                            if let Some(review) = dialog.browser.as_mut() {
+                                review.page = *page;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+    }
+}
+
 fn read_url_list(path: &Path) -> Result<String, &'static str> {
     if !path
         .extension()
@@ -503,6 +695,58 @@ mod tests {
     use super::*;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{ClipboardItem, Modifiers, TestAppContext};
+
+    #[gpui_kit::test]
+    fn browser_batch_filters_links_and_submits_only_checked_matches(cx: &mut TestAppContext) {
+        const SKIP: &str = "https://example.com/skip.MP4?token=1";
+        const KEEP: &str = "https://example.com/keep[01-02].webm";
+        const ARCHIVE: &str = "https://example.com/file.zip";
+        let (root, cx) = crate::ui::add_root_window(cx);
+        cx.update(|window, cx| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "urls": [SKIP, KEEP, ARCHIVE], "truncated": false,
+            }))
+            .unwrap();
+            let batch = BrowserBatch::parse(&bytes).unwrap();
+            root.update(cx, |root, cx| root.open_browser_batch(batch, window, cx));
+            window.render_frame(cx);
+            assert_eq!(window.find_by_label(SKIP).checked(), Some(true));
+        });
+        let file_type = cx.update(|window, _| window.find("batch-file-type").bounds().center());
+        cx.simulate_click(file_type, Modifiers::none());
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("down enter");
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label(ARCHIVE).is_none());
+        });
+        let skip = cx.update(|window, _| window.find_by_label(SKIP).bounds().center());
+        cx.simulate_click(skip, Modifiers::none());
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_by_label(SKIP).checked(), Some(false));
+        });
+        let search = cx.update(|window, _| window.find_by_label("Filter URL").bounds().center());
+        cx.simulate_click(search, Modifiers::none());
+        cx.simulate_keystrokes("s k i p");
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_by_label("Add downloads").disabled(), Some(true));
+            assert!(window.try_find_by_label(KEEP).is_none());
+        });
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_by_label(SKIP).checked(), Some(false));
+        });
+        let submit = cx.debug_bounds("batch-submit").unwrap();
+        cx.simulate_click(submit.center(), Modifiers::none());
+        root.read_with(cx, |root, _| {
+            let rows = root.model.downloads.rows();
+            assert!(rows.iter().any(|row| row.url == KEEP));
+            assert!(!rows.iter().any(|row| row.url == SKIP || row.url == ARCHIVE));
+        });
+    }
 
     #[gpui_kit::test]
     fn batch_add_from_toolbar_previews_pasted_ranges_and_validation(cx: &mut TestAppContext) {

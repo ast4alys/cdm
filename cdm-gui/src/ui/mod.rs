@@ -38,12 +38,12 @@ pub fn run_offer(offer_id: u32) -> Result<(), String> {
 }
 
 /// Starts the GPUI Kit application and opens the main window.
-pub fn run() {
+pub fn run(browser_batch: Option<crate::model::batch::BrowserBatch>) {
     gpui_kit::application()
         // The app uses the full Lucide catalog for navigation, toolbar, and row
         // icons, so register AllAssets rather than the default component subset.
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             // GPUI recommends ClearType-style subpixel antialiasing on Linux,
             // which leaves colored fringes on glyph edges at interface sizes.
@@ -62,7 +62,7 @@ pub fn run() {
                 size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)),
             );
             let tiling = crate::platform::is_tiling_session();
-            gpui_kit::open_window(
+            let (handle, view) = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
                     titlebar: Some(crate::platform::main_window_titlebar()),
@@ -76,6 +76,19 @@ pub fn run() {
                 |window, cx| cx.new(|cx| RootView::new(window, cx, tiling)),
             )
             .expect("failed to open the CDM window");
+            if let Some(batch) = browser_batch {
+                handle
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.open_browser_batch(batch, window, cx);
+                        });
+                        window.on_next_frame(|window, _| {
+                            window.refresh();
+                            window.on_next_frame(|_, _| crate::platform::report_browser_ready());
+                        });
+                    })
+                    .expect("failed to open the browser batch dialog");
+            }
             cx.activate(true);
         });
 }

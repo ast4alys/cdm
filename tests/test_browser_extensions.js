@@ -47,6 +47,7 @@ async function verify(directory, globalName, expectedBrowser) {
   let menuListener;
   const menuItems = [];
   const messages = [];
+  const batches = [];
   const hellos = [];
   const canceled = [];
   const badges = [];
@@ -89,6 +90,11 @@ async function verify(directory, globalName, expectedBrowser) {
     },
     runtime: {getURL: name => `extension://cdm/${name}`,
       onMessage: {addListener(listener) { runtimeListener = listener; }}, onInstalled: {addListener(listener) { installListener = listener; }},
+      async sendNativeMessage(name, message) {
+        assert.equal(name, "org.cdm.browser");
+        batches.push(structuredClone(message));
+        return {type: "batch_opened"};
+      },
       connectNative(name) {
       assert.equal(name, "org.cdm.browser");
       return port;
@@ -123,7 +129,13 @@ async function verify(directory, globalName, expectedBrowser) {
         legacyMediaScript = false;
         return Promise.resolve();
       },
-      executeScript({target, world, func}) {
+      executeScript({target, world, func, args}) {
+        if (func.name === "collectPageLinks") {
+          assert.equal(world, undefined, "collection must use the isolated world");
+          assert.deepEqual(Object.keys(target), ["tabId"]);
+          assert.equal(target.tabId, 7);
+          return Promise.resolve([{result: func(...args)}]);
+        }
         assert.equal(world, "MAIN");
         assert.equal(target.tabId, 7);
         assert.deepEqual(Array.from(target.frameIds), [0]);
@@ -195,13 +207,15 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(typeof installListener, "function");
   assert.equal(typeof menuListener, "function");
   await installListener();
-  assert.equal(menuItems.length, 2);
+  assert.equal(menuItems.length, 3);
   assert.deepEqual(Array.from(menuItems[0].contexts), ["link"]);
   assert.deepEqual(Array.from(menuItems[1].contexts), ["page"]);
   assert.deepEqual(Array.from(menuItems[0].targetUrlPatterns),
                    ["http://*/*", "https://*/*"]);
+  assert.equal(menuItems[2].id, "cdm-download-all-links");
+  assert.equal(menuItems[2].title, "Download all links with CDM");
   await installListener();
-  assert.equal(menuItems.length, 2, "install/update must replace menu items");
+  assert.equal(menuItems.length, 3, "install/update must replace menu items");
   assert.equal(legacyMediaScript, false);
   assert(headerOptions.includes("requestHeaders"));
   assert.equal(headerOptions.includes("extraHeaders"), true,
@@ -235,6 +249,64 @@ async function verify(directory, globalName, expectedBrowser) {
   await downloadListener({id: 9, state: "in_progress",
     url: "https://example.invalid/private.zip", filename: "private.zip"});
   assert.equal(messages.at(-1).cookie, "session=fixture");
+  const element = (localName, raw, currentSrc) => ({
+    localName, currentSrc,
+    getAttribute(name) {
+      return name === (localName === "a" ? "href" : "src") ? raw : null;
+    }
+  });
+  let pageElements = [
+    element("a", "../file.zip"),
+    element("a", "https://example.invalid/file.zip"),
+    element("a", "https://example.invalid/file.zip?alternate=1"),
+    element("a", "https://example.invalid/file.zip#section#"),
+    element("a", "https://elsewhere.invalid/doc.pdf"),
+    element("a", "http://elsewhere.invalid/plain.pdf"),
+    ...["javascript:void(0)", "mailto:test@example.invalid", "blob:https://example.invalid/id",
+        "data:text/plain,fixture", "ftp://example.invalid/file", "#", " ", "/empty#",
+        "https://user:password@example.invalid/"].map(url => element("a", url)),
+    element("video", "/fallback.webm", "https://cdn.invalid/current.mp4"),
+    element("source", "https://cdn.invalid/current.mp4"),
+    element("audio", "/sound.mp3"),
+    element("img", null, "https://example.invalid/photo.webp")
+  ];
+  sandbox.location = {href: activeTabUrl};
+  sandbox.document = {
+    baseURI: "https://example.invalid/assets/",
+    querySelectorAll(selector) {
+      assert.equal(selector, "a[href], video, audio, img, source[src], track[src]");
+      return pageElements;
+    }
+  };
+  const clickBatch = () => menuListener({menuItemId: "cdm-download-all-links"},
+    {id: 7, url: activeTabUrl});
+  const cookieReadsBeforeBatch = cookieReads;
+  const permissionRequestsBeforeBatch = permissionRequests.length;
+  await clickBatch();
+  assert.deepEqual(batches[0], {type: "batch_add", truncated: false, urls: [
+    "https://example.invalid/file.zip", "https://example.invalid/file.zip?alternate=1",
+    "https://example.invalid/file.zip#section#",
+    "https://elsewhere.invalid/doc.pdf", "http://elsewhere.invalid/plain.pdf",
+    "https://cdn.invalid/current.mp4", "https://example.invalid/fallback.webm",
+    "https://example.invalid/sound.mp3", "https://example.invalid/photo.webp"
+  ]});
+  assert.equal(cookieReads, cookieReadsBeforeBatch);
+  assert.equal(permissionRequests.length, permissionRequestsBeforeBatch);
+  pageElements = Array.from({length: 501}, (_, i) => element("a", `/file${i}.pdf`));
+  await clickBatch();
+  assert.equal(batches[1].urls.length, 500);
+  assert.equal(batches[1].truncated, true);
+  pageElements = Array.from({length: 500}, (_, i) =>
+    element("a", `/${i}/${"x".repeat(2000)}`));
+  await clickBatch();
+  assert(batches[2].urls.length < 500);
+  assert.equal(batches[2].truncated, true);
+  assert(Buffer.byteLength(JSON.stringify(batches[2])) <= 512 * 1024);
+  pageElements = [];
+  await clickBatch();
+  sandbox.location = {href: "https://elsewhere.invalid/"};
+  await clickBatch();
+  assert.equal(batches.length, 3, "empty or changed pages must not be sent");
   assert.equal(messages.at(-1).user_agent, "Browser UA");
   assert.equal(messages.at(-1).referer, "https://example.invalid/page");
   assert.equal(messages.at(-1).referrer, "https://example.invalid/page");
