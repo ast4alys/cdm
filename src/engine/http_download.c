@@ -91,6 +91,7 @@ typedef struct {
   bool ready, resumable, parallel, probe_claimed;
   bool effective_context;
   RequestKind starting_request;
+  char failure[256];
 } DownloadJob;
 
 typedef struct {
@@ -728,8 +729,8 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
       worker->content_length = length;
     } else if (header_value(value, sizeof(value), data, bytes, "Accept-Ranges:")) {
       worker->advertised_ranges = strcasecmp(value, "bytes") == 0;
-    } else if (header_value(value, sizeof(value), data, bytes, "Content-Type:")) {
-      worker->response.html_response = strncasecmp(value, "text/html", 9) == 0;
+    } else if (header_value(worker->response.content_type, sizeof(worker->response.content_type), data, bytes, "Content-Type:")) {
+      worker->response.html_response = strncasecmp(worker->response.content_type, "text/html", 9) == 0;
     } else if (header_value(value, sizeof(value), data, bytes, "Content-Encoding:")) {
       worker->incompatible_encoding |= strcasecmp(value, "identity") != 0;
     } else if (header_value(worker->response.etag, sizeof(worker->response.etag),
@@ -1160,6 +1161,9 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
   }
   if (worker->status == 401 || worker->status == 403 || worker->status == 410 ||
       worker->unexpected_html) {
+    if (worker->status >= 400)
+      snprintf(job->failure, sizeof(job->failure), "HTTP %ld · %s",
+               worker->status, DOWNLOAD_ADDRESS_EXPIRED_ERROR);
     job->error = ENGINE_ADDRESS_EXPIRED;
     goto finished;
   }
@@ -1185,6 +1189,11 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
   if (job->error || stopped(job))
     goto finished;
 
+  if (timed_out) {
+    snprintf(job->failure, sizeof(job->failure), "Timeout");
+  } else if (worker->status >= 400) {
+    snprintf(job->failure, sizeof(job->failure), "HTTP %ld", worker->status);
+  }
   if (rate_limited) {
     if (job->rate_failures < MAX_RETRIES)
       job->rate_failures++;
@@ -1532,6 +1541,7 @@ static int run_job(DownloadJob *job) {
 int http_download_run(Download *download, const RequestContext *request,
                       FileHandle file, ByteInterval *complete, size_t count,
                       HttpPrepareOutput prepare) {
+  queue_manager_set_site_error(download->id, "");
   DownloadJob job = {.download = download, .request = request, .prepare = prepare,
                      .file = file, .complete = complete, .complete_count = count,
                      .complete_capacity = count, .ceiling = 1, .limit = 1,
@@ -1614,6 +1624,11 @@ int http_download_run(Download *download, const RequestContext *request,
   }
   if (job.file != INVALID_FILE_HANDLE)
     file_close(job.file);
+  if (result != 0 && !stopped(&job) && job.failure[0]) {
+    char existing[256];
+    if (!queue_manager_get_error(download->id, existing, sizeof(existing)) || !existing[0])
+      queue_manager_set_site_error(download->id, job.failure);
+  }
   int64_t remaining_delay = job.retry_at - dm_monotonic_ms();
   if (result != 0 && !stopped(&job) && remaining_delay > 0) {
     time_t now = time(NULL);

@@ -49,7 +49,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 /// Protocol version advertised by this client's build of the daemon.
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 
 /// Maximum request payload accepted by the daemon (`IPC_MAX_FRAME_SIZE`).
 pub const MAX_FRAME_SIZE: u32 = 32 * 1024;
@@ -165,6 +165,10 @@ pub enum MsgType {
     BrowserConfirmAutoV1 = 82,
     ReplaceAddressV1 = 83,
     RefreshWaitV1 = 84,
+    AddDownloadV4 = 85,
+    BrowserConfirmCategoryV1 = 86,
+    AssignCategoryV1 = 87,
+    ListPageWithCategoryV2 = 88,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -241,6 +245,10 @@ impl TryFrom<u32> for MsgType {
             82 => BrowserConfirmAutoV1,
             83 => ReplaceAddressV1,
             84 => RefreshWaitV1,
+            85 => AddDownloadV4,
+            86 => BrowserConfirmCategoryV1,
+            87 => AssignCategoryV1,
+            88 => ListPageWithCategoryV2,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }
@@ -376,6 +384,7 @@ pub struct DownloadRecord {
     pub total_size: Option<u64>,
     /// Populated only by category-carrying page responses (type 55/62).
     pub category_id: u32,
+    pub error: String,
 }
 
 /// Decoded `MSG_GET_DETAILS` / `MSG_GET_DETAILS_V2` response.
@@ -472,6 +481,7 @@ pub struct AddOptions {
     /// Route through the category table (type 50 only). The daemon requires
     /// `auto_filename` to be set as well.
     pub auto_directory: bool,
+    pub category_id: u32,
 }
 
 /// Reply to an add-download request.
@@ -732,7 +742,16 @@ pub fn encode_add_download(
         });
     }
 
-    let msg_type = if version >= 6 {
+    if options.category_id != 0 && version < 23 {
+        return Err(IpcError::Unsupported {
+            feature: "category assignment",
+            required: 23,
+            daemon: version,
+        });
+    }
+    let msg_type = if options.category_id != 0 {
+        MsgType::AddDownloadV4
+    } else if version >= 6 {
         MsgType::AddDownloadV3
     } else if version >= 3 {
         MsgType::AddDownloadV2
@@ -767,6 +786,9 @@ fn add_options_json(version: u16, options: &AddOptions, auto_filename: bool) -> 
         map.insert("auto_filename".into(), Value::Bool(auto_filename));
         if version >= 6 {
             map.insert("auto_directory".into(), Value::Bool(options.auto_directory));
+        }
+        if version >= 23 && options.category_id != 0 {
+            map.insert("category_id".into(), Value::from(options.category_id));
         }
         if options.queue_id > 0 {
             map.insert("queue_id".into(), Value::from(options.queue_id));
@@ -925,6 +947,7 @@ fn read_download_row<S: ByteSource + ?Sized>(
         progress,
         total_size,
         category_id,
+        error: String::new(),
     })
 }
 
@@ -1219,10 +1242,30 @@ impl IpcClient {
         if self.version < 7 {
             return self.list_page(offset, limit);
         }
-        self.send(&encode_list_page_with_category(offset, limit))?;
+        let with_error = self.version >= 23;
+        let request = if with_error {
+            let mut payload = offset.to_ne_bytes().to_vec();
+            payload.extend(limit.to_ne_bytes());
+            frame(MsgType::ListPageWithCategoryV2, payload)?
+        } else {
+            encode_list_page_with_category(offset, limit)
+        };
+        self.send(&request)?;
         let total = read_u32(&mut self.stream)?;
         let returned = read_u32(&mut self.stream)?;
-        let rows = read_download_rows(&mut self.stream, returned, true, true, LIST_PAGE_MAX)?;
+        if returned > LIST_PAGE_MAX {
+            return Err(IpcError::Protocol(format!(
+                "response has {returned} rows, limit is {LIST_PAGE_MAX}"
+            )));
+        }
+        let mut rows = Vec::with_capacity(returned as usize);
+        for _ in 0..returned {
+            let mut row = read_download_row(&mut self.stream, true, true)?;
+            if with_error {
+                row.error = read_string(&mut self.stream, MAX_V2_ERROR_LEN)?;
+            }
+            rows.push(row);
+        }
         Ok(Page { total, rows })
     }
 
@@ -1293,6 +1336,21 @@ impl IpcClient {
             };
             Ok(AddOutcome { result, id })
         }
+    }
+
+    pub fn assign_category(&mut self, category: u32, ids: &[u32]) -> Result<IpcResult> {
+        if self.version < 23 {
+            return Err(IpcError::Unsupported {
+                feature: "category assignment",
+                required: 23,
+                daemon: self.version,
+            });
+        }
+        let payload = std::iter::once(&category)
+            .chain(ids)
+            .flat_map(|id| id.to_ne_bytes())
+            .collect();
+        self.command(&frame(MsgType::AssignCategoryV1, payload)?)
     }
 
     /// Ask the daemon to reload the saved configuration.
@@ -1680,6 +1738,7 @@ mod tests {
             auth_password: Some("secret".into()),
             queue_id: 2,
             auto_directory: true,
+            category_id: 0,
         };
         let frame = encode_add_download(
             PROTOCOL_VERSION,
@@ -1717,6 +1776,30 @@ mod tests {
         assert_eq!(json["speed_limit_bps"].as_u64(), Some(4096));
         assert_eq!(json["auth_user"], "user");
         assert_eq!(json["auth_password"], "secret");
+    }
+
+    #[test]
+    fn category_override_uses_the_versioned_add_payload() {
+        let options = AddOptions {
+            category_id: 7,
+            ..AddOptions::default()
+        };
+        assert!(matches!(
+            encode_add_download(22, "https://example.com/a", "/tmp/a", &options, true),
+            Err(IpcError::Unsupported { required: 23, .. })
+        ));
+        let frame =
+            encode_add_download(23, "https://example.com/a", "/tmp/a", &options, true).unwrap();
+        assert_eq!(
+            decode_header(&frame[..8]).unwrap().msg_type,
+            MsgType::AddDownloadV4
+        );
+        let mut reader = WireReader::new(&frame[8..]);
+        read_string(&mut reader, MAX_URL_LEN).unwrap();
+        read_string(&mut reader, MAX_PATH_LEN).unwrap();
+        let json: Value =
+            serde_json::from_str(&read_string(&mut reader, MAX_OPTIONS_JSON).unwrap()).unwrap();
+        assert_eq!(json["category_id"], 7);
     }
 
     #[test]

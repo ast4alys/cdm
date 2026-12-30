@@ -526,6 +526,261 @@ pub const FIELDS: &[FieldMeta] = &[
         computed: false,
         choices: &[],
     },
+    FieldMeta {
+        key: "categories.auto_route",
+        ty: FieldType::Boolean,
+        default: "false",
+        min: 0,
+        max: 0,
+        max_len: 0,
+        section: "Categories",
+        label: "Route downloads to category subfolders",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.videos_extensions",
+        ty: FieldType::String,
+        default: "mp4,mkv,webm,avi,mov,flv,ts,m4v",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Videos extensions",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.videos_mime",
+        ty: FieldType::String,
+        default: "video/*",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Videos MIME hints",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.videos_folder",
+        ty: FieldType::String,
+        default: "Videos",
+        min: 0,
+        max: 0,
+        max_len: 127,
+        section: "Categories",
+        label: "Videos subfolder",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.audio_extensions",
+        ty: FieldType::String,
+        default: "mp3,flac,wav,aac,ogg,m4a,opus",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Audio extensions",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.audio_mime",
+        ty: FieldType::String,
+        default: "audio/*,application/ogg",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Audio MIME hints",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.audio_folder",
+        ty: FieldType::String,
+        default: "Audio",
+        min: 0,
+        max: 0,
+        max_len: 127,
+        section: "Categories",
+        label: "Audio subfolder",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.compressed_extensions",
+        ty: FieldType::String,
+        default: "zip,rar,7z,tar,gz,xz,bz2,zst",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Compressed extensions",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.compressed_mime",
+        ty: FieldType::String,
+        default: "application/zip,application/vnd.rar,application/x-rar-compressed,application/x-7z-compressed,application/x-tar,application/gzip,application/x-gzip,application/x-xz,application/x-bzip2,application/zstd",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Compressed MIME hints",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.compressed_folder",
+        ty: FieldType::String,
+        default: "Compressed",
+        min: 0,
+        max: 0,
+        max_len: 127,
+        section: "Categories",
+        label: "Compressed subfolder",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.documents_extensions",
+        ty: FieldType::String,
+        default: "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,csv,epub",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Documents extensions",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.documents_mime",
+        ty: FieldType::String,
+        default: "text/plain,text/markdown,text/csv,application/pdf,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,application/vnd.openxmlformats-*,application/epub+zip",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Documents MIME hints",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.documents_folder",
+        ty: FieldType::String,
+        default: "Documents",
+        min: 0,
+        max: 0,
+        max_len: 127,
+        section: "Categories",
+        label: "Documents subfolder",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.programs_extensions",
+        ty: FieldType::String,
+        default: "exe,msi,dmg,appimage,deb,rpm,pkg,bin,iso",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Programs extensions",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.programs_mime",
+        ty: FieldType::String,
+        default: "application/x-msdownload,application/x-msi,application/x-apple-diskimage,application/vnd.appimage,application/vnd.debian.binary-package,application/x-rpm,application/x-iso9660-image",
+        min: 0,
+        max: 0,
+        max_len: 511,
+        section: "Categories",
+        label: "Programs MIME hints",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.programs_folder",
+        ty: FieldType::String,
+        default: "Programs",
+        min: 0,
+        max: 0,
+        max_len: 127,
+        section: "Categories",
+        label: "Programs subfolder",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
+    FieldMeta {
+        key: "categories.general_folder",
+        ty: FieldType::String,
+        default: "General",
+        min: 0,
+        max: 0,
+        max_len: 127,
+        section: "Categories",
+        label: "General / Other subfolder",
+        apply: Apply::New,
+        restart_required: false,
+        secret: false,
+        computed: false,
+        choices: &[],
+    },
 ];
 
 /// Look up generated metadata for a dotted settings key.
@@ -723,4 +978,103 @@ pub const UPDATE_BASE_URL: StringField = StringField {
 pub const UPDATE_PINNED_VERSION: StringField = StringField {
     default: "",
     max_len: 63,
+};
+
+/// categories.auto_route
+pub const CATEGORIES_AUTO_ROUTE_DEFAULT: bool = false;
+
+/// categories.videos_extensions
+pub const CATEGORIES_VIDEOS_EXTENSIONS: StringField = StringField {
+    default: "mp4,mkv,webm,avi,mov,flv,ts,m4v",
+    max_len: 511,
+};
+
+/// categories.videos_mime
+pub const CATEGORIES_VIDEOS_MIME: StringField = StringField {
+    default: "video/*",
+    max_len: 511,
+};
+
+/// categories.videos_folder
+pub const CATEGORIES_VIDEOS_FOLDER: StringField = StringField {
+    default: "Videos",
+    max_len: 127,
+};
+
+/// categories.audio_extensions
+pub const CATEGORIES_AUDIO_EXTENSIONS: StringField = StringField {
+    default: "mp3,flac,wav,aac,ogg,m4a,opus",
+    max_len: 511,
+};
+
+/// categories.audio_mime
+pub const CATEGORIES_AUDIO_MIME: StringField = StringField {
+    default: "audio/*,application/ogg",
+    max_len: 511,
+};
+
+/// categories.audio_folder
+pub const CATEGORIES_AUDIO_FOLDER: StringField = StringField {
+    default: "Audio",
+    max_len: 127,
+};
+
+/// categories.compressed_extensions
+pub const CATEGORIES_COMPRESSED_EXTENSIONS: StringField = StringField {
+    default: "zip,rar,7z,tar,gz,xz,bz2,zst",
+    max_len: 511,
+};
+
+/// categories.compressed_mime
+pub const CATEGORIES_COMPRESSED_MIME: StringField = StringField {
+    default: "application/zip,application/vnd.rar,application/x-rar-compressed,application/x-7z-compressed,application/x-tar,application/gzip,application/x-gzip,application/x-xz,application/x-bzip2,application/zstd",
+    max_len: 511,
+};
+
+/// categories.compressed_folder
+pub const CATEGORIES_COMPRESSED_FOLDER: StringField = StringField {
+    default: "Compressed",
+    max_len: 127,
+};
+
+/// categories.documents_extensions
+pub const CATEGORIES_DOCUMENTS_EXTENSIONS: StringField = StringField {
+    default: "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,csv,epub",
+    max_len: 511,
+};
+
+/// categories.documents_mime
+pub const CATEGORIES_DOCUMENTS_MIME: StringField = StringField {
+    default: "text/plain,text/markdown,text/csv,application/pdf,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,application/vnd.openxmlformats-*,application/epub+zip",
+    max_len: 511,
+};
+
+/// categories.documents_folder
+pub const CATEGORIES_DOCUMENTS_FOLDER: StringField = StringField {
+    default: "Documents",
+    max_len: 127,
+};
+
+/// categories.programs_extensions
+pub const CATEGORIES_PROGRAMS_EXTENSIONS: StringField = StringField {
+    default: "exe,msi,dmg,appimage,deb,rpm,pkg,bin,iso",
+    max_len: 511,
+};
+
+/// categories.programs_mime
+pub const CATEGORIES_PROGRAMS_MIME: StringField = StringField {
+    default: "application/x-msdownload,application/x-msi,application/x-apple-diskimage,application/vnd.appimage,application/vnd.debian.binary-package,application/x-rpm,application/x-iso9660-image",
+    max_len: 511,
+};
+
+/// categories.programs_folder
+pub const CATEGORIES_PROGRAMS_FOLDER: StringField = StringField {
+    default: "Programs",
+    max_len: 127,
+};
+
+/// categories.general_folder
+pub const CATEGORIES_GENERAL_FOLDER: StringField = StringField {
+    default: "General",
+    max_len: 127,
 };

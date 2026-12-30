@@ -30,6 +30,8 @@ typedef struct {
   unsigned char id[16];
 } FileIdentity;
 
+/* Create one subfolder under a validated download directory. */
+bool file_download_create_subfolder(const char *base_path, const char *name);
 /* Capture the identity at exclusive creation. Use it for later job mutations. */
 int file_download_reserve(const char *path, uint64_t size, FileIdentity *identity);
 FileHandle file_download_open_owned(const char *path, const FileIdentity *identity);

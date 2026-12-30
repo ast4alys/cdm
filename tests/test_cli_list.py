@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise paged CLI history and recorded total size against a local daemon."""
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import pty
@@ -9,7 +10,53 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+
+class DocumentHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        payload = b"Category test contents"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+def check_categories(cdm, env, root, database):
+    explicit = root / "explicit"
+    explicit.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), DocumentHandler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            for name, folder, category, target in [
+                ("attachment", [], "Documents", root / "Papers" / "attachment"),
+                ("clip.MP4", [str(explicit)], "Videos", explicit / "clip.MP4"),
+            ]:
+                url = f"http://127.0.0.1:{server.server_port}/{name}"
+                result = subprocess.run([cdm, "cli", "add", url, *folder], env=env,
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode == 0, result
+                deadline = time.monotonic() + 10
+                with sqlite3.connect(database) as db:
+                    while time.monotonic() < deadline:
+                        row = db.execute(
+                            "SELECT d.status,d.dest_path,c.name FROM downloads d "
+                            "JOIN categories c ON c.id=d.category_id WHERE d.url=?", (url,),
+                        ).fetchone()
+                        if row and row[0] == "DONE":
+                            break
+                        time.sleep(0.05)
+                assert row == ("DONE", str(target), category), row
+                assert target.read_bytes() == b"Category test contents"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def main(cdm: str) -> None:
@@ -19,6 +66,11 @@ def main(cdm: str) -> None:
         runtime.mkdir(mode=0o700)
         env = dict(os.environ, HOME=temporary, XDG_RUNTIME_DIR=str(runtime),
                    DOWNLOADMGR_ROOT=temporary)
+        config = root / ".local/share/cdm/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text(f'[downloads]\ndefault_directory = "{root}"\n'
+                          '[categories]\nauto_route = true\ndocuments_folder = "Papers"\n',
+                          encoding="utf-8")
         master, slave = pty.openpty()
         daemon = subprocess.Popen([cdm, "daemon"], stdin=slave,
                                   stdout=subprocess.DEVNULL,
@@ -66,6 +118,7 @@ def main(cdm: str) -> None:
             assert len(rows) == 51
             assert [int(row[0]) for row in rows[1:]] == list(range(100, 0, -2))
             assert all(row[1] == "DONE" for row in rows[1:])
+            check_categories(cdm, env, root, database)
         finally:
             daemon.send_signal(signal.SIGTERM)
             daemon.wait(timeout=5)

@@ -133,6 +133,7 @@ static int download_thread_fn(void *arg) {
     dl->next_retry_at = 0;
     queue_manager_update_status(dl->id, DOWNLOAD_ERROR);
     db_update_status(dl->id, "ERROR");
+    queue_manager_set_site_error(dl->id, "Checksum or size verification failed");
     ipc_broadcast_status(dl->id, "Verification failed", dl->progress);
     LOG_WARN("Download %u failed verification – not retrying, file removed",
              dl->id);
@@ -145,11 +146,17 @@ static int download_thread_fn(void *arg) {
       rc == -10 || rc == ENGINE_ADDRESS_EXPIRED || rc == ENGINE_PROXY_AUTH_REQUIRED) {
     dl->retry_count = 0;
     dl->next_retry_at = 0;
-    if (rc == ENGINE_ADDRESS_EXPIRED)
-      queue_manager_set_site_error(dl->id, DOWNLOAD_ADDRESS_EXPIRED_ERROR);
+    if (rc == ENGINE_ADDRESS_EXPIRED) {
+      char reason[256];
+      if (!queue_manager_get_error(dl->id, reason, sizeof(reason)) ||
+          !strstr(reason, DOWNLOAD_ADDRESS_EXPIRED_ERROR))
+        queue_manager_set_site_error(dl->id, DOWNLOAD_ADDRESS_EXPIRED_ERROR);
+    }
     if (rc == ENGINE_PROXY_AUTH_REQUIRED)
       queue_manager_set_site_error(
           dl->id, "Proxy authentication required (HTTP 407). Check the proxy settings and credentials.");
+    if (rc == -5)
+      queue_manager_set_site_error(dl->id, "Fresh browser session required");
     if (rc == -8)
       queue_manager_set_site_error(dl->id, "External site downloads are no longer supported");
     if (rc == -6) {

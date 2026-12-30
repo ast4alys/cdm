@@ -1,8 +1,7 @@
 //! Logical geometry and text roles for the desktop interface.
 
-use gpui_kit::{FontWeight, Styled, px};
+use gpui_kit::{FontWeight, Rems, Styled, px, rems};
 
-pub(super) const MICRO: f32 = 2.;
 pub(super) const LABEL_GAP: f32 = 4.;
 pub(super) const GAP: f32 = 8.;
 pub(super) const INSET: f32 = 12.;
@@ -36,11 +35,12 @@ pub(super) const SEARCH_MIN: f32 = 160.;
 pub(super) const SEARCH_MAX: f32 = 240.;
 pub(super) const FORM_WIDTH: f32 = 480.;
 pub(super) const STACK_BROWSE_AT: f32 = 400.;
-pub(super) const SETTINGS_WIDTH: f32 = 720.;
-pub(super) const SETTINGS_COLUMNS_AT: f32 = 560.;
-pub(super) const SETTINGS_LABEL: f32 = 192.;
+pub(super) const SETTINGS_WIDTH: Rems = rems(64.);
+pub(super) const SETTINGS_COLUMNS_AT: Rems = rems(42.);
+pub(super) const SETTINGS_LABEL: Rems = rems(16.);
 pub(super) const SETTINGS_SELECT: f32 = 224.;
-pub(super) const SETTINGS_NUMBER: f32 = 80.;
+pub(super) const SETTINGS_NUMBER: Rems = rems(8.);
+pub(super) const SETTINGS_TEXT: Rems = rems(36.);
 
 pub(crate) const FONT_FAMILY: &str = "Inter";
 pub(crate) const MONO_FONT_FAMILY: &str = "JetBrains Mono";
@@ -122,6 +122,7 @@ pub(super) const ETA_COLUMN: f32 = 76.;
 pub(super) const SPEED_COLUMN: f32 = 100.;
 pub(super) const SIZE_COLUMN: f32 = 88.;
 pub(super) const STATUS_COLUMN: f32 = 108.;
+pub(super) const SELECTION_COLUMN: f32 = 20.;
 pub(super) const ACTIONS_COLUMN: f32 = 64.;
 pub(super) const TRACK: f32 = 4.;
 pub(super) const BADGE_HEIGHT: f32 = 20.;

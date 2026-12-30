@@ -205,7 +205,6 @@ impl Render for AddressForm {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use gpui_kit::test::TestWindowExt as _;
 
     #[gpui_kit::test]

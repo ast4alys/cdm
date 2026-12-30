@@ -9,6 +9,7 @@
 #include "../platform/file_io.h"
 #include "../platform/thread.h"
 #include "../utils/log.h"
+#include "../utils/config.h"
 #include "../utils/path.h"
 #include "../utils/url.h"
 #include "sqlite3.h"
@@ -48,6 +49,86 @@ static bool db_column_exists(const char *table, const char *column) {
 }
 
 /* Lifecycle */
+
+static bool seed_categories(void) {
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(g_db,
+        "INSERT OR IGNORE INTO categories(name,created_at) "
+        "SELECT ?,strftime('%s','now') WHERE (SELECT count(*) FROM categories) < ?",
+        -1, &stmt, NULL) != SQLITE_OK)
+    return false;
+  bool ok = true;
+  for (size_t i = 0; ok && i + 1 < CDM_CATEGORY_RULE_COUNT; i++) {
+    sqlite3_bind_text(stmt, 1, config_category_name(i), -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 2, IPC_CATEGORY_MAX);
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_reset(stmt);
+  }
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
+/* Fold the old extension-named category into the built-in archive category. */
+static bool merge_zip_category(char **error) {
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(g_db, "PRAGMA user_version", -1, &stmt, NULL) != SQLITE_OK)
+    return false;
+  int version = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+  sqlite3_finalize(stmt);
+  if (version < 0)
+    return false;
+  if (version >= 22)
+    return true;
+
+  return sqlite3_exec(g_db,
+      "INSERT OR IGNORE INTO categories(name,created_at) "
+      "SELECT 'Compressed',strftime('%s','now') "
+      "WHERE EXISTS(SELECT 1 FROM categories WHERE trim(name)='zip' COLLATE NOCASE) "
+      "OR EXISTS(SELECT 1 FROM downloads WHERE trim(category_id)='zip' COLLATE NOCASE);"
+      "UPDATE downloads SET category_id=(SELECT id FROM categories WHERE name='Compressed') "
+      "WHERE trim(category_id)='zip' COLLATE NOCASE "
+      "OR category_id IN (SELECT id FROM categories WHERE id<>1 AND trim(name)='zip' COLLATE NOCASE);"
+      "DELETE FROM categories WHERE id<>1 AND trim(name)='zip' COLLATE NOCASE;",
+      NULL, NULL, error) == SQLITE_OK;
+}
+
+static bool categorize_existing_downloads(void) {
+  Category *categories = NULL;
+  size_t count = 0;
+  if (db_category_list(&categories, &count) != 0)
+    return false;
+  sqlite3_stmt *read = NULL, *update = NULL;
+  bool ok = sqlite3_prepare_v2(g_db,
+      "SELECT id,dest_path FROM downloads WHERE category_id=1 AND id>? ORDER BY id LIMIT 1",
+      -1, &read, NULL) == SQLITE_OK &&
+      sqlite3_prepare_v2(g_db, "UPDATE downloads SET category_id=? WHERE id=?",
+                        -1, &update, NULL) == SQLITE_OK;
+  sqlite3_int64 id = 0;
+  while (ok) {
+    sqlite3_bind_int64(read, 1, id);
+    int step = sqlite3_step(read);
+    if (step != SQLITE_ROW) {
+      ok = step == SQLITE_DONE;
+      break;
+    }
+    id = sqlite3_column_int64(read, 0);
+    const char *path = (const char *)sqlite3_column_text(read, 1);
+    const Category *category = path
+        ? category_match(categories, count, path_last_component(path), NULL, 0)
+        : NULL;
+    sqlite3_reset(read);
+    if (category && category->id != 1) {
+      sqlite3_bind_int64(update, 1, category->id);
+      sqlite3_bind_int64(update, 2, id);
+      ok = sqlite3_step(update) == SQLITE_DONE;
+      sqlite3_reset(update);
+    }
+  }
+  sqlite3_finalize(read);
+  sqlite3_finalize(update);
+  free(categories);
+  return ok;
+}
 
 int db_init(const char *db_path) {
   if (!db_path || db_path[0] == '\0')
@@ -156,7 +237,7 @@ int db_init(const char *db_path) {
                                           "last_modified", "auto_filename",
                                           "auth_user", "auth_password",
                                           "queue_id", "schedule_paused",
-                                          "category_id", "requires_browser_context", "media_kind", "companion_path", "site_grab", "last_error",
+                                          "category_id", "category_manual", "auto_category_directory", "requires_browser_context", "media_kind", "companion_path", "site_grab", "last_error",
                                           "site_format_id", "site_format_has_audio", "site_grab_public",
                                           "windows_file_identity", "windows_companion_identity",
                                           "http_resume_fingerprint", "posix_file_identity",
@@ -170,6 +251,7 @@ int db_init(const char *db_path) {
                                           "INTEGER DEFAULT 1 REFERENCES queues(id) ON DELETE SET NULL",
                                           "INTEGER NOT NULL DEFAULT 0",
                                           "INTEGER NOT NULL DEFAULT 1 REFERENCES categories(id)",
+                                          "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0",
                                           "INTEGER NOT NULL DEFAULT 0",
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(media_kind BETWEEN 0 AND 3)",
                                           "TEXT NOT NULL DEFAULT ''",
@@ -192,6 +274,7 @@ int db_init(const char *db_path) {
   char *migration_error = NULL;
   /* SQLite requires a NULL default when adding REFERENCES with FK checks
    * enabled. Disable enforcement before BEGIN, then validate and restore it. */
+  bool migrating_categories = !db_column_exists("downloads", "category_manual");
   bool adding_reference = !db_column_exists("downloads", "queue_id") ||
                           !db_column_exists("downloads", "category_id");
   if (adding_reference &&
@@ -285,6 +368,11 @@ int db_init(const char *db_path) {
       NULL, NULL, &migration_error) != SQLITE_OK)
     goto action_migration_failed;
 
+  migration_error = NULL;
+  if (!merge_zip_category(&migration_error) || !seed_categories() ||
+      (migrating_categories && !categorize_existing_downloads()))
+    goto action_migration_failed;
+
   sqlite3_stmt *fk_check = NULL;
   if (sqlite3_prepare_v2(g_db, "PRAGMA foreign_key_check", -1,
                          &fk_check, NULL) != SQLITE_OK ||
@@ -312,7 +400,8 @@ int db_init(const char *db_path) {
       NULL, NULL, &migration_error) != SQLITE_OK)
     goto action_migration_failed;
 
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 20; COMMIT;", NULL, NULL,
+  migration_error = NULL;
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 22; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -347,6 +436,14 @@ static bool category_valid(const Category *category) {
       !category->name[0] ||
       !memchr(category->extensions, 0, sizeof(category->extensions)) ||
       !memchr(category->default_dir, 0, sizeof(category->default_dir)))
+    return false;
+  const char *name = category->name;
+  while (*name == ' ')
+    name++;
+  size_t name_length = strlen(name);
+  while (name_length > 0 && name[name_length - 1] == ' ')
+    name_length--;
+  if (name_length == 3 && sqlite3_strnicmp(name, "zip", 3) == 0)
     return false;
   const char *extensions = category->extensions;
   size_t length = strlen(extensions);
@@ -414,6 +511,24 @@ int db_category_list(Category **out, size_t *count) {
   if (step != SQLITE_DONE) {
     free(rows);
     return -1;
+  }
+  ConfigCategories config;
+  config_get_categories(&config);
+  for (size_t row = 0; row < n; row++) {
+    for (size_t rule = 0; rule < CDM_CATEGORY_RULE_COUNT; rule++) {
+      const char *name = config_category_name(rule);
+      bool fallback = rule + 1 == CDM_CATEGORY_RULE_COUNT;
+      if (fallback ? rows[row].id != 1 : strcmp(rows[row].name, name) != 0)
+        continue;
+      if (fallback)
+        snprintf(rows[row].name, sizeof(rows[row].name), "%s", name);
+      if (!rows[row].extensions[0])
+        snprintf(rows[row].extensions, sizeof(rows[row].extensions), "%s", config.rules[rule].extensions);
+      if (!rows[row].default_dir[0])
+        snprintf(rows[row].default_dir, sizeof(rows[row].default_dir), "%s", config.rules[rule].folder);
+      memcpy(rows[row].mime, config.rules[rule].mime, sizeof(rows[row].mime));
+      break;
+    }
   }
   *out = rows;
   *count = n;
@@ -499,6 +614,66 @@ category_delete_failed:
   sqlite3_finalize(stmt);
   sqlite3_exec(g_db, "ROLLBACK", NULL, NULL, NULL);
   return -1;
+}
+
+int db_assign_category(uint32_t category, const uint32_t *ids, size_t count) {
+  if (!db_ready() || !category || !count ||
+      sqlite3_exec(g_db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_stmt *stmt = NULL;
+  bool ok = sqlite3_prepare_v2(g_db,
+      "UPDATE downloads SET category_id=?, category_manual=1, auto_category_directory=0 "
+      "WHERE id=? AND EXISTS(SELECT 1 FROM categories WHERE id=?)", -1, &stmt, NULL) == SQLITE_OK;
+  for (size_t i = 0; ok && i < count; i++) {
+    sqlite3_bind_int64(stmt, 1, category);
+    sqlite3_bind_int64(stmt, 2, ids[i]);
+    sqlite3_bind_int64(stmt, 3, category);
+    ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(g_db) == 1;
+    sqlite3_reset(stmt);
+  }
+  sqlite3_finalize(stmt);
+  if (ok && sqlite3_exec(g_db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+    return 0;
+  sqlite3_exec(g_db, "ROLLBACK", NULL, NULL, NULL);
+  return -1;
+}
+
+int db_category_preferences(uint32_t id, uint32_t *category, bool *manual,
+                            bool *auto_route) {
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(g_db,
+      "SELECT category_id, category_manual, auto_category_directory "
+      "FROM downloads WHERE id=?", -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  bool found = sqlite3_step(stmt) == SQLITE_ROW;
+  if (found) {
+    *category = (uint32_t)sqlite3_column_int64(stmt, 0);
+    *manual = sqlite3_column_int(stmt, 1) != 0;
+    *auto_route = sqlite3_column_int(stmt, 2) != 0;
+  }
+  sqlite3_finalize(stmt);
+  return found ? 0 : -1;
+}
+
+int db_finish_auto_destination(uint32_t id, const char *path, uint32_t category,
+                               const FileIdentity *identity) {
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(g_db,
+      "UPDATE downloads SET dest_path=?, auto_filename=0, auto_category_directory=0, "
+      "category_id=CASE WHEN category_manual OR ?=0 THEN category_id ELSE ? END, "
+      "windows_file_identity=COALESCE(?,windows_file_identity) WHERE id=?",
+      -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_text(stmt, 1, path, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(stmt, 2, category);
+  sqlite3_bind_int64(stmt, 3, category);
+  if (identity)
+    sqlite3_bind_blob(stmt, 4, identity, sizeof(*identity), SQLITE_STATIC);
+  sqlite3_bind_int64(stmt, 5, id);
+  bool ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(g_db) == 1;
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
 }
 
 int db_queue_post_action_due(uint32_t queue_id, int64_t now_seconds) {
@@ -865,7 +1040,9 @@ static int insert_download(uint32_t id, const char *url,
     return -1;
 
   Category category = {0};
-  if (!category_for_filename(path_last_component(dest_path), &category))
+  if (!category_resolve(path_last_component(dest_path),
+                        opts ? opts->category_mime : NULL,
+                        opts ? opts->category_id : 0, &category))
     return -1;
 
   const char *sql =
@@ -874,8 +1051,9 @@ static int insert_download(uint32_t id, const char *url,
       "extra_headers, expected_sha256, speed_limit_bps, reserved_file, "
       "auto_filename, auth_user, auth_password, queue_id, category_id, "
       "requires_browser_context, media_kind, site_grab, site_format_id, "
-      "site_format_has_audio, site_grab_public, windows_file_identity, strict_stream, stream_layout) "
-      "VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "site_format_has_audio, site_grab_public, windows_file_identity, strict_stream, stream_layout, "
+      "category_manual, auto_category_directory) "
+      "VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
     LOG_ERROR("prepare failed: %s", sqlite3_errmsg(g_db));
@@ -911,6 +1089,9 @@ static int insert_download(uint32_t id, const char *url,
   sqlite3_bind_blob(stmt, 22, identity, identity_size, SQLITE_STATIC);
   sqlite3_bind_int(stmt, 23, opts && opts->strict_stream);
   sqlite3_bind_text(stmt, 24, opts && opts->strict_stream ? opts->stream_layout : "", -1, SQLITE_STATIC);
+
+  sqlite3_bind_int(stmt, 25, opts && opts->category_id != 0);
+  sqlite3_bind_int(stmt, 26, opts && opts->auto_category_directory);
 
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
@@ -1738,7 +1919,7 @@ int db_visit_downloads_page(DbDownloadVisitor visitor, void *ctx,
     return -1;
 
   const char *sql = "SELECT id, url, dest_path, status, total_size, category_id, "
-                    "media_kind, site_grab, requires_browser_context FROM downloads "
+                    "media_kind, site_grab, requires_browser_context, last_error FROM downloads "
                     "ORDER BY id DESC LIMIT ? OFFSET ?";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
@@ -1759,6 +1940,8 @@ int db_visit_downloads_page(DbDownloadVisitor visitor, void *ctx,
     strncpy(row.status, status ? status : "", sizeof(row.status) - 1);
     row.total_size = (uint64_t)sqlite3_column_int64(stmt, 4);
     row.category_id = (uint32_t)sqlite3_column_int64(stmt, 5);
+    const char *error = (const char *)sqlite3_column_text(stmt, 9);
+    snprintf(row.last_error, sizeof(row.last_error), "%s", error ? error : "");
     row.media_kind = (uint32_t)sqlite3_column_int(stmt, 6);
     row.site_grab = (uint32_t)sqlite3_column_int(stmt, 7);
     row.requires_browser_context = (uint32_t)sqlite3_column_int(stmt, 8);

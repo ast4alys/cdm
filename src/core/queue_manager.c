@@ -12,6 +12,7 @@
 #include "../platform/thread.h"
 #include "../platform/curl_client.h"
 #include "../platform/paths.h"
+#include "../platform/file_io.h"
 #include "../utils/log.h"
 #include "../utils/path.h"
 #include "../utils/url.h"
@@ -24,6 +25,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#else
+#include <strings.h>
+#endif
 #include <threads.h>
 #ifndef CDM_WINDOWS_LIFECYCLE
 #include <unistd.h>
@@ -35,31 +41,71 @@ static uint32_t g_next_id = 1;
 static dm_mutex_t g_mutex;
 static once_flag g_mutex_once = ONCE_FLAG_INIT;
 
-bool category_for_filename(const char *name, Category *out) {
-  if (!out)
+static bool mime_in_list(const char *mime, const char *hints) {
+  size_t length = mime ? strcspn(mime, "; \t") : 0;
+  if (!length)
     return false;
+  for (const char *cursor = hints; *cursor;) {
+    const char *end = cursor + strcspn(cursor, ",");
+    const char *limit = end;
+    while (cursor < limit && (*cursor == ' ' || *cursor == '\t'))
+      cursor++;
+    while (limit > cursor && (limit[-1] == ' ' || limit[-1] == '\t'))
+      limit--;
+    size_t size = (size_t)(limit - cursor);
+    bool prefix = size > 1 && limit[-1] == '*';
+    size_t compared = size - prefix;
+    if ((prefix ? length >= compared : length == compared) &&
+        strncasecmp(cursor, mime, compared) == 0)
+      return true;
+    cursor = *end ? end + 1 : end;
+  }
+  return false;
+}
+
+const Category *category_match(const Category *categories, size_t count,
+                               const char *name, const char *mime,
+                               uint32_t override_id) {
+  const Category *fallback = NULL, *extension = NULL, *content = NULL;
+  for (size_t i = 0; i < count; i++) {
+    const Category *category = &categories[i];
+    if (override_id == category->id) {
+      extension = category;
+      break;
+    }
+    if (category->id == 1) {
+      fallback = category;
+      continue;
+    }
+    /* Explicit legacy extension rules take precedence over built-in defaults. */
+    if (path_extension_in_list(name, category->extensions) &&
+        (!extension || (!category->mime[0] &&
+                       (extension->mime[0] || strlen(category->extensions) > strlen(extension->extensions)))))
+      extension = category;
+    if (!content && mime_in_list(mime, category->mime))
+      content = category;
+  }
+  if (override_id)
+    return extension && extension->id == override_id ? extension : NULL;
+  return extension ? extension : content ? content : fallback;
+}
+
+bool category_resolve(const char *name, const char *mime, uint32_t override_id,
+                      Category *out) {
   Category *categories = NULL;
   size_t count = 0;
-  if (db_category_list(&categories, &count) != 0)
+  if (!out || db_category_list(&categories, &count) != 0)
     return false;
-  bool found_default = false;
-  size_t best_length = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (categories[i].id == 1) {
-      *out = categories[i];
-      found_default = true;
-    }
-  }
-  for (size_t i = 0; i < count; ++i) {
-    size_t list_length = strlen(categories[i].extensions);
-    if (categories[i].id != 1 && list_length > best_length &&
-        path_extension_in_list(name, categories[i].extensions)) {
-      *out = categories[i];
-      best_length = list_length;
-    }
-  }
+  const Category *matched = category_match(categories, count, name, mime, override_id);
+  bool found = matched != NULL;
+  if (found)
+    *out = *matched;
   free(categories);
-  return found_default;
+  return found;
+}
+
+bool category_for_filename(const char *name, Category *out) {
+  return category_resolve(name, NULL, 0, out);
 }
 
 static bool request_options_present(const RequestOptions *opts) {
@@ -193,6 +239,39 @@ static bool is_safe_dest_path(const char *path) {
 }
 
 #endif
+bool category_destination(const char *base_path, const char *name,
+                          const Category *category, char *out, size_t capacity) {
+  if (!category->default_dir[0])
+    return false;
+  char directory[IPC_MAX_PATH_LEN];
+  const char *leaf = path_last_component(base_path);
+  size_t length = (size_t)(leaf - base_path);
+  if (!length || length >= sizeof(directory))
+    return false;
+  memcpy(directory, base_path, length);
+  directory[length] = 0;
+  char folder[IPC_MAX_PATH_LEN];
+  if (strpbrk(category->default_dir, "/\\:")) {
+    /* Existing custom categories can carry an absolute directory. */
+    if (!path_join(category->default_dir, name, out, capacity) ||
+        !is_safe_dest_path(out))
+      return false;
+    return true;
+  }
+  if (!is_safe_dest_path(base_path) ||
+      !path_join(directory, category->default_dir, folder, sizeof(folder)) ||
+      !path_join(folder, name, out, capacity))
+    return false;
+#ifdef _WIN32
+  if (!file_download_create_subfolder(base_path, category->default_dir))
+    return false;
+#else
+  if (!is_safe_dest_path(out) || cdm_path_create(folder) != 0)
+    return false;
+#endif
+  return is_safe_dest_path(out);
+}
+
 /**
  * One‑time initialisation of the global mutex.
  */
@@ -545,6 +624,8 @@ int queue_manager_apply_schedule(uint32_t queue_id, bool active,
         atomic_store(&cur->pause_requested, false);
         cur->retry_count = 0;
         cur->next_retry_at = 0;
+        cur->last_error[0] = 0;
+        db_update_site_error(cur->id, "");
         cur->status = DOWNLOAD_QUEUED;
         resumed_ids[resumed++] = cur->id;
       } else if (cur->status != DOWNLOAD_ACTIVE &&
@@ -695,7 +776,7 @@ bool queue_manager_get_runtime_snapshot(uint32_t id,
   dm_mutex_lock(&g_mutex);
   for (Download *cur = g_head; cur != NULL; cur = cur->next) {
     if (cur->id == id) {
-      out->address_expired = cur->status == DOWNLOAD_ERROR && !strcmp(cur->last_error, DOWNLOAD_ADDRESS_EXPIRED_ERROR);
+      out->address_expired = cur->status == DOWNLOAD_ERROR && strstr(cur->last_error, DOWNLOAD_ADDRESS_EXPIRED_ERROR) != NULL;
       out->media_kind = cur->media_kind;
       out->finishing = atomic_load(&cur->finishing);
       out->status = cur->status;

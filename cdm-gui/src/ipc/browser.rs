@@ -453,6 +453,44 @@ impl IpcClient {
         }
     }
 
+    pub fn browser_confirm_category(
+        &mut self,
+        offer_id: u32,
+        dest_path: &str,
+        selection: Option<&MediaSelection>,
+        category_id: u32,
+        auto_filename: bool,
+        auto_directory: bool,
+    ) -> Result<AddOutcome> {
+        if dest_path.is_empty() || dest_path.len() >= super::MAX_PATH_LEN {
+            return Err(IpcError::Protocol("invalid browser destination".into()));
+        }
+        let mut request = serde_json::json!({
+            "offer_id": offer_id,
+            "dest_path": dest_path,
+            "media": selection.is_some(),
+            "auto_filename": auto_filename,
+            "auto_directory": auto_directory,
+        });
+        if let Some(selection) = selection {
+            request["selection"] = serde_json::json!({
+                "video": selection.video,
+                "audio": selection.audio,
+                "subtitle": selection.subtitle,
+            });
+        }
+        if category_id != 0 {
+            request["category_id"] = serde_json::json!(category_id);
+        }
+        self.send(&super::frame(
+            MsgType::BrowserConfirmCategoryV1,
+            request.to_string().into_bytes(),
+        )?)?;
+        let result = IpcResult::try_from(super::read_u32(&mut self.stream)?)?;
+        let id = super::read_u32(&mut self.stream)?;
+        Ok(AddOutcome { result, id })
+    }
+
     pub fn browser_confirm_media(
         &mut self,
         offer_id: u32,

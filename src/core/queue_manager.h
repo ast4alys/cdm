@@ -23,6 +23,12 @@ extern "C" {
 typedef struct Category Category;
 /* Chooses a stored category by extension; unknown names use Default. */
 bool category_for_filename(const char *name, Category *out);
+const Category *category_match(const Category *categories, size_t count,
+                               const char *name, const char *mime, uint32_t override_id);
+bool category_resolve(const char *name, const char *mime, uint32_t override_id,
+                      Category *out);
+bool category_destination(const char *base_path, const char *name,
+                          const Category *category, char *out, size_t capacity);
 
 /* Internal engine selector; persisted independently of request credentials. */
 typedef enum {
@@ -57,6 +63,9 @@ typedef struct RequestOptions {
   char auth_user[128];
   char auth_password[256];
   uint32_t queue_id; // 0 = default queue
+  uint32_t category_id; // explicit category, 0 = automatic
+  bool auto_category_directory;
+  char category_mime[128];
 } RequestOptions;
 
 /* Chunk descriptor (one segment of a download) */

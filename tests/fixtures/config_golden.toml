@@ -53,3 +53,22 @@ channel = "rc"
 check_interval_hours = 6
 base_url = "https://updates.example.test/rc.json"
 pinned_version = "0.3.1-rc1"
+
+[categories]
+auto_route = false
+videos_extensions = "mp4,mkv,webm,avi,mov,flv,ts,m4v"
+videos_mime = "video/*"
+videos_folder = "Videos"
+audio_extensions = "mp3,flac,wav,aac,ogg,m4a,opus"
+audio_mime = "audio/*,application/ogg"
+audio_folder = "Audio"
+compressed_extensions = "zip,rar,7z,tar,gz,xz,bz2,zst"
+compressed_mime = "application/zip,application/vnd.rar,application/x-rar-compressed,application/x-7z-compressed,application/x-tar,application/gzip,application/x-gzip,application/x-xz,application/x-bzip2,application/zstd"
+compressed_folder = "Compressed"
+documents_extensions = "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,csv,epub"
+documents_mime = "text/plain,text/markdown,text/csv,application/pdf,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,application/vnd.openxmlformats-*,application/epub+zip"
+documents_folder = "Documents"
+programs_extensions = "exe,msi,dmg,appimage,deb,rpm,pkg,bin,iso"
+programs_mime = "application/x-msdownload,application/x-msi,application/x-apple-diskimage,application/vnd.appimage,application/vnd.debian.binary-package,application/x-rpm,application/x-iso9660-image"
+programs_folder = "Programs"
+general_folder = "General"

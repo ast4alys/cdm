@@ -39,6 +39,7 @@ typedef struct {
   bool supports_ranges;
   bool html_response;
   bool strong_last_modified; // established by the streaming HTTP probe
+  char content_type[128];
   char content_disposition[4096]; // Room for a percent-encoded UTF-8 name and fallback.
   char etag[256]; // Raw ETag value, including quotes or W/ prefix.
   char last_modified[128]; // Raw Last-Modified date.

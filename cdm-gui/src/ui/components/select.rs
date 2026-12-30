@@ -63,6 +63,19 @@ impl ChoiceSelect {
         }
     }
 
+    pub(in crate::ui) fn sync_selected(&mut self, label: &str, cx: &mut Context<Self>) {
+        let selected = self
+            .options
+            .iter()
+            .position(|&option| option == label)
+            .unwrap_or(0);
+        if self.selected != selected {
+            self.selected = selected;
+            self.cursor = selected;
+            cx.notify();
+        }
+    }
+
     fn confirm(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = index;
         self.set_open(false, cx);

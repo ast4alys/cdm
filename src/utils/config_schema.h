@@ -154,4 +154,71 @@
 #define CDM_CONFIG_UPDATE_PINNED_VERSION_DEFAULT ""
 #define CDM_CONFIG_UPDATE_PINNED_VERSION_MAX_LEN 63
 
+/* categories.auto_route */
+#define CDM_CONFIG_CATEGORIES_AUTO_ROUTE_DEFAULT false
+
+/* categories.videos_extensions */
+#define CDM_CONFIG_CATEGORIES_VIDEOS_EXTENSIONS_DEFAULT "mp4,mkv,webm,avi,mov,flv,ts,m4v"
+#define CDM_CONFIG_CATEGORIES_VIDEOS_EXTENSIONS_MAX_LEN 511
+
+/* categories.videos_mime */
+#define CDM_CONFIG_CATEGORIES_VIDEOS_MIME_DEFAULT "video/*"
+#define CDM_CONFIG_CATEGORIES_VIDEOS_MIME_MAX_LEN 511
+
+/* categories.videos_folder */
+#define CDM_CONFIG_CATEGORIES_VIDEOS_FOLDER_DEFAULT "Videos"
+#define CDM_CONFIG_CATEGORIES_VIDEOS_FOLDER_MAX_LEN 127
+
+/* categories.audio_extensions */
+#define CDM_CONFIG_CATEGORIES_AUDIO_EXTENSIONS_DEFAULT "mp3,flac,wav,aac,ogg,m4a,opus"
+#define CDM_CONFIG_CATEGORIES_AUDIO_EXTENSIONS_MAX_LEN 511
+
+/* categories.audio_mime */
+#define CDM_CONFIG_CATEGORIES_AUDIO_MIME_DEFAULT "audio/*,application/ogg"
+#define CDM_CONFIG_CATEGORIES_AUDIO_MIME_MAX_LEN 511
+
+/* categories.audio_folder */
+#define CDM_CONFIG_CATEGORIES_AUDIO_FOLDER_DEFAULT "Audio"
+#define CDM_CONFIG_CATEGORIES_AUDIO_FOLDER_MAX_LEN 127
+
+/* categories.compressed_extensions */
+#define CDM_CONFIG_CATEGORIES_COMPRESSED_EXTENSIONS_DEFAULT "zip,rar,7z,tar,gz,xz,bz2,zst"
+#define CDM_CONFIG_CATEGORIES_COMPRESSED_EXTENSIONS_MAX_LEN 511
+
+/* categories.compressed_mime */
+#define CDM_CONFIG_CATEGORIES_COMPRESSED_MIME_DEFAULT "application/zip,application/vnd.rar,application/x-rar-compressed,application/x-7z-compressed,application/x-tar,application/gzip,application/x-gzip,application/x-xz,application/x-bzip2,application/zstd"
+#define CDM_CONFIG_CATEGORIES_COMPRESSED_MIME_MAX_LEN 511
+
+/* categories.compressed_folder */
+#define CDM_CONFIG_CATEGORIES_COMPRESSED_FOLDER_DEFAULT "Compressed"
+#define CDM_CONFIG_CATEGORIES_COMPRESSED_FOLDER_MAX_LEN 127
+
+/* categories.documents_extensions */
+#define CDM_CONFIG_CATEGORIES_DOCUMENTS_EXTENSIONS_DEFAULT "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,csv,epub"
+#define CDM_CONFIG_CATEGORIES_DOCUMENTS_EXTENSIONS_MAX_LEN 511
+
+/* categories.documents_mime */
+#define CDM_CONFIG_CATEGORIES_DOCUMENTS_MIME_DEFAULT "text/plain,text/markdown,text/csv,application/pdf,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,application/vnd.openxmlformats-*,application/epub+zip"
+#define CDM_CONFIG_CATEGORIES_DOCUMENTS_MIME_MAX_LEN 511
+
+/* categories.documents_folder */
+#define CDM_CONFIG_CATEGORIES_DOCUMENTS_FOLDER_DEFAULT "Documents"
+#define CDM_CONFIG_CATEGORIES_DOCUMENTS_FOLDER_MAX_LEN 127
+
+/* categories.programs_extensions */
+#define CDM_CONFIG_CATEGORIES_PROGRAMS_EXTENSIONS_DEFAULT "exe,msi,dmg,appimage,deb,rpm,pkg,bin,iso"
+#define CDM_CONFIG_CATEGORIES_PROGRAMS_EXTENSIONS_MAX_LEN 511
+
+/* categories.programs_mime */
+#define CDM_CONFIG_CATEGORIES_PROGRAMS_MIME_DEFAULT "application/x-msdownload,application/x-msi,application/x-apple-diskimage,application/vnd.appimage,application/vnd.debian.binary-package,application/x-rpm,application/x-iso9660-image"
+#define CDM_CONFIG_CATEGORIES_PROGRAMS_MIME_MAX_LEN 511
+
+/* categories.programs_folder */
+#define CDM_CONFIG_CATEGORIES_PROGRAMS_FOLDER_DEFAULT "Programs"
+#define CDM_CONFIG_CATEGORIES_PROGRAMS_FOLDER_MAX_LEN 127
+
+/* categories.general_folder */
+#define CDM_CONFIG_CATEGORIES_GENERAL_FOLDER_DEFAULT "General"
+#define CDM_CONFIG_CATEGORIES_GENERAL_FOLDER_MAX_LEN 127
+
 #endif /* UTILS_CONFIG_SCHEMA_H */

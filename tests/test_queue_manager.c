@@ -49,9 +49,17 @@ Test(queue_manager, category_routes_known_extensions_and_defaults) {
   cr_assert(category_for_filename("archive.zip", &selected));
   cr_assert_str_eq(selected.name, "Archives");
   cr_assert(category_for_filename("mystery", &selected));
-  cr_assert_str_eq(selected.name, "Default");
+  cr_assert_str_eq(selected.name, "General / Other");
   cr_assert(category_for_filename("", &selected));
-  cr_assert_str_eq(selected.name, "Default");
+  cr_assert_str_eq(selected.name, "General / Other");
+  cr_assert(category_resolve("installer.AppImage", "video/mp4", 0, &selected));
+  cr_assert_str_eq(selected.name, "Programs");
+  cr_assert(category_resolve("stream", "Audio/OGG; codecs=opus", 0, &selected));
+  cr_assert_str_eq(selected.name, "Audio");
+  cr_assert(category_resolve("invoice", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", 0, &selected));
+  cr_assert_str_eq(selected.name, "Documents");
+  cr_assert(category_resolve("unknown", "application/octet-stream", 0, &selected));
+  cr_assert_eq(selected.id, 1);
   db_close();
 }
 

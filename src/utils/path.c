@@ -35,8 +35,12 @@ bool path_extension_in_list(const char *filename, const char *extensions) {
   const char *cursor = extensions;
   while (*cursor) {
     const char *end = strchr(cursor, ',');
-    size_t token_length = end ? (size_t)(end - cursor) : strlen(cursor);
-    if (token_length == length && strncasecmp(cursor, extension, length) == 0)
+    const char *limit = end ? end : cursor + strlen(cursor);
+    while (cursor < limit && (*cursor == ' ' || *cursor == '\t'))
+      cursor++;
+    while (limit > cursor && (limit[-1] == ' ' || limit[-1] == '\t'))
+      limit--;
+    if ((size_t)(limit - cursor) == length && strncasecmp(cursor, extension, length) == 0)
       return true;
     if (!end)
       break;

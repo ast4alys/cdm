@@ -404,3 +404,206 @@ apply = "hot"
 restart_required = false
 secret = false
 since = 3
+
+[[field]]
+key = "categories.auto_route"
+type = "boolean"
+default = false
+section = "Categories"
+label = "Route downloads to category subfolders"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.videos_extensions"
+type = "string"
+default = "mp4,mkv,webm,avi,mov,flv,ts,m4v"
+max_length = 511
+section = "Categories"
+label = "Videos extensions"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.videos_mime"
+type = "string"
+default = "video/*"
+max_length = 511
+section = "Categories"
+label = "Videos MIME hints"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.videos_folder"
+type = "string"
+default = "Videos"
+max_length = 127
+section = "Categories"
+label = "Videos subfolder"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.audio_extensions"
+type = "string"
+default = "mp3,flac,wav,aac,ogg,m4a,opus"
+max_length = 511
+section = "Categories"
+label = "Audio extensions"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.audio_mime"
+type = "string"
+default = "audio/*,application/ogg"
+max_length = 511
+section = "Categories"
+label = "Audio MIME hints"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.audio_folder"
+type = "string"
+default = "Audio"
+max_length = 127
+section = "Categories"
+label = "Audio subfolder"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.compressed_extensions"
+type = "string"
+default = "zip,rar,7z,tar,gz,xz,bz2,zst"
+max_length = 511
+section = "Categories"
+label = "Compressed extensions"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.compressed_mime"
+type = "string"
+default = "application/zip,application/vnd.rar,application/x-rar-compressed,application/x-7z-compressed,application/x-tar,application/gzip,application/x-gzip,application/x-xz,application/x-bzip2,application/zstd"
+max_length = 511
+section = "Categories"
+label = "Compressed MIME hints"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.compressed_folder"
+type = "string"
+default = "Compressed"
+max_length = 127
+section = "Categories"
+label = "Compressed subfolder"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.documents_extensions"
+type = "string"
+default = "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,csv,epub"
+max_length = 511
+section = "Categories"
+label = "Documents extensions"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.documents_mime"
+type = "string"
+default = "text/plain,text/markdown,text/csv,application/pdf,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,application/vnd.openxmlformats-*,application/epub+zip"
+max_length = 511
+section = "Categories"
+label = "Documents MIME hints"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.documents_folder"
+type = "string"
+default = "Documents"
+max_length = 127
+section = "Categories"
+label = "Documents subfolder"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.programs_extensions"
+type = "string"
+default = "exe,msi,dmg,appimage,deb,rpm,pkg,bin,iso"
+max_length = 511
+section = "Categories"
+label = "Programs extensions"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.programs_mime"
+type = "string"
+default = "application/x-msdownload,application/x-msi,application/x-apple-diskimage,application/vnd.appimage,application/vnd.debian.binary-package,application/x-rpm,application/x-iso9660-image"
+max_length = 511
+section = "Categories"
+label = "Programs MIME hints"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.programs_folder"
+type = "string"
+default = "Programs"
+max_length = 127
+section = "Categories"
+label = "Programs subfolder"
+apply = "new"
+restart_required = false
+secret = false
+since = 3
+
+[[field]]
+key = "categories.general_folder"
+type = "string"
+default = "General"
+max_length = 127
+section = "Categories"
+label = "General / Other subfolder"
+apply = "new"
+restart_required = false
+secret = false
+since = 3

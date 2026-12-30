@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -46,7 +46,6 @@ pub struct RootView {
     pub(super) search_expanded: bool,
     pub(super) drawer_open: bool,
     pub(super) drawer_trigger: FocusHandle,
-    pub(super) types_open: bool,
     _search_subscription: Subscription,
     pub(crate) dialog_error: Option<String>,
     pub(crate) settings: crate::config::UiSettings,
@@ -57,6 +56,7 @@ pub struct RootView {
     pub(super) settings_view: Option<Entity<super::settings::SettingsDialog>>,
     pub(super) settings_original: Option<crate::config::UiSettings>,
     pub(crate) settings_message: Option<String>,
+    pub(super) settings_saved: Option<gpui_kit::Task<()>>,
     /// Last OS appearance seen by the window observer. `ui.theme = system`
     /// resolves against this value.
     pub(crate) system_is_dark: bool,
@@ -68,8 +68,6 @@ pub struct RootView {
     list_row_height: f32,
     pub(super) url_drag_over: bool,
     pub(super) hovered_row: Option<u32>,
-    selection_anchor: Option<u32>,
-    extended_selection: HashSet<u32>,
     /// Scroll position of the virtualized download list, retained across
     /// progress and snapshot notifications.
     pub(crate) list_scroll: VirtualListScrollHandle,
@@ -139,7 +137,6 @@ impl RootView {
             search_expanded: false,
             drawer_open: false,
             drawer_trigger: cx.focus_handle(),
-            types_open: false,
             _search_subscription: search_subscription,
             dialog_error: None,
             settings,
@@ -148,6 +145,7 @@ impl RootView {
             settings_view: None,
             settings_original: None,
             settings_message: None,
+            settings_saved: None,
             system_is_dark,
             browser_confirm: None,
             list_focus: cx.focus_handle(),
@@ -156,8 +154,6 @@ impl RootView {
             list_row_height: ROW,
             url_drag_over: false,
             hovered_row: None,
-            selection_anchor: None,
-            extended_selection: HashSet::new(),
             list_scroll: VirtualListScrollHandle::new(),
             sidebar_focus: cx.focus_handle(),
             sidebar_target: SidebarTarget::Status(StatusFilter::All),
@@ -294,8 +290,6 @@ impl RootView {
 
     fn collection_changed(&mut self, cx: &mut Context<Self>) {
         self.model.downloads.sync_selection();
-        self.extended_selection.clear();
-        self.selection_anchor = None;
         self.row_cursor = self.model.downloads.selected_id();
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -407,8 +401,11 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.model.downloads.selected_id() {
-            self.run_row_command(id, RowCommand::DeleteFile, window, cx);
+        let ids = self.selected_ids();
+        if ids.len() > 1 {
+            self.open_bulk_remove(ids, window, cx);
+        } else if let Some(id) = ids.first() {
+            self.run_row_command(*id, RowCommand::DeleteFile, window, cx);
         }
     }
 
@@ -417,6 +414,14 @@ impl RootView {
         sidebar::STATUSES
             .into_iter()
             .map(SidebarTarget::Status)
+            .chain(std::iter::once(SidebarTarget::Category(None)))
+            .chain(
+                self.model
+                    .downloads
+                    .categories()
+                    .iter()
+                    .map(|category| SidebarTarget::Category(Some(category.id))),
+            )
             .chain(std::iter::once(SidebarTarget::Settings))
             .collect()
     }
@@ -437,6 +442,12 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_open
+            && let SidebarTarget::Category(category) = target
+        {
+            self.leave_settings(SidebarTarget::Category(category), window, cx);
+            return;
+        }
         self.sidebar_target = target;
         let drawer = self.drawer_open && f32::from(window.viewport_size().width) < DRAWER_AT;
         if drawer {
@@ -445,10 +456,14 @@ impl RootView {
         match target {
             SidebarTarget::Status(status) => {
                 if self.settings_open {
-                    self.leave_settings(status, window, cx);
+                    self.leave_settings(target, window, cx);
                     return;
                 }
                 self.set_status_filter(status, cx);
+            }
+            SidebarTarget::Category(category) => {
+                self.model.downloads.filter.set_category(category);
+                self.collection_changed(cx);
             }
             SidebarTarget::Settings => {
                 self.sidebar_focus.focus(window, cx);
@@ -463,10 +478,8 @@ impl RootView {
         cx.notify();
     }
 
-    fn clear_selection(&mut self) {
+    pub(super) fn clear_selection(&mut self) {
         self.model.downloads.select(None);
-        self.extended_selection.clear();
-        self.selection_anchor = None;
     }
 
     pub(super) fn focused_row_id(&self) -> Option<u32> {
@@ -474,7 +487,7 @@ impl RootView {
     }
 
     pub(super) fn is_row_selected(&self, id: u32) -> bool {
-        self.model.downloads.selected_id() == Some(id) || self.extended_selection.contains(&id)
+        self.model.downloads.is_selected(id)
     }
 
     pub(super) fn selected_ids(&self) -> Vec<u32> {
@@ -486,11 +499,8 @@ impl RootView {
             .collect()
     }
 
-    pub(crate) fn select_row(&mut self, row_id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_selection();
+    pub(super) fn focus_row(&mut self, row_id: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.row_cursor = Some(row_id);
-        self.selection_anchor = Some(row_id);
-        self.model.downloads.select(Some(row_id));
         self.list_focus.focus(window, cx);
         cx.notify();
     }
@@ -502,16 +512,26 @@ impl RootView {
         else {
             return;
         };
+        self.toggle_selection_at(id, window, cx);
+    }
+
+    pub(super) fn toggle_selection_at(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.row_cursor = Some(id);
-        if self.is_row_selected(id) {
-            self.extended_selection.remove(&id);
-            if self.model.downloads.selected_id() == Some(id) {
-                self.model.downloads.select(None);
-            }
-        } else {
-            self.extended_selection.insert(id);
+        self.model.downloads.toggle_selection(id);
+        self.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn select_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.downloads.select_visible();
+        if self.row_cursor.is_none() {
+            self.row_cursor = self.model.visible_downloads().first().map(|row| row.id);
         }
-        self.selection_anchor = Some(id);
         self.list_focus.focus(window, cx);
         cx.notify();
     }
@@ -522,27 +542,9 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let anchor = self
-            .selection_anchor
-            .or(self.focused_row_id())
-            .unwrap_or(id);
-        let ids: Vec<_> = self
-            .model
-            .visible_downloads()
-            .into_iter()
-            .map(|row| row.id)
-            .collect();
-        let Some(end) = ids.iter().position(|&value| value == id) else {
-            return;
-        };
-        let start = ids.iter().position(|&value| value == anchor).unwrap_or(end);
-        self.model.downloads.select(None);
-        self.extended_selection = ids[start.min(end)..=start.max(end)]
-            .iter()
-            .copied()
-            .collect();
-        self.selection_anchor = Some(ids[start]);
-        self.select_list_index(end, window, cx);
+        if let Some(end) = self.model.downloads.select_range(id, self.row_cursor) {
+            self.select_list_index(end, window, cx);
+        }
     }
 
     pub(crate) fn select_list_index(
@@ -610,7 +612,7 @@ impl RootView {
     /// Enter/double-click behavior: open a completed download, otherwise show
     /// its request details. The preview/test model never launches a desktop
     /// opener.
-    pub(crate) fn activate_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn activate_focused_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self
             .focused_row_id()
             .and_then(|id| self.model.downloads.row(id))
@@ -623,7 +625,6 @@ impl RootView {
                 crate::platform::open_path(&row.dest_path);
             }
         } else {
-            self.model.downloads.select(Some(row.id));
             self.show_details(row.id, window, cx);
         }
         cx.notify();
@@ -888,8 +889,6 @@ impl RootView {
                     .map(|row| row.id)
             });
         }
-        self.extended_selection
-            .retain(|id| rows.iter().any(|row| row.id == *id));
     }
 
     pub(super) fn refresh_storage(&mut self, cx: &mut Context<Self>) {
@@ -1027,6 +1026,7 @@ impl RootView {
                             self.apply_theme(cx);
                         }
                     }
+                    self.refresh_categories();
                     self.refresh_update_status();
                 }
                 DaemonEvent::UpdateAvailable(value) => {

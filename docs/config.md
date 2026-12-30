@@ -54,6 +54,23 @@ plaintext value in the `0600` file. Ordinary JSON export omits secrets.
 | `update.check_interval_hours` | integer | 24 | 1..168 | Updates | hot |  | 3 |
 | `update.base_url` | string | (empty) | up to 511 characters | Updates | restart |  | 3 |
 | `update.pinned_version` | string | (empty) | up to 63 characters | Updates | hot |  | 3 |
+| `categories.auto_route` | boolean | false | true / false | Categories | new |  | 3 |
+| `categories.videos_extensions` | string | `mp4,mkv,webm,avi,mov,flv,ts,m4v` | up to 511 characters | Categories | new |  | 3 |
+| `categories.videos_mime` | string | `video/*` | up to 511 characters | Categories | new |  | 3 |
+| `categories.videos_folder` | string | `Videos` | up to 127 characters | Categories | new |  | 3 |
+| `categories.audio_extensions` | string | `mp3,flac,wav,aac,ogg,m4a,opus` | up to 511 characters | Categories | new |  | 3 |
+| `categories.audio_mime` | string | `audio/*,application/ogg` | up to 511 characters | Categories | new |  | 3 |
+| `categories.audio_folder` | string | `Audio` | up to 127 characters | Categories | new |  | 3 |
+| `categories.compressed_extensions` | string | `zip,rar,7z,tar,gz,xz,bz2,zst` | up to 511 characters | Categories | new |  | 3 |
+| `categories.compressed_mime` | string | `application/zip,application/vnd.rar,application/x-rar-compressed,application/x-7z-compressed,application/x-tar,application/gzip,application/x-gzip,application/x-xz,application/x-bzip2,application/zstd` | up to 511 characters | Categories | new |  | 3 |
+| `categories.compressed_folder` | string | `Compressed` | up to 127 characters | Categories | new |  | 3 |
+| `categories.documents_extensions` | string | `pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,csv,epub` | up to 511 characters | Categories | new |  | 3 |
+| `categories.documents_mime` | string | `text/plain,text/markdown,text/csv,application/pdf,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,application/vnd.openxmlformats-*,application/epub+zip` | up to 511 characters | Categories | new |  | 3 |
+| `categories.documents_folder` | string | `Documents` | up to 127 characters | Categories | new |  | 3 |
+| `categories.programs_extensions` | string | `exe,msi,dmg,appimage,deb,rpm,pkg,bin,iso` | up to 511 characters | Categories | new |  | 3 |
+| `categories.programs_mime` | string | `application/x-msdownload,application/x-msi,application/x-apple-diskimage,application/vnd.appimage,application/vnd.debian.binary-package,application/x-rpm,application/x-iso9660-image` | up to 511 characters | Categories | new |  | 3 |
+| `categories.programs_folder` | string | `Programs` | up to 127 characters | Categories | new |  | 3 |
+| `categories.general_folder` | string | `General` | up to 127 characters | Categories | new |  | 3 |
 
 ## File format
 

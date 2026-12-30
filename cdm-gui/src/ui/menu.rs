@@ -34,16 +34,19 @@ pub(super) fn build_row_menu(
     view: WeakEntity<RootView>,
     row_id: u32,
     mut menu: PopupMenu,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let Some((row, pending)) = view
+    let Some((row, pending, ids)) = view
         .read_with(cx, |this, _| {
-            this.model
-                .downloads
-                .row(row_id)
-                .cloned()
-                .map(|row| (row, this.pending_control(row_id).is_some()))
+            let row = this.model.downloads.row(row_id)?.clone();
+            let pending = this.pending_control(row_id).is_some();
+            let ids = if this.is_row_selected(row_id) {
+                this.selected_ids()
+            } else {
+                vec![row_id]
+            };
+            Some((row, pending, ids))
         })
         .ok()
         .flatten()
@@ -51,15 +54,51 @@ pub(super) fn build_row_menu(
         return menu;
     };
 
-    // Opening the menu is the row's action target: select it, as the native
-    // list does, before the menu takes focus.
-    if let Some(view) = view.upgrade() {
-        view.update(cx, |this, cx| {
-            if this.model.downloads.selected_id() != Some(row_id) {
-                this.model.downloads.select(Some(row_id));
-                cx.notify();
-            }
-        });
+    let categories = view
+        .read_with(cx, |this, _| this.model.downloads.categories().to_vec())
+        .unwrap_or_default();
+    if !categories.is_empty() {
+        let category_view = view.clone();
+        let category_ids = ids.clone();
+        menu = menu
+            .submenu("Set category", window, cx, move |menu, _, _| {
+                categories.iter().fold(menu, |menu, category| {
+                    let category_id = category.id;
+                    let ids = category_ids.clone();
+                    let root = category_view.clone();
+                    menu.item(PopupMenuItem::new(category.name.clone()).on_click(
+                        move |_, window, cx| {
+                            let _ = root.update(cx, |this, cx| {
+                                this.assign_category(category_id, &ids, window, cx)
+                            });
+                        },
+                    ))
+                })
+            })
+            .separator();
+    }
+    if ids.len() > 1 {
+        menu = menu.accessibility_label(format!("Actions for {} selected downloads", ids.len()));
+        for (command, label, icon) in super::commands::BULK_COMMANDS {
+            let enabled = view
+                .read_with(cx, |this, _| {
+                    ids.iter().any(|&id| this.bulk_enabled(id, command))
+                })
+                .unwrap_or(false);
+            let view = view.clone();
+            let ids = ids.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .icon(icon)
+                    .disabled(!enabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.run_bulk_command(&ids, command, window, cx)
+                        });
+                    }),
+            );
+        }
+        return menu;
     }
 
     menu = menu.accessibility_label(format!("Actions for {}", row.filename()));
@@ -159,6 +198,7 @@ mod tests {
     fn pause_from_the_row_menu_is_optimistic(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
+        cx.update(|window, cx| window.click(("select-download", 1u32), cx));
 
         let click_at = cx
             .debug_bounds("more-2")
@@ -178,6 +218,13 @@ mod tests {
                 .clone()),
             Status::Paused
         );
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
+
+        cx.update(|window, cx| window.click(("primary-row-action", 2u32), cx));
+        assert!(view.read_with(cx, |view, _| {
+            view.model.downloads.row(2).unwrap().status == Status::Active
+        }));
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
     }
 
     #[gpui_kit::test]
@@ -225,27 +272,36 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn right_click_opens_the_menu_and_an_outside_click_closes_it(cx: &mut TestAppContext) {
+    fn right_click_targets_the_checked_rows_or_the_unchecked_row(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
-        let row_bounds = cx.debug_bounds("download-2").expect("row is rendered");
-        cx.simulate_mouse_down(
-            row_bounds.center(),
-            gpui_kit::MouseButton::Right,
-            Modifiers::none(),
+        cx.update(|window, cx| {
+            window.click(("select-download", 1u32), cx);
+            window.click(("select-download", 3u32), cx);
+        });
+        let right_click = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            let at = cx.debug_bounds(selector).expect("row is rendered").center();
+            cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, Modifiers::none());
+            draw(cx);
+            draw(cx);
+        };
+        right_click(cx, "download-1");
+        assert!(find_label(cx, "Actions for 2 selected downloads").is_some());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected_ids()),
+            vec![1, 3]
         );
-        cx.simulate_mouse_up(
-            row_bounds.center(),
-            gpui_kit::MouseButton::Right,
-            Modifiers::none(),
-        );
+        cx.simulate_keystrokes("escape");
         draw(cx);
-        draw(cx);
+
+        right_click(cx, "download-2");
         assert!(find_label(cx, "Show details").is_some());
         assert!(find_label(cx, "Open folder").is_none());
-        view.read_with(cx, |view, _| {
-            assert_eq!(view.model.downloads.selected_id(), Some(2));
-        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected_ids()),
+            vec![1, 3]
+        );
 
         cx.simulate_click(
             gpui_kit::point(gpui_kit::px(2.), gpui_kit::px(2.)),

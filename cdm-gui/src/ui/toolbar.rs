@@ -1,8 +1,8 @@
 use super::components::ButtonLabel as _;
-use crate::model::{DownloadSort, StatusFilter};
+use crate::model::{DownloadSort, FileTypeFilter, StatusFilter};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Disableable as _, StyledExt as _,
     button::ButtonVariants as _,
     input::InputState,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -32,7 +32,11 @@ pub(super) fn topbar(
     let needs_drawer = client_width < DRAWER_AT;
     let sort = view.model.downloads.sort();
     let sort_value = sort.button_label().unwrap_or("Newest");
-    let sort_label = SharedString::from(format!("Sort downloads: {sort_value}"));
+    let file_type = view.model.downloads.filter.file_type();
+    let sort_label = SharedString::from(format!(
+        "Sort and filter downloads: {sort_value} · {}",
+        file_type.label()
+    ));
     let sort_trigger = if compact {
         components::icon_target(
             "action-sort",
@@ -44,7 +48,11 @@ pub(super) fn topbar(
         components::button("action-sort")
             .ghost()
             .icon(IconName::ArrowDownWideNarrow)
-            .caption(sort_value)
+            .caption(if file_type == FileTypeFilter::AllTypes {
+                sort_value
+            } else {
+                file_type.label()
+            })
             .accessibility_label(sort_label.clone())
             .tooltip(sort_label)
     };
@@ -63,6 +71,62 @@ pub(super) fn topbar(
     } else {
         format!("{} selected", selected.len())
     };
+    if selected.len() > 1 {
+        return div()
+            .id("bulk-actions")
+            .debug_selector(|| "topbar".into())
+            .h(px(TOOLBAR))
+            .flex_shrink_0()
+            .h_flex()
+            .gap_1()
+            .px_2()
+            .bg(cx.theme().table)
+            .when(needs_drawer, |bar| {
+                bar.child(navigation_button(&view.drawer_trigger, cx))
+            })
+            .child(
+                Text::Body
+                    .style(div())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(heading),
+            )
+            .children(
+                super::commands::BULK_COMMANDS.map(|(command, label, icon)| {
+                    let ids = selected.clone();
+                    let count = view.bulk_targets(&ids, command).count();
+                    let caption = if count > 0 && count < ids.len() {
+                        SharedString::from(format!("{label} ({count})"))
+                    } else {
+                        SharedString::from(label)
+                    };
+                    let button = if main_width >= TABLE_WIDE_AT {
+                        components::button(label)
+                            .ghost()
+                            .icon(icon)
+                            .caption(caption.clone())
+                            .accessibility_label(caption.clone())
+                            .tooltip(caption)
+                    } else {
+                        components::icon_target(label, icon, caption, false)
+                    };
+                    button
+                        .disabled(count == 0)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.run_bulk_command(&ids, command, window, cx)
+                        }))
+                }),
+            )
+            .child(
+                components::icon_target("clear-selection", IconName::X, "Clear selection", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_selection();
+                        this.list_focus.focus(window, cx);
+                        cx.notify();
+                    })),
+            );
+    }
     div()
         .id("topbar")
         .debug_selector(|| "topbar".into())
@@ -128,13 +192,11 @@ pub(super) fn topbar(
             )
         })
         .when(!search_expanded, |bar| {
-            bar.child(
-                div()
-                    .debug_selector(|| "action-sort".into())
-                    .child(sort_trigger.dropdown_menu(move |menu, _, _| {
-                        build_sort_menu(menu, weak.clone(), sort)
-                    })),
-            )
+            bar.child(div().debug_selector(|| "action-sort".into()).child(
+                sort_trigger.dropdown_menu(move |menu, window, cx| {
+                    build_sort_menu(menu, weak.clone(), sort, file_type, window, cx)
+                }),
+            ))
         })
         .child(
             div().debug_selector(|| "action-add".into()).child(
@@ -168,8 +230,11 @@ fn build_sort_menu(
     mut menu: PopupMenu,
     view: WeakEntity<RootView>,
     current: DownloadSort,
+    file_type: FileTypeFilter,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    menu = menu.accessibility_label("Sort downloads");
+    menu = menu.accessibility_label("Sort and filter downloads");
     for sort in DownloadSort::ALL {
         let item_view = view.clone();
         menu = menu.item(
@@ -182,7 +247,21 @@ fn build_sort_menu(
                 }),
         );
     }
-    menu
+    menu.separator()
+        .submenu("File type", window, cx, move |menu, _, _| {
+            FileTypeFilter::ALL.into_iter().fold(menu, |menu, filter| {
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new(filter.label())
+                        .checked(file_type == filter)
+                        .on_click(move |_, _, cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |this, cx| this.set_file_type_filter(filter, cx));
+                            }
+                        }),
+                )
+            })
+        })
 }
 
 #[cfg(test)]
@@ -233,9 +312,7 @@ mod tests {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
 
-        let row = cx.debug_bounds("download-2").expect("active row");
-        cx.simulate_click(row.center(), Modifiers::none());
-        draw(cx);
+        cx.update(|window, cx| window.click(("select-download", 2u32), cx));
         cx.update(|window, cx| window.click("action-pause", cx));
         draw(cx);
         assert_eq!(
@@ -248,6 +325,57 @@ mod tests {
                 .clone()),
             crate::model::Status::Paused
         );
+    }
+
+    #[gpui_kit::test]
+    fn bulk_actions_count_eligible_selected_rows(cx: &mut TestAppContext) {
+        use super::RowCommand;
+        use crate::model::{DownloadRow, Status};
+
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update(cx, |view, cx| {
+            let statuses = [
+                Status::Error,
+                Status::Expired,
+                Status::Done,
+                Status::Done,
+                Status::Canceled,
+            ];
+            let rows = statuses
+                .into_iter()
+                .enumerate()
+                .map(|(index, status)| {
+                    DownloadRow::new(
+                        index as u32 + 1,
+                        0,
+                        "https://example.com/file",
+                        "/tmp/file",
+                        status,
+                        0.0,
+                    )
+                })
+                .collect();
+            view.model.downloads.set_rows(rows);
+            view.model.downloads.select_visible();
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |view, _| {
+            let ids = view.selected_ids();
+            assert_eq!(ids.len(), 5);
+            assert_eq!(view.bulk_targets(&ids, RowCommand::Retry).count(), 2);
+            assert_eq!(view.bulk_targets(&ids, RowCommand::OpenFolder).count(), 2);
+            assert_eq!(view.bulk_targets(&ids, RowCommand::Pause).count(), 0);
+            assert_eq!(view.bulk_targets(&ids, RowCommand::Resume).count(), 0);
+            assert_eq!(view.bulk_targets(&ids, RowCommand::Remove).count(), 5);
+        });
+        cx.update(|window, _| {
+            assert!(window.find_by_label("Retry (2)").bounds().size.width > gpui_kit::px(0.));
+            assert!(window.try_find_by_label("Open folder (2)").is_some());
+            assert!(window.try_find_by_label("Pause").is_some());
+            assert!(window.try_find_by_label("Resume / Start").is_some());
+            assert!(window.try_find_by_label("Remove (5)").is_none());
+        });
     }
 
     #[gpui_kit::test]
@@ -264,9 +392,12 @@ mod tests {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
 
-        cx.update(|window, cx| window.click("file-type-disclosure", cx));
+        cx.update(|window, cx| window.click("action-sort", cx));
         draw(cx);
-        click_sidebar_item(cx, "Videos");
+        click_menu_item(cx, "File type");
+        let videos = cx.update(|window, _| window.find_by_label("Videos").bounds().center());
+        cx.simulate_click(videos, Modifiers::none());
+        draw(cx);
         assert_eq!(
             view.read_with(cx, |view, _| {
                 view.model
@@ -309,7 +440,7 @@ mod tests {
         );
         assert!(cx.update(|window, _| {
             window
-                .try_find_by_label("Sort downloads: Name A–Z")
+                .try_find_by_label("Sort and filter downloads: Name A–Z · All types")
                 .is_some()
         }));
 

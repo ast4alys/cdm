@@ -282,6 +282,26 @@ static HANDLE open_output(const DownloadPath *path, ACCESS_MASK access,
   return file;
 }
 
+bool file_download_create_subfolder(const char *base_path, const char *name) {
+  wchar_t child[128];
+  if (!name[0] || strpbrk(name, "/\\:") || !strcmp(name, ".") || !strcmp(name, ".."))
+    return false;
+  int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
+                                   child, _countof(child));
+  DownloadPath path = {0};
+  if (length <= 1 || !open_download_path(&path, base_path))
+    return false;
+  HANDLE directory = open_child(parent_handle(&path), child, (size_t)length - 1,
+      FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
+      FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  bool ok = directory != INVALID_HANDLE_VALUE && regular_object(directory, true);
+  if (directory != INVALID_HANDLE_VALUE)
+    close_file(directory);
+  close_path(&path);
+  return ok;
+}
+
 bool file_download_destination_allowed(const char *root, const char *target) {
   DownloadPath path = {0};
   if (!open_path(&path, root, target, false))

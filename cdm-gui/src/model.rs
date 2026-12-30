@@ -24,7 +24,7 @@ pub(crate) mod bandwidth;
 pub(crate) mod telemetry;
 use bandwidth::{BandwidthLimit, SpeedLimitError};
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 /// Maximum downloads retained by the model.
 pub const MAX_ROWS: usize = 256;
@@ -229,6 +229,7 @@ impl DownloadRow {
         if row.status == Status::Done {
             row.bytes_received = row.total_bytes;
         }
+        row.error.clone_from(&record.error);
         row
     }
 
@@ -938,6 +939,7 @@ pub struct AddDownloadDraft {
     pub speed_limit: BandwidthLimit,
     /// `0` selects the default queue.
     pub queue_id: u32,
+    pub category_id: u32,
     pub advanced: bool,
     /// Set once the user edits or picks the folder; disables auto-directory.
     pub folder_explicit: bool,
@@ -954,6 +956,7 @@ impl AddDownloadDraft {
             sha256: String::new(),
             speed_limit: BandwidthLimit::default(),
             queue_id: 0,
+            category_id: 0,
             advanced: false,
             folder_explicit: false,
         }
@@ -987,6 +990,7 @@ impl AddDownloadDraft {
         self.sha256.clear();
         self.folder = default_folder.into();
         self.folder_explicit = false;
+        self.category_id = 0;
         self.speed_limit = BandwidthLimit::default();
         self.queue_id = 0;
         self.advanced = false;
@@ -1239,7 +1243,8 @@ pub struct Model {
     pub filter: FilterState,
     sort: DownloadSort,
     pub dialogs: DialogState,
-    selected_id: Option<u32>,
+    selected: HashSet<u32>,
+    anchor: Option<u32>,
 }
 
 impl Model {
@@ -1252,7 +1257,7 @@ impl Model {
         self.rows.clear();
         self.queues.clear();
         self.categories.clear();
-        self.selected_id = None;
+        self.select(None);
     }
 
     pub fn rows(&self) -> &[DownloadRow] {
@@ -1268,11 +1273,62 @@ impl Model {
     }
 
     pub fn selected_id(&self) -> Option<u32> {
-        self.selected_id
+        self.selected
+            .iter()
+            .next()
+            .copied()
+            .filter(|_| self.selected.len() == 1)
     }
 
     pub fn select(&mut self, id: Option<u32>) {
-        self.selected_id = id.filter(|id| *id != 0);
+        self.anchor = id.filter(|id| *id != 0);
+        self.selected = self.anchor.into_iter().collect();
+    }
+
+    pub fn is_selected(&self, id: u32) -> bool {
+        self.selected.contains(&id)
+    }
+
+    pub fn selected_rows(&self) -> impl Iterator<Item = &DownloadRow> {
+        self.rows
+            .iter()
+            .filter(|row| self.is_selected(row.id) && self.filter.matches(row))
+    }
+
+    pub fn toggle_selection(&mut self, id: u32) {
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
+        }
+        self.anchor = Some(id);
+    }
+
+    pub fn select_visible(&mut self) {
+        self.selected = self
+            .rows
+            .iter()
+            .filter(|row| self.filter.matches(row))
+            .map(|row| row.id)
+            .collect();
+        if self.anchor.is_none_or(|id| !self.selected.contains(&id)) {
+            self.anchor = self.visible_rows().first().map(|row| row.id);
+        }
+    }
+
+    pub fn select_range(&mut self, id: u32, cursor: Option<u32>) -> Option<usize> {
+        let rows = self.visible_rows();
+        let end = rows.iter().position(|row| row.id == id)?;
+        let start = self
+            .anchor
+            .or(cursor)
+            .and_then(|anchor| rows.iter().position(|row| row.id == anchor))
+            .unwrap_or(end);
+        let anchor = rows[start].id;
+        self.selected = rows[start.min(end)..=start.max(end)]
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        self.anchor = Some(anchor);
+        Some(end)
     }
 
     pub fn row(&self, id: u32) -> Option<&DownloadRow> {
@@ -1322,16 +1378,17 @@ impl Model {
     /// Clears the selection when the selected row is no longer visible.
     /// Mirrors the `find_row(visible, ...)` check in the C render loop.
     pub fn sync_selection(&mut self) {
-        let Some(id) = self.selected_id else {
+        if self.selected.is_empty() && self.anchor.is_none() {
             return;
-        };
-        let still_visible = self
+        }
+        let visible: HashSet<_> = self
             .rows
             .iter()
-            .any(|row| row.id == id && self.filter.matches(row));
-        if !still_visible {
-            self.selected_id = None;
-        }
+            .filter(|row| self.filter.matches(row))
+            .map(|row| row.id)
+            .collect();
+        self.selected.retain(|id| visible.contains(id));
+        self.anchor = self.anchor.filter(|id| visible.contains(id));
     }
 
     /// Replaces the list with a daemon snapshot, preserving newer v2 metrics
@@ -1360,7 +1417,9 @@ impl Model {
             };
             incoming.speed_bps = 0;
             incoming.eta_seconds = 0;
-            incoming.error.clear();
+            if !matches!(incoming.status, Status::Error | Status::Expired) {
+                incoming.error.clear();
+            }
             if let Some(saved) = previous
                 .iter()
                 .find(|row| row.id == incoming.id && row.has_v2)
@@ -1372,7 +1431,9 @@ impl Model {
                 }
                 incoming.speed_bps = saved.speed_bps;
                 incoming.eta_seconds = saved.eta_seconds;
-                incoming.error = saved.error.clone();
+                if incoming.error.is_empty() && incoming.status == saved.status {
+                    incoming.error.clone_from(&saved.error);
+                }
                 if incoming.status == saved.status {
                     incoming.progress = saved.progress;
                 }
@@ -1380,6 +1441,7 @@ impl Model {
             next.push(incoming);
         }
         self.rows = next;
+        self.sync_selection();
     }
 
     /// `gui_model_apply_status_update()` (v1): replaces metrics with zeroes
@@ -1438,9 +1500,8 @@ impl Model {
         if let Some(index) = self.rows.iter().position(|row| row.id == id) {
             self.rows.remove(index);
         }
-        if self.selected_id == Some(id) {
-            self.selected_id = None;
-        }
+        self.selected.remove(&id);
+        self.anchor = self.anchor.filter(|anchor| *anchor != id);
     }
 
     /// Replaces the queue list. Like `gui_model_apply_queues()`, an oversized
@@ -1903,6 +1964,7 @@ mod tests {
             progress: 0.75,
             total_size: Some(4096),
             category_id: 0,
+            error: String::new(),
         };
         let row = DownloadRow::from_record(&record, 3);
         assert_eq!(row.id, 9);
@@ -2375,6 +2437,38 @@ mod tests {
         assert_eq!(model.selected_id(), None);
         model.remove_row(1234);
         assert_eq!(model.rows().len(), 1);
+    }
+
+    #[test]
+    fn selection_tracks_visible_download_ids_through_refresh_and_sort() {
+        let mut model = Model::new();
+        model.set_rows(vec![
+            row_in_category(1, 1, "a.txt"),
+            row_in_category(2, 1, "b.txt"),
+            row_in_category(3, 1, "c.txt"),
+            row_in_category(4, 2, "d.zip"),
+        ]);
+        model.filter.set_category(Some(1));
+        model.select(Some(1));
+        assert_eq!(model.selected_id(), Some(1));
+        model.toggle_selection(3);
+        assert!(model.is_selected(1) && model.is_selected(3));
+        model.toggle_selection(1);
+        assert_eq!(model.selected_id(), Some(3));
+        model.select_range(2, None);
+        assert!(model.is_selected(1) && model.is_selected(2) && !model.is_selected(3));
+        model.select_visible();
+        assert_eq!(model.selected_rows().count(), 3);
+        assert!(!model.is_selected(4));
+        let refreshed = model.rows().iter().rev().cloned().collect::<Vec<_>>();
+        model.apply_snapshot(refreshed);
+        model.set_sort(DownloadSort::NameDescending);
+        assert_eq!(model.visible_rows()[0].id, 3);
+        assert!(model.is_selected(1) && model.is_selected(2) && model.is_selected(3));
+        model.remove_row(2);
+        assert!(!model.is_selected(2));
+        model.select(None);
+        assert_eq!(model.selected_rows().count(), 0);
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub(super) enum RowCommand {
     Open,
     Pause,
     Resume,
+    Retry,
     Redownload,
     OpenFolder,
     CopyUrl,
@@ -164,6 +165,14 @@ fn command(
     }
 }
 
+pub(super) const BULK_COMMANDS: [(RowCommand, &str, IconName); 5] = [
+    (RowCommand::Resume, "Resume / Start", IconName::Play),
+    (RowCommand::Pause, "Pause", IconName::Pause),
+    (RowCommand::Retry, "Retry", IconName::RotateCcw),
+    (RowCommand::OpenFolder, "Open folder", IconName::FolderOpen),
+    (RowCommand::Remove, "Remove", IconName::Trash),
+];
+
 impl RootView {
     /// Validates the draft, enqueues it through the daemon, then resets the
     /// form. In preview mode (no daemon) it falls back to a local row.
@@ -189,6 +198,7 @@ impl RootView {
                     expected_sha256: optional(&add.sha256),
                     speed_limit_bps: speed_limit,
                     queue_id: add.queue_id,
+                    category_id: add.category_id,
                     auto_directory: auto,
                     ..Default::default()
                 };
@@ -245,13 +255,17 @@ impl RootView {
         self.dialog_error = None;
     }
 
-    pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.settings_dirty() {
+            return false;
+        }
+        self.settings_saved = None;
         let config = match self.settings.to_request_config() {
             Ok(config) => config,
             Err(error) => {
                 self.settings_message = Some(error);
                 cx.notify();
-                return;
+                return false;
             }
         };
 
@@ -261,7 +275,7 @@ impl RootView {
                     .to_string(),
             );
             cx.notify();
-            return;
+            return false;
         };
         let request = crate::config::config_request(self.config_version, config);
         match daemon.config_set(&request) {
@@ -269,23 +283,99 @@ impl RootView {
                 Ok((version, settings)) => {
                     self.config_version = version;
                     self.settings = settings;
+                    self.settings_original = Some(self.settings.clone());
                     self.apply_theme(cx);
                     self.model.default_folder = self.settings.default_directory.clone();
-                    // `draw_settings()` adopts the saved directory for the
-                    // next Add and clears the explicit-folder flag.
                     let add = &mut self.model.downloads.dialogs.add;
                     add.folder = self.settings.default_directory.clone();
                     add.folder_explicit = false;
-                    self.settings_open = false;
-                    self.settings_view = None;
-                    self.settings_original = None;
                     self.settings_message = None;
-                    self.list_focus.focus(window, cx);
+                    self.show_settings_saved(cx);
+                    cx.notify();
+                    return true;
                 }
                 Err(error) => self.settings_message = Some(error),
             },
             Err(error) => {
                 self.settings_message = Some(format!("Could not save settings: {error}"));
+            }
+        }
+        cx.notify();
+        false
+    }
+
+    pub(super) fn assign_category(
+        &mut self,
+        category: u32,
+        ids: &[u32],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let assigned = match self.daemon.as_mut() {
+            Some(daemon) => daemon
+                .assign_category(category, ids)
+                .is_ok_and(|result| result.is_ok()),
+            None => !self.live,
+        };
+        if assigned {
+            for &id in ids {
+                if let Some(row) = self.model.downloads.row_mut(id) {
+                    row.category_id = category;
+                }
+            }
+            self.model.downloads.sync_selection();
+        } else {
+            window.push_notification(Notification::error("Could not change the category."), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn bulk_enabled(&self, id: u32, command: RowCommand) -> bool {
+        self.pending_control(id).is_none()
+            && self.model.downloads.row(id).is_some_and(|row| {
+                if command == RowCommand::Retry {
+                    matches!(row.status, Status::Error | Status::Expired)
+                } else {
+                    command_enabled(Some(row), command)
+                }
+            })
+    }
+
+    pub(super) fn bulk_targets<'a>(
+        &'a self,
+        ids: &'a [u32],
+        command: RowCommand,
+    ) -> impl Iterator<Item = u32> + 'a {
+        ids.iter()
+            .copied()
+            .filter(move |&id| self.bulk_enabled(id, command))
+    }
+
+    pub(super) fn run_bulk_command(
+        &mut self,
+        ids: &[u32],
+        command: RowCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<_> = self.bulk_targets(ids, command).collect();
+        if command == RowCommand::Remove {
+            self.open_bulk_remove(ids, window, cx);
+            return;
+        }
+        let mut folders = std::collections::HashSet::new();
+        for id in ids {
+            if command == RowCommand::Retry {
+                self.request_control(id, crate::model::TransferControl::Resume, window, cx);
+            } else {
+                if command == RowCommand::OpenFolder
+                    && let Some(row) = self.model.downloads.row(id)
+                    && let Some(folder) = Path::new(&row.dest_path).parent()
+                    && !folders.insert(folder.to_owned())
+                {
+                    continue;
+                }
+                self.run_row_command(id, command, window, cx);
             }
         }
         cx.notify();
@@ -343,7 +433,7 @@ impl RootView {
             RowCommand::Pause => {
                 self.request_control(row_id, crate::model::TransferControl::Pause, window, cx)
             }
-            RowCommand::Resume => {
+            RowCommand::Resume | RowCommand::Retry => {
                 self.request_control(row_id, crate::model::TransferControl::Resume, window, cx)
             }
             RowCommand::Cancel => {
@@ -401,6 +491,16 @@ pub(super) fn confirm_browser_offer(
     selection: &crate::ipc::browser::MediaSelection,
 ) -> crate::ipc::Result<crate::ipc::AddOutcome> {
     let id = model.offer.offer_id;
+    if client.version() >= 23 {
+        return client.browser_confirm_category(
+            id,
+            destination,
+            model.is_v3().then_some(selection),
+            model.category_id,
+            model.auto_filename(),
+            !model.folder_explicit,
+        );
+    }
     if model.is_v3() {
         client.browser_confirm_media(id, destination, selection)
     } else {
@@ -541,22 +641,21 @@ mod tests {
 
     #[gpui_kit::test]
     fn delete_key_follows_the_policy(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::Modifiers;
-
         let (view, cx) = crate::ui::add_root_window(cx);
         cx.update(|window, cx| window.render_frame(cx));
 
         // Active rows cannot delete their file: the key is a no-op.
-        let row = cx.debug_bounds("download-2").expect("row is rendered");
-        cx.simulate_click(row.center(), Modifiers::none());
+        cx.update(|window, cx| window.click(("select-download", 2u32), cx));
         cx.update(|window, cx| window.press("delete", cx));
         assert!(!view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)
         }));
 
         // Completed rows can.
-        let row = cx.debug_bounds("download-1").expect("row is rendered");
-        cx.simulate_click(row.center(), Modifiers::none());
+        cx.update(|window, cx| {
+            window.click(("select-download", 2u32), cx);
+            window.click(("select-download", 1u32), cx);
+        });
         cx.update(|window, cx| window.press("delete", cx));
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::DeleteConfirm)

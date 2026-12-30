@@ -54,6 +54,7 @@ typedef struct Category {
   char extensions[512]; // comma-separated lowercase tokens without dots
   char default_dir[1024]; // empty = use configured download directory
   int64_t created_at; // Unix seconds
+  char mime[512];
 } Category;
 
 /* Category storage. Caller frees *out from db_category_list. */
@@ -61,6 +62,11 @@ int db_category_list(Category **out, size_t *count);
 int db_category_create(const Category *category, uint32_t *out_id);
 int db_category_update(const Category *category);
 int db_category_delete(uint32_t id); // Default (id 1) cannot be deleted
+int db_assign_category(uint32_t category, const uint32_t *ids, size_t count);
+int db_category_preferences(uint32_t id, uint32_t *category, bool *manual,
+                            bool *auto_route);
+int db_finish_auto_destination(uint32_t id, const char *path, uint32_t category,
+                               const FileIdentity *identity);
 
 typedef int (*DbDownloadVisitor)(const DbDownloadRow *row, void *ctx);
 

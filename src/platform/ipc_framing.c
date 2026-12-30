@@ -16,6 +16,7 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_ADD_DOWNLOAD_AUTO:
   case MSG_ADD_DOWNLOAD_V2:
   case MSG_ADD_DOWNLOAD_V3:
+  case MSG_ADD_DOWNLOAD_V4:
   case MSG_BROWSER_OFFER:
   case MSG_BROWSER_OFFER_V2:
   case MSG_BROWSER_OFFER_YOUTUBE_V1:
@@ -24,6 +25,7 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_BROWSER_OFFER_FORMAT_V1:
   case MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1:
   case MSG_BROWSER_CONFIRM_MEDIA_V1:
+  case MSG_BROWSER_CONFIRM_CATEGORY_V1:
     return header->length <= IPC_MAX_FRAME_SIZE;
   case MSG_PAUSE:
   case MSG_RESUME:
@@ -56,6 +58,9 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_CATEGORY_CREATE_V1:
   case MSG_CATEGORY_UPDATE_V1:
     return header->length == sizeof(IpcCategoryV1);
+  case MSG_ASSIGN_CATEGORY_V1:
+    return header->length >= 2 * sizeof(uint32_t) &&
+           header->length % sizeof(uint32_t) == 0;
   case MSG_CATEGORY_DELETE_V1:
     return header->length == sizeof(uint32_t);
   case MSG_QUEUE_DELETE:
@@ -65,6 +70,7 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_LIST_PAGE:
   case MSG_LIST_PAGE_WITH_SIZE:
   case MSG_LIST_PAGE_WITH_CATEGORY_V1:
+  case MSG_LIST_PAGE_WITH_CATEGORY_V2:
   case MSG_EXPORT_PAGE_V1:
     return header->length == sizeof(uint32_t) * 2;
   case MSG_LIST:

@@ -726,11 +726,11 @@ static const char *status_to_string(DownloadStatus s) {
 }
 
 /** Send a length‑prefixed string. */
-static void write_string(IpcConnection fd, const char *s) {
+static int write_string(IpcConnection fd, const char *s) {
   uint32_t len = s ? (uint32_t)strlen(s) : 0;
-  ipc_write_exact(fd, &len, sizeof(len));
-  if (len > 0)
-    ipc_write_exact(fd, s, len);
+  if (ipc_write_exact(fd, &len, sizeof(len)) != 0)
+    return -1;
+  return len ? ipc_write_exact(fd, s, len) : 0;
 }
 
 /**
@@ -1029,6 +1029,44 @@ static bool queue_ipc_valid(const Queue *queue) {
          memchr(queue->post_action_arg, 0, sizeof(queue->post_action_arg));
 }
 
+static bool optional_category_id(const cJSON *root, uint32_t *id) {
+  const cJSON *value = cJSON_GetObjectItemCaseSensitive(root, "category_id");
+  if (!value)
+    return true;
+  if (!cJSON_IsNumber(value) || value->valuedouble < 1 ||
+      value->valuedouble > UINT32_MAX ||
+      value->valuedouble != (double)(uint32_t)value->valuedouble)
+    return false;
+  *id = (uint32_t)value->valuedouble;
+  return true;
+}
+
+static bool prepare_category_destination(const char *dest, RequestOptions *opts,
+                                         bool auto_directory, bool auto_filename,
+                                         char *routed, size_t capacity,
+                                         const char **requested) {
+  Category category;
+  if (!category_resolve(path_last_component(dest), opts->category_mime,
+                        opts->category_id, &category))
+    return false;
+  ConfigCategories config;
+  config_get_categories(&config);
+  *requested = dest;
+  if (!auto_directory || !config.auto_route)
+    return true;
+  /* HTTP response headers can supply a better filename or a MIME hint. */
+  if (auto_filename && !strpbrk(category.default_dir, "/\\:")) {
+    opts->auto_category_directory = true;
+    return true;
+  }
+  if (!category.default_dir[0])
+    return true;
+  if (!category_destination(dest, path_last_component(dest), &category, routed, capacity))
+    return false;
+  *requested = routed;
+  return true;
+}
+
 static uint32_t reserve_download(const char *url, const char *dest,
                                  const RequestOptions *opts,
                                  bool auto_filename) {
@@ -1097,7 +1135,9 @@ static bool browser_http_file_offer(const BrowserOfferSlot *slot) {
 static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
                                             const char *selection,
                                             bool media_confirmation,
-                                            bool auto_filename) {
+                                            bool auto_filename,
+                                            uint32_t category_id,
+                                            bool auto_directory) {
   IpcAddResponse response = {.result = IPC_RESULT_ERROR, .id = 0};
   BrowserOfferSlot *slot = browser_find_offer(offer_id);
   if (!slot) return response;
@@ -1115,6 +1155,10 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
 
   RequestOptions opts = slot->context;
   opts.media_kind = (DownloadMediaKind)slot->media_kind;
+  opts.category_id = category_id;
+  snprintf(opts.category_mime, sizeof(opts.category_mime), "%s",
+           slot->offer.mime[0] ? slot->offer.mime :
+           opts.media_kind != DOWNLOAD_MEDIA_NONE ? "video/unknown" : "");
   if (media_confirmation) {
     int count = snprintf(opts.site_format_id, sizeof(opts.site_format_id),
                          "%s", selection ? selection : "");
@@ -1184,9 +1228,14 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
       download_id = 0;
     }
   }
-  if (found == 0)
-    download_id = reserve_download(slot->offer.url, dest, &opts,
-                                   auto_filename && browser_http_file_offer(slot));
+  if (found == 0) {
+    char routed[IPC_MAX_PATH_LEN];
+    const char *requested;
+    bool rename = auto_filename && browser_http_file_offer(slot);
+    if (prepare_category_destination(dest, &opts, auto_directory, rename,
+                                     routed, sizeof(routed), &requested))
+      download_id = reserve_download(slot->offer.url, requested, &opts, rename);
+  }
   int refresh_result = found == 1
       ? queue_manager_refresh_browser_context(download_id, &opts) : 0;
   bool refreshed = refresh_result == 1;
@@ -1655,7 +1704,8 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
   case MSG_ADD_DOWNLOAD:
   case MSG_ADD_DOWNLOAD_AUTO:
   case MSG_ADD_DOWNLOAD_V2:
-  case MSG_ADD_DOWNLOAD_V3: {
+  case MSG_ADD_DOWNLOAD_V3:
+  case MSG_ADD_DOWNLOAD_V4: {
     char url[IPC_MAX_URL_LEN];
     char dest[IPC_MAX_PATH_LEN];
     char options_json[8192];
@@ -1673,7 +1723,7 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     else if (url_path_len >= 4 &&
              strncasecmp(url + url_path_len - 4, ".mpd", 4) == 0)
       opts.media_kind = DOWNLOAD_MEDIA_DASH;
-    bool invalid_queue_id = false;
+    bool invalid_options = false;
     bool auto_filename = hdr->type == MSG_ADD_DOWNLOAD_AUTO;
     bool auto_directory = false;
     if (options_json[0] != '\0') {
@@ -1707,19 +1757,21 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
           strncpy(opts.auth_password, v->valuestring,
                   sizeof(opts.auth_password) - 1);
         if (hdr->type == MSG_ADD_DOWNLOAD_V2 ||
-            hdr->type == MSG_ADD_DOWNLOAD_V3) {
+            hdr->type == MSG_ADD_DOWNLOAD_V3 || hdr->type == MSG_ADD_DOWNLOAD_V4) {
           v = cJSON_GetObjectItemCaseSensitive(root, "auto_filename");
           auto_filename = cJSON_IsTrue(v);
-          if (hdr->type == MSG_ADD_DOWNLOAD_V3) {
+          if (hdr->type == MSG_ADD_DOWNLOAD_V3 || hdr->type == MSG_ADD_DOWNLOAD_V4) {
             v = cJSON_GetObjectItemCaseSensitive(root, "auto_directory");
             auto_directory = cJSON_IsTrue(v);
           }
+          if (hdr->type == MSG_ADD_DOWNLOAD_V4 && !optional_category_id(root, &opts.category_id))
+            invalid_options = true;
           v = cJSON_GetObjectItemCaseSensitive(root, "queue_id");
           if (v) {
             if (!cJSON_IsNumber(v) || v->valuedouble < 1 ||
                 v->valuedouble > UINT32_MAX ||
                 v->valuedouble != (double)(uint32_t)v->valuedouble)
-              invalid_queue_id = true;
+              invalid_options = true;
             else
               opts.queue_id = (uint32_t)v->valuedouble;
           }
@@ -1733,37 +1785,29 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     uint32_t id = 0;
     int found = 0;
     char normalized[IPC_MAX_URL_LEN];
-    if (!invalid_queue_id && opts.queue_id) {
+    if (!invalid_options && opts.queue_id) {
       Queue selected;
-      invalid_queue_id = queue_get(opts.queue_id, &selected) != 0;
+      invalid_options = queue_get(opts.queue_id, &selected) != 0;
     }
-    if (!invalid_queue_id &&
+    if (!invalid_options &&
         url_normalize(url, normalized, sizeof(normalized)))
       found = db_find_active_by_url(normalized, &id);
     const char *requested = dest;
     char routed[IPC_MAX_PATH_LEN];
     if (auto_directory && !auto_filename)
-      invalid_queue_id = true;
-    if (!invalid_queue_id && found == 0 && auto_directory) {
-      const char *filename = path_last_component(dest);
-      Category category = {0};
-      if (!category_for_filename(filename, &category))
-        invalid_queue_id = true;
-      else if (category.default_dir[0]) {
-        if (!path_join(category.default_dir, filename, routed,
-                       sizeof(routed)))
-          invalid_queue_id = true;
-        else
-          requested = routed;
-      }
-    }
-    if (!invalid_queue_id && found == 0)
+      invalid_options = true;
+    if (!invalid_options && found == 0 &&
+        !prepare_category_destination(dest, &opts, auto_directory,
+            auto_filename && opts.media_kind == DOWNLOAD_MEDIA_NONE,
+            routed, sizeof(routed), &requested))
+      invalid_options = true;
+    if (!invalid_options && found == 0)
       id = reserve_download(url, requested, &opts, auto_filename);
     LOG_INFO("MSG_ADD_DOWNLOAD: queue_manager_add returned id=%u", id);
     if (hdr->type == MSG_ADD_DOWNLOAD_V2 ||
-        hdr->type == MSG_ADD_DOWNLOAD_V3) {
+        hdr->type == MSG_ADD_DOWNLOAD_V3 || hdr->type == MSG_ADD_DOWNLOAD_V4) {
       IpcAddResponse response = {
-          .result = invalid_queue_id || found == 1 ? IPC_RESULT_REJECTED
+          .result = invalid_options || found == 1 ? IPC_RESULT_REJECTED
                                : id ? IPC_RESULT_OK : IPC_RESULT_ERROR,
           .id = id};
       ipc_write_exact(client_fd, &response, sizeof(response));
@@ -1950,7 +1994,7 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
         memcpy(dest, payload + sizeof(uint32_t) * 2, path_len);
         dest[path_len] = '\0';
         response = confirm_browser_offer(offer_id, dest, NULL, false,
-                                         hdr->type == MSG_BROWSER_CONFIRM_AUTO_V1);
+                                         hdr->type == MSG_BROWSER_CONFIRM_AUTO_V1, 0, false);
       }
       if (hdr->type != MSG_BROWSER_CONFIRM)
         ipc_write_exact(client_fd, &response, sizeof(response));
@@ -1971,7 +2015,8 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     send_media_info(client_fd, offer_id);
     break;
   }
-  case MSG_BROWSER_CONFIRM_MEDIA_V1: {
+  case MSG_BROWSER_CONFIRM_MEDIA_V1:
+  case MSG_BROWSER_CONFIRM_CATEGORY_V1: {
     char json[IPC_MAX_FRAME_SIZE + 1];
     IpcAddResponse response = {.result = IPC_RESULT_ERROR, .id = 0};
     uint32_t offer_id = 0;
@@ -1980,13 +2025,23 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     cJSON *root = !memchr(json, '\0', hdr->length) ? cJSON_Parse(json) : NULL;
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "offer_id");
     char dest[IPC_MAX_PATH_LEN] = {0}, selection[64] = {0};
+    bool category_request = hdr->type == MSG_BROWSER_CONFIRM_CATEGORY_V1;
+    const cJSON *media = cJSON_GetObjectItemCaseSensitive(root, "media");
+    const cJSON *rename = cJSON_GetObjectItemCaseSensitive(root, "auto_filename");
+    const cJSON *route = cJSON_GetObjectItemCaseSensitive(root, "auto_directory");
+    uint32_t category_id = 0;
+    bool media_confirmation = !category_request || cJSON_IsTrue(media);
     if (cJSON_IsNumber(id) && id->valuedouble >= 1 &&
         id->valuedouble <= UINT32_MAX &&
         id->valuedouble == (double)(uint32_t)id->valuedouble &&
         browser_json_string(root, "dest_path", dest, sizeof(dest), true) &&
-        browser_selection_json(root, selection)) {
+        (!media_confirmation || browser_selection_json(root, selection)) &&
+        (!category_request || (cJSON_IsBool(media) && cJSON_IsBool(rename) &&
+          cJSON_IsBool(route) && optional_category_id(root, &category_id)))) {
       offer_id = (uint32_t)id->valuedouble;
-      response = confirm_browser_offer(offer_id, dest, selection, true, false);
+      response = confirm_browser_offer(offer_id, dest, selection, media_confirmation,
+                                       category_request && cJSON_IsTrue(rename),
+                                       category_id, category_request && cJSON_IsTrue(route));
     }
     cJSON_Delete(root);
     browser_clear(json, sizeof(json));
@@ -2269,6 +2324,20 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
       ipc_broadcast_status(id, "REMOVED", 0.0f);
     break;
   }
+  case MSG_ASSIGN_CATEGORY_V1: {
+    uint32_t payload[IPC_MAX_FRAME_SIZE / sizeof(uint32_t)];
+    if (ipc_read_exact(client_fd, payload, hdr->length) != 0)
+      return;
+    dm_mutex_t *mutex = queue_manager_get_mutex();
+    dm_mutex_lock(mutex);
+    int result = db_assign_category(payload[0], payload + 1,
+                                   hdr->length / sizeof(uint32_t) - 1);
+    dm_mutex_unlock(mutex);
+    send_command_result(client_fd, result == 0 ? IPC_RESULT_OK : IPC_RESULT_REJECTED);
+    if (result == 0)
+      ipc_broadcast_status(0, "HISTORY_CHANGED", 0.0f);
+    break;
+  }
   case MSG_CATEGORY_LIST_V1: {
     Category *rows = NULL;
     size_t count = 0;
@@ -2433,6 +2502,7 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
   case MSG_LIST_PAGE:
   case MSG_LIST_PAGE_WITH_SIZE:
   case MSG_LIST_PAGE_WITH_CATEGORY_V1:
+  case MSG_LIST_PAGE_WITH_CATEGORY_V2:
   case MSG_EXPORT_PAGE_V1: {
     uint32_t request[2];
     if (ipc_read_exact(client_fd, request, sizeof(request)) != 0)
@@ -2457,20 +2527,26 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     ipc_write_exact(client_fd, &total, sizeof(total));
     ipc_write_exact(client_fd, &returned, sizeof(returned));
     ListResponseContext response = {.client_fd = client_fd,
-        .show_expiry = hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V1};
+        .show_expiry = hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V1 ||
+                       hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V2};
     for (int i = 0; i < page.count; i++) {
       if (send_download_row(&page.rows[i], &response) != 0)
         break;
       if ((hdr->type == MSG_LIST_PAGE_WITH_SIZE ||
            hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V1 ||
+           hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V2 ||
            hdr->type == MSG_EXPORT_PAGE_V1) &&
           ipc_write_exact(client_fd, &page.rows[i].total_size,
                           sizeof(page.rows[i].total_size)) != 0)
         break;
       if ((hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V1 ||
+           hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V2 ||
            hdr->type == MSG_EXPORT_PAGE_V1) &&
           ipc_write_exact(client_fd, &page.rows[i].category_id,
                           sizeof(page.rows[i].category_id)) != 0)
+        break;
+      if (hdr->type == MSG_LIST_PAGE_WITH_CATEGORY_V2 &&
+          write_string(client_fd, page.rows[i].last_error) != 0)
         break;
       if (hdr->type == MSG_EXPORT_PAGE_V1 &&
           (ipc_write_exact(client_fd, &page.rows[i].media_kind, sizeof(uint32_t)) != 0 ||

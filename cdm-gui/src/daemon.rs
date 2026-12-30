@@ -243,6 +243,10 @@ impl DaemonClient {
         self.retry(IpcClient::update_apply)
     }
 
+    pub fn assign_category(&mut self, category: u32, ids: &[u32]) -> ipc::Result<IpcResult> {
+        self.retry(|client| client.assign_category(category, ids))
+    }
+
     pub fn remove(&mut self, id: u32, delete_file: bool) -> ipc::Result<IpcResult> {
         self.retry(|client| client.remove_download(id, delete_file))
     }
@@ -273,6 +277,21 @@ pub fn control_download(id: u32, control: TransferControl) -> ipc::Result<IpcRes
         TransferControl::Resume => client.resume(id),
         TransferControl::Cancel => client.cancel(id),
     }
+}
+
+pub fn remove_downloads(requests: &[(u32, bool)]) -> Vec<u32> {
+    let Ok(mut client) = IpcClient::connect() else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for &(id, delete_file) in requests {
+        match client.remove_download(id, delete_file) {
+            Ok(IpcResult::Ok | IpcResult::NotFound) => removed.push(id),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    removed
 }
 
 impl Drop for DaemonClient {

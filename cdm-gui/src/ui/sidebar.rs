@@ -1,6 +1,6 @@
-//! Status destinations and independent file-type navigation.
+//! Status and category navigation.
 
-use crate::model::{AppModel, FileTypeFilter, Status, StatusFilter};
+use crate::model::{AppModel, Status, StatusFilter};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::{Context, IntoElement, Role, TestSupportExt as _, Window, div, prelude::*, px};
@@ -11,6 +11,7 @@ use super::{RootView, actions, components, tokens::*};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SidebarTarget {
     Status(StatusFilter),
+    Category(Option<u32>),
     Settings,
 }
 
@@ -32,9 +33,7 @@ pub(super) fn sidebar(
 ) -> impl IntoElement {
     let focus = &view.sidebar_focus;
     let filter = &view.model.downloads.filter;
-    let file_type = filter.file_type();
     let selected_status = filter.status();
-    let types_open = view.types_open;
     let focused = focus.is_focused(window);
     let active_settings = view.settings_open;
     let cursor = view.sidebar_target;
@@ -80,11 +79,12 @@ pub(super) fn sidebar(
                             || model_tab == crate::model::Tab::Completed
                                 && status == StatusFilter::Completed);
                     nav_row(
-                        title(status),
+                        title(status).into(),
                         icon,
-                        count,
+                        Some(count),
                         active,
                         focused && cursor == target,
+                        matches!(status, StatusFilter::Failed | StatusFilter::Canceled),
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -92,50 +92,58 @@ pub(super) fn sidebar(
                     }))
                     .test_support()
                 }))
-                .child(
-                    div()
-                        .flex()
-                        .mt(px(REGION))
-                        .pl(px(GAP + FOCUS_STROKE))
+                .when(!view.model.downloads.categories().is_empty(), |panel| {
+                    let selected = filter.category();
+                    panel
                         .child(
-                            components::disclosure(
-                                "file-type-disclosure",
-                                file_type.label(),
-                                types_open,
-                            )
-                            .accessibility_label(format!("File type: {}", file_type.label()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.types_open = !this.types_open;
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .when(types_open, |panel| {
-                    panel.children(FileTypeFilter::ALL.into_iter().map(|kind| {
-                        nav_row(
-                            kind.label(),
-                            IconName::ListFilter,
-                            0,
-                            file_type == kind,
-                            false,
-                            cx,
+                            Text::Help
+                                .style(div())
+                                .mt_4()
+                                .px_2()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Categories"),
                         )
-                        .tab_stop(true)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.set_file_type_filter(kind, cx)),
+                        .children(
+                            std::iter::once((None, "All categories"))
+                                .chain(
+                                    view.model.downloads.categories().iter().map(|category| {
+                                        (Some(category.id), category.name.as_str())
+                                    }),
+                                )
+                                .map(|(id, label)| {
+                                    let target = SidebarTarget::Category(id);
+                                    let active = !active_settings && selected == id;
+                                    nav_row(
+                                        label.to_owned().into(),
+                                        IconName::Folder,
+                                        Some(view.model.category_count(id)),
+                                        active && id.is_some(),
+                                        focused && cursor == target,
+                                        false,
+                                        cx,
+                                    )
+                                    .id(("category", id.unwrap_or_default()))
+                                    .aria_selected(active)
+                                    .when(active && id.is_some(), |row| {
+                                        row.bg(cx.theme().selection.opacity(0.45))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.activate_sidebar_target(target, window, cx)
+                                    }))
+                                    .test_support()
+                                }),
                         )
-                        .test_support()
-                    }))
                 }),
         )
         .child(
             div().p(px(INSET)).child(
                 nav_row(
-                    "Settings",
+                    "Settings".into(),
                     IconName::Settings,
-                    0,
+                    None,
                     active_settings,
                     focused && cursor == SidebarTarget::Settings,
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -165,17 +173,19 @@ fn status_counts(model: &AppModel) -> [usize; 7] {
 }
 
 fn nav_row(
-    label: &'static str,
+    label: gpui_kit::SharedString,
     icon: IconName,
-    count: usize,
+    count: Option<usize>,
     active: bool,
     focused: bool,
+    quiet_count: bool,
     cx: &Context<RootView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let theme = cx.theme();
     let hover = theme.table_hover;
+    let debug_label = label.clone();
     components::focus_ring(Text::Body.style(div()), cx, focused)
-        .id(label)
+        .id(label.clone())
         .relative()
         .flex()
         .items_center()
@@ -184,32 +194,29 @@ fn nav_row(
         .px(px(GAP))
         .rounded(px(BADGE_RADIUS))
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .aria_selected(active)
-        .debug_selector(move || label.to_owned())
+        .debug_selector(move || debug_label.to_string())
         .hover(move |row| row.bg(hover))
-        .when(active, |row| {
-            row.bg(theme.selection).child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(FOCUS_STROKE))
-                    .bg(theme.primary),
-            )
-        })
+        .when(active, |row| row.bg(theme.selection))
         .child(Icon::new(icon).size(px(ICON)).flex_shrink_0())
         .child(div().min_w_0().truncate().child(label))
-        .when(count > 0, |row| {
-            row.child(
-                Text::Metric
-                    .style(div())
-                    .ml_auto()
-                    .text_color(theme.muted_foreground)
-                    .child(count.to_string()),
-            )
-        })
+        .when_some(
+            count.filter(|&count| count > 0 || active || icon == IconName::Folder),
+            |row, count| {
+                row.child(
+                    Text::Metric
+                        .style(div())
+                        .ml_auto()
+                        .text_color(if quiet_count || count == 0 {
+                            theme.muted_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .child(count.to_string()),
+                )
+            },
+        )
 }
 
 #[cfg(test)]
@@ -218,14 +225,22 @@ mod tests {
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 
     #[gpui_kit::test]
+    fn categories_filter_rows_and_clear_with_all_categories(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| window.click(("category", 1u32), cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(view.read_with(cx, |view, _| view.model.visible_count()), 2);
+        cx.update(|window, cx| window.click(("category", 0u32), cx));
+        assert_eq!(view.read_with(cx, |view, _| view.model.visible_count()), 10);
+    }
+
+    #[gpui_kit::test]
     fn sidebar_statuses_filter_exact_states_and_are_keyboard_navigable(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         cx.update(|window, cx| {
             window.render_frame(cx);
-            let queued = window.find("Queued").bounds();
-            let types = window.find("file-type-disclosure").bounds();
-            assert_eq!(types.left(), queued.left() + px(GAP + FOCUS_STROKE));
-            assert!(types.right() < queued.right());
+            assert!(window.try_find("file-type-disclosure").is_none());
             window.click("Downloading", cx);
             window.render_frame(cx);
         });

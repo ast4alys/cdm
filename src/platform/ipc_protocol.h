@@ -88,9 +88,13 @@ typedef enum {
   MSG_BROWSER_CONFIRM_AUTO_V1 = 82, // v2 confirmation layout, resolve HTTP filename
   MSG_REPLACE_ADDRESS_V1 = 83, // JSON -> byte result, 4 = mismatch
   MSG_REFRESH_WAIT_V1 = 84, // JSON -> length-prefixed JSON
+  MSG_ADD_DOWNLOAD_V4 = 85, // v3 JSON plus optional category_id
+  MSG_BROWSER_CONFIRM_CATEGORY_V1 = 86, // JSON destination and category options
+  MSG_ASSIGN_CATEGORY_V1 = 87, // uint32_t category followed by download IDs
+  MSG_LIST_PAGE_WITH_CATEGORY_V2 = 88, // v1 category records plus length-prefixed failure details
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 22
+#define IPC_PROTOCOL_VERSION 23
 #define IPC_REFRESH_MISMATCH 4 // replacement requires explicit restart
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u

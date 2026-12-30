@@ -17,7 +17,7 @@ use gpui_kit::component::{
     input::{InputEvent, InputState},
     label::Label,
     progress::Progress,
-    select::{SearchableVec, SelectEvent, SelectState},
+    select::{SearchableVec, Select, SelectEvent, SelectState},
     v_flex,
 };
 use gpui_kit::{
@@ -86,6 +86,12 @@ impl OfferSession {
         }
         let mut model = OfferModel::new(offer, media_kind, None, default_folder);
         model.media_pending = media_pending;
+        if let Ok(categories) = client.categories() {
+            model.categories = categories
+                .iter()
+                .map(crate::model::Category::from_record)
+                .collect();
+        }
         Ok(Self {
             model,
             client,
@@ -113,6 +119,7 @@ pub struct OfferView {
     browse_focus: FocusHandle,
     filename: Entity<InputState>,
     folder: Entity<InputState>,
+    category: Entity<SelectState<SearchableVec<String>>>,
     video: Entity<SelectState<SearchableVec<String>>>,
     audio: Entity<SelectState<SearchableVec<String>>>,
     subtitle: Entity<SelectState<SearchableVec<String>>>,
@@ -169,6 +176,8 @@ impl OfferView {
         };
         let filename = new_input(window, cx, &model.filename, placeholder);
         let folder = new_input(window, cx, &model.folder, "/home/user/Downloads");
+        let category =
+            super::dialogs::category_choices(&model.categories, model.category_id, window, cx);
         let tracks = model.media_info.as_ref();
         let video_tracks = tracks.map(|info| info.variants.as_slice()).unwrap_or(&[]);
         let audio_tracks = tracks.map(|info| info.audio.as_slice()).unwrap_or(&[]);
@@ -220,6 +229,7 @@ impl OfferView {
                     if value != input.read(cx).value() {
                         input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
                     }
+                    this.model.folder_explicit |= this.model.folder != value;
                     this.model.folder = value;
                     this.interacted = true;
                     cx.notify();
@@ -256,6 +266,18 @@ impl OfferView {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &category,
+            |this, select, event: &SelectEvent<SearchableVec<String>>, cx| {
+                if matches!(event, SelectEvent::Confirm(Some(_))) {
+                    this.model.category_id = super::dialogs::category_choice_id(
+                        &this.model.categories,
+                        select.read(cx).selected_index(cx),
+                    );
+                    cx.notify();
+                }
+            },
+        ));
         let view = Self {
             model,
             client,
@@ -266,6 +288,7 @@ impl OfferView {
             browse_focus: cx.focus_handle(),
             filename,
             folder,
+            category,
             video,
             audio,
             subtitle,
@@ -629,6 +652,7 @@ impl OfferView {
                 if let Some(path) = path {
                     view.update(cx, |this, cx| {
                         this.model.folder = path;
+                        this.model.folder_explicit = true;
                         this.interacted = true;
                         cx.notify();
                     });
@@ -710,6 +734,17 @@ impl OfferView {
                 folder_error.as_deref(),
                 cx,
             ))
+            .when(!self.model.categories.is_empty(), |form| {
+                form.child(components::field(
+                    "Category",
+                    Select::new(&self.category)
+                        .id("offer-category")
+                        .accessibility_label("Category")
+                        .w_full(),
+                    None,
+                    cx,
+                ))
+            })
             .child(components::field(
                 "File name",
                 div()

@@ -12,9 +12,44 @@ use crate::config_schema::{self as schema, Apply, FieldType};
 use crate::model::bandwidth::{BandwidthLimit, MAX_SPEED_LIMIT};
 use crate::model::default_download_folder;
 
+pub(crate) const CATEGORY_SETTINGS: [(&str, &str); 6] = [
+    ("Videos", "videos"),
+    ("Audio", "audio"),
+    ("Compressed", "compressed"),
+    ("Documents", "documents"),
+    ("Programs", "programs"),
+    ("General / Other", "general"),
+];
+
+fn category_settings(config: &Value) -> serde_json::Map<String, Value> {
+    let existing = group(config, "categories");
+    schema::FIELDS
+        .iter()
+        .filter_map(|field| {
+            let key = field.key.strip_prefix("categories.")?;
+            let value = existing.and_then(|group| group.get(key));
+            let value = match field.ty {
+                FieldType::Boolean => Value::Bool(
+                    value
+                        .and_then(Value::as_bool)
+                        .unwrap_or(schema::CATEGORIES_AUTO_ROUTE_DEFAULT),
+                ),
+                _ => Value::String(
+                    value
+                        .and_then(Value::as_str)
+                        .unwrap_or(field.default)
+                        .to_owned(),
+                ),
+            };
+            Some((key.to_owned(), value))
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiSettings {
     pub default_directory: String,
+    pub categories: serde_json::Map<String, Value>,
     pub clipboard_monitor: bool,
     pub proxy_mode: u8,
     pub proxy_url: String,
@@ -47,6 +82,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             default_directory: default_download_folder(),
+            categories: category_settings(&Value::Null),
             clipboard_monitor: false,
             proxy_mode: 0,
             proxy_url: String::new(),
@@ -77,7 +113,10 @@ impl Default for UiSettings {
 impl UiSettings {
     /// Build editable fields from the `config` object of a daemon reply.
     pub fn from_config(config: &Value) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self {
+            categories: category_settings(config),
+            ..Self::default()
+        };
 
         if let Some(downloads) = group(config, "downloads") {
             if let Some(directory) = downloads
@@ -250,6 +289,7 @@ impl UiSettings {
             proxy["password"] = json!(self.proxy_password);
         }
         Ok(json!({
+            "categories": self.categories,
             "downloads": {
                 "default_directory": self.default_directory,
                 "max_concurrent": values.max_concurrent,
@@ -284,6 +324,18 @@ impl UiSettings {
     }
 
     fn validate(&self) -> Result<ValidatedSettings, String> {
+        for (label, key) in CATEGORY_SETTINGS {
+            if let Some(folder) = self
+                .categories
+                .get(&format!("{key}_folder"))
+                .and_then(Value::as_str)
+                && (folder.trim() != folder
+                    || folder.ends_with('.')
+                    || folder.contains(['/', '\\', ':', '<', '>', '|', '"', '?', '*']))
+            {
+                return Err(format!("Enter a single subfolder name for {label}."));
+            }
+        }
         if self.default_directory.trim().is_empty() {
             return Err("Choose a default download directory.".to_string());
         }

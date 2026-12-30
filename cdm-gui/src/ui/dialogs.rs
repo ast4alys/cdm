@@ -114,9 +114,11 @@ impl RootView {
         self.dialog_error = None;
 
         let queues = self.model.downloads.queues().to_vec();
+        let categories = self.model.downloads.categories().to_vec();
         let root = cx.entity();
         let weak = root.downgrade();
-        let view = cx.new(|cx| AddDownloadDialog::new(root, &draft, queues, window, cx));
+        let view =
+            cx.new(|cx| AddDownloadDialog::new(root, &draft, queues, categories, window, cx));
         let url = view.read(cx).url.clone();
         window.open_dialog(cx, move |dialog, window, _| {
             let weak = weak.clone();
@@ -130,7 +132,13 @@ impl RootView {
                 .px(px(FORM_INSET))
                 .py(px(INSET))
                 .title(Text::Title.style(div()).pt(px(GAP)).child("New download"))
-                .child(view.clone())
+                .child(
+                    div()
+                        .id("add-form-scroll")
+                        .max_h((window.viewport_size().height - px(TOOLBAR * 3.)).max(px(0.)))
+                        .overflow_y_scroll()
+                        .child(view.clone()),
+                )
                 .footer(
                     forms::download_footer(
                         div().debug_selector(|| "add-cancel".into()).child(
@@ -316,6 +324,114 @@ impl RootView {
             .saturating_add(1)
     }
 
+    pub(super) fn open_bulk_remove(
+        &mut self,
+        ids: Vec<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<_> = ids
+            .into_iter()
+            .filter(|&id| self.bulk_enabled(id, super::commands::RowCommand::Remove))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let count = ids.len();
+        let title = if count == 1 {
+            "Remove 1 download?".to_owned()
+        } else {
+            format!("Remove {count} downloads?")
+        };
+        let delete_files = cx.new(|_| false);
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let checked = *delete_files.read(cx);
+            let checkbox_state = delete_files.clone();
+            let weak = weak.clone();
+            let ids = ids.clone();
+            dialog
+                .title(title.clone())
+                .child(
+                    gpui_kit::component::checkbox::Checkbox::new("delete-completed-files")
+                        .label("Also delete completed files from disk")
+                        .checked(checked)
+                        .on_change(move |checked, window, cx| {
+                            checkbox_state.update(cx, |state, _| *state = *checked);
+                            window.refresh();
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            components::button("cancel-bulk-remove")
+                                .caption("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            components::button("confirm-bulk-remove")
+                                .danger()
+                                .caption("Remove")
+                                .on_click(move |_, window, cx| {
+                                    if let Some(root) = weak.upgrade() {
+                                        root.update(cx, |root, cx| {
+                                            root.confirm_bulk_remove(&ids, checked, window, cx)
+                                        });
+                                    }
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn confirm_bulk_remove(
+        &mut self,
+        ids: &[u32],
+        delete_files: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let requests: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter_map(|id| {
+                let row = self.model.downloads.row(id)?;
+                self.bulk_enabled(id, super::commands::RowCommand::Remove)
+                    .then_some((id, delete_files && row.status.is_done()))
+            })
+            .collect();
+        if !self.live {
+            for (id, _) in requests {
+                self.model.downloads.remove_row(id);
+            }
+            cx.notify();
+            return;
+        }
+        let count = ids.len();
+        let request =
+            cx.background_spawn(async move { crate::daemon::remove_downloads(&requests) });
+        cx.spawn_in(window, async move |root, cx| {
+            let removed = request.await;
+            let failed = count.saturating_sub(removed.len());
+            let _ = cx.update(|window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    for id in removed {
+                        root.model.downloads.remove_row(id);
+                    }
+                    if failed > 0 {
+                        window.push_notification(
+                            Notification::error(format!("Could not remove {failed} downloads.")),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Opens the "delete file" confirmation for a row. The commit action is a
     /// danger button and the title names the object being deleted.
     pub(crate) fn open_delete_confirm(
@@ -490,6 +606,39 @@ impl AddField {
     }
 }
 
+pub(super) fn category_choices<T: 'static>(
+    categories: &[crate::model::Category],
+    selected: u32,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Entity<SelectState<SearchableVec<String>>> {
+    let choices: Vec<_> = std::iter::once("Automatic".to_owned())
+        .chain(categories.iter().map(|category| category.name.clone()))
+        .collect();
+    let index = categories
+        .iter()
+        .position(|category| category.id == selected)
+        .map_or(0, |index| index + 1);
+    cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(choices),
+            Some(IndexPath::new(index)),
+            window,
+            cx,
+        )
+    })
+}
+
+pub(super) fn category_choice_id(
+    categories: &[crate::model::Category],
+    index: Option<IndexPath>,
+) -> u32 {
+    index
+        .and_then(|index| index.row.checked_sub(1))
+        .and_then(|index| categories.get(index))
+        .map_or(0, |category| category.id)
+}
+
 struct AddDownloadDialog {
     root: WeakEntity<RootView>,
     url: Entity<InputState>,
@@ -500,6 +649,7 @@ struct AddDownloadDialog {
     sha256: Entity<InputState>,
     speed: Entity<BandwidthControl>,
     queue: Entity<SelectState<SearchableVec<String>>>,
+    category: Entity<SelectState<SearchableVec<String>>>,
     browse_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _root_subscription: Subscription,
@@ -510,6 +660,7 @@ impl AddDownloadDialog {
         root: Entity<RootView>,
         draft: &AddDownloadDraft,
         queues: Vec<crate::model::Queue>,
+        categories: Vec<crate::model::Category>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -567,6 +718,20 @@ impl AddDownloadDialog {
             },
         ));
 
+        let category = category_choices(&categories, draft.category_id, window, cx);
+        subscriptions.push(cx.subscribe(
+            &category,
+            move |this, select, event: &SelectEvent<SearchableVec<String>>, cx| {
+                if matches!(event, SelectEvent::Confirm(Some(_))) {
+                    let id = category_choice_id(&categories, select.read(cx).selected_index(cx));
+                    let _ = this.root.update(cx, |root, cx| {
+                        root.model.downloads.dialogs.add.category_id = id;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
         Self {
             root: root.downgrade(),
             url,
@@ -577,6 +742,7 @@ impl AddDownloadDialog {
             sha256,
             speed,
             queue,
+            category,
             browse_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             _root_subscription: root_subscription,
@@ -766,6 +932,15 @@ impl Render for AddDownloadDialog {
                 folder_error,
                 cx,
             ))
+            .child(components::field(
+                "Category",
+                Select::new(&self.category)
+                    .id("add-category")
+                    .accessibility_label("Category")
+                    .w_full(),
+                None,
+                cx,
+            ))
             .child(
                 components::disclosure("add-toggle-advanced", "Advanced", advanced).on_click(
                     cx.listener(|this, _, _, cx| {
@@ -787,6 +962,7 @@ impl Render for AddDownloadDialog {
                         .flex()
                         .flex_col()
                         .gap(px(INSET))
+                        .child(self.speed.clone())
                         .child(field("Cookie", "add-cookie", &self.cookie))
                         .child(field("Referrer", "add-referrer", &self.referrer))
                         .child(field("Extra headers", "add-headers", &self.headers))
@@ -799,8 +975,7 @@ impl Render for AddDownloadDialog {
                                 .w_full(),
                             None,
                             cx,
-                        ))
-                        .child(self.speed.clone()),
+                        )),
                 )
             })
             .when_some(global_error, |form, error| {

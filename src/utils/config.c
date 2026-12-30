@@ -41,6 +41,56 @@ static const char *const k_update_mode_choices[] =
 static const char *const k_update_channel_choices[] =
     CDM_CONFIG_UPDATE_CHANNEL_CHOICES;
 
+static const struct {
+  const char *name;
+  const char *extensions_key;
+  const char *mime_key;
+  const char *folder_key;
+  ConfigCategoryRule defaults;
+} category_rules[CDM_CATEGORY_RULE_COUNT] = {
+    {"Videos", "videos_extensions", "videos_mime", "videos_folder",
+     {CDM_CONFIG_CATEGORIES_VIDEOS_EXTENSIONS_DEFAULT,
+      CDM_CONFIG_CATEGORIES_VIDEOS_MIME_DEFAULT, CDM_CONFIG_CATEGORIES_VIDEOS_FOLDER_DEFAULT}},
+    {"Audio", "audio_extensions", "audio_mime", "audio_folder",
+     {CDM_CONFIG_CATEGORIES_AUDIO_EXTENSIONS_DEFAULT,
+      CDM_CONFIG_CATEGORIES_AUDIO_MIME_DEFAULT, CDM_CONFIG_CATEGORIES_AUDIO_FOLDER_DEFAULT}},
+    {"Compressed", "compressed_extensions", "compressed_mime", "compressed_folder",
+     {CDM_CONFIG_CATEGORIES_COMPRESSED_EXTENSIONS_DEFAULT,
+      CDM_CONFIG_CATEGORIES_COMPRESSED_MIME_DEFAULT, CDM_CONFIG_CATEGORIES_COMPRESSED_FOLDER_DEFAULT}},
+    {"Documents", "documents_extensions", "documents_mime", "documents_folder",
+     {CDM_CONFIG_CATEGORIES_DOCUMENTS_EXTENSIONS_DEFAULT,
+      CDM_CONFIG_CATEGORIES_DOCUMENTS_MIME_DEFAULT, CDM_CONFIG_CATEGORIES_DOCUMENTS_FOLDER_DEFAULT}},
+    {"Programs", "programs_extensions", "programs_mime", "programs_folder",
+     {CDM_CONFIG_CATEGORIES_PROGRAMS_EXTENSIONS_DEFAULT,
+      CDM_CONFIG_CATEGORIES_PROGRAMS_MIME_DEFAULT, CDM_CONFIG_CATEGORIES_PROGRAMS_FOLDER_DEFAULT}},
+    {"General / Other", "general_extensions", "general_mime", "general_folder",
+     {"",
+      "", CDM_CONFIG_CATEGORIES_GENERAL_FOLDER_DEFAULT}},
+};
+
+static ConfigCategories g_categories;
+static bool g_categories_loaded;
+
+const char *config_category_name(size_t index) {
+  return category_rules[index].name;
+}
+
+static ConfigCategories default_categories(void) {
+  ConfigCategories config = {.auto_route = CDM_CONFIG_CATEGORIES_AUTO_ROUTE_DEFAULT};
+  for (size_t i = 0; i < CDM_CATEGORY_RULE_COUNT; i++)
+    config.rules[i] = category_rules[i].defaults;
+  return config;
+}
+
+/* Limit configured subfolders to one portable path component. */
+static bool category_folder_valid(const char *folder) {
+  size_t len = strlen(folder);
+  if (!len)
+    return true;
+  return folder[0] != ' ' && folder[len - 1] != ' ' &&
+         folder[len - 1] != '.' && !strpbrk(folder, "/\\:<>|\"?*");
+}
+
 /* Global state (initialised once) */
 static int g_max_concurrent = CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_DEFAULT;
 static char g_default_dir[1024] = {0};
@@ -134,6 +184,7 @@ static void default_download_dir(char *out, size_t out_size) {
 static void defaults_for(DownloadManagerConfig *config, char *dir,
                          size_t dir_size) {
   memset(config, 0, sizeof(*config));
+  config->categories = default_categories();
   default_download_dir(dir, dir_size);
   config->default_download_dir = dir;
   config->max_concurrent_downloads =
@@ -473,6 +524,8 @@ static void apply_config(const char *path,
                          const DownloadManagerConfig *config) {
   ensure_network_mutex();
   dm_mutex_lock(&g_network_mutex);
+  g_categories = config->categories;
+  g_categories_loaded = true;
   g_max_concurrent = config->max_concurrent_downloads;
   copy_string(g_default_dir, sizeof(g_default_dir),
               config->default_download_dir);
@@ -601,6 +654,19 @@ static ConfigReadResult config_read_file(const char *path,
                CDM_CONFIG_SCHEMA_VERSION);
     toml_free(result);
     return CONFIG_READ_INVALID;
+  }
+
+  toml_datum_t categories = toml_get(root, "categories");
+  read_bool(categories, "auto_route", &loaded->categories.auto_route);
+  for (size_t i = 0; i < CDM_CATEGORY_RULE_COUNT; i++) {
+    ConfigCategoryRule *rule = &loaded->categories.rules[i];
+    if (i + 1 < CDM_CATEGORY_RULE_COUNT) {
+      read_string(categories, category_rules[i].extensions_key, rule->extensions, sizeof(rule->extensions));
+      read_string(categories, category_rules[i].mime_key, rule->mime, sizeof(rule->mime));
+    }
+    read_string(categories, category_rules[i].folder_key, rule->folder, sizeof(rule->folder));
+    if (!category_folder_valid(rule->folder))
+      copy_string(rule->folder, sizeof(rule->folder), category_rules[i].defaults.folder);
   }
 
   toml_datum_t downloads = toml_get(root, "downloads");
@@ -987,11 +1053,19 @@ bool config_post_action_enabled(const char *action) {
   return enabled;
 }
 
+void config_get_categories(ConfigCategories *out) {
+  ensure_network_mutex();
+  dm_mutex_lock(&g_network_mutex);
+  *out = g_categories_loaded ? g_categories : default_categories();
+  dm_mutex_unlock(&g_network_mutex);
+}
+
 void config_get(DownloadManagerConfig *out) {
   if (!out)
     return;
   ensure_network_mutex();
   dm_mutex_lock(&g_network_mutex);
+  out->categories = g_categories_loaded ? g_categories : default_categories();
   out->max_concurrent_downloads = g_max_concurrent;
   out->default_download_dir = g_default_dir;
   out->retry_max_attempts = g_retry_max_attempts;
@@ -1049,6 +1123,7 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
   dm_mutex_lock(&g_network_mutex);
   copy_string(directory, directory_size, g_default_dir);
   out->default_download_dir = directory;
+  out->categories = g_categories_loaded ? g_categories : default_categories();
   out->max_concurrent_downloads = g_max_concurrent;
   out->retry_max_attempts = g_retry_max_attempts;
   out->retry_base_delay_sec = g_retry_base_delay_sec;
@@ -1096,6 +1171,14 @@ static void config_snapshot(DownloadManagerConfig *out, char *directory,
 bool config_validate(const DownloadManagerConfig *config) {
   if (!config || !config->default_download_dir)
     return false;
+  for (size_t i = 0; i < CDM_CATEGORY_RULE_COUNT; i++) {
+    const ConfigCategoryRule *rule = &config->categories.rules[i];
+    if (!memchr(rule->folder, 0, sizeof(rule->folder)) ||
+        !memchr(rule->extensions, 0, sizeof(rule->extensions)) ||
+        !memchr(rule->mime, 0, sizeof(rule->mime)) ||
+        !category_folder_valid(rule->folder))
+      return false;
+  }
   return !(config->max_concurrent_downloads <
                CDM_CONFIG_DOWNLOADS_MAX_CONCURRENT_MIN ||
            config->max_concurrent_downloads >
@@ -1447,6 +1530,17 @@ static cJSON *config_json_object(const DownloadManagerConfig *config,
                           config->max_connections_per_download);
   cJSON_AddStringToObject(downloads, "user_agent", config->user_agent);
 
+  cJSON *categories = cJSON_AddObjectToObject(root, "categories");
+  cJSON_AddBoolToObject(categories, "auto_route", config->categories.auto_route);
+  for (size_t i = 0; i < CDM_CATEGORY_RULE_COUNT; i++) {
+    const ConfigCategoryRule *rule = &config->categories.rules[i];
+    if (i + 1 < CDM_CATEGORY_RULE_COUNT) {
+      cJSON_AddStringToObject(categories, category_rules[i].extensions_key, rule->extensions);
+      cJSON_AddStringToObject(categories, category_rules[i].mime_key, rule->mime);
+    }
+    cJSON_AddStringToObject(categories, category_rules[i].folder_key, rule->folder);
+  }
+
   cJSON *retry = cJSON_AddObjectToObject(root, "retry");
   cJSON_AddNumberToObject(retry, "max_attempts", config->retry_max_attempts);
   cJSON_AddNumberToObject(retry, "base_delay_sec",
@@ -1644,6 +1738,24 @@ static bool overlay_config_json(cJSON *root, DownloadManagerConfig *next,
                 &next->max_connections_per_download, &ok, error, error_size);
   json_read_string(group, "downloads", "user_agent", next->user_agent,
                    sizeof(next->user_agent), &ok, error, error_size);
+
+  group = json_group(root, "categories", &ok, error, error_size);
+  json_read_bool(group, "categories", "auto_route", &next->categories.auto_route, &ok, error, error_size);
+  for (size_t i = 0; i < CDM_CATEGORY_RULE_COUNT; i++) {
+    ConfigCategoryRule *rule = &next->categories.rules[i];
+    if (i + 1 < CDM_CATEGORY_RULE_COUNT) {
+      json_read_string(group, "categories", category_rules[i].extensions_key, rule->extensions,
+                       sizeof(rule->extensions), &ok, error, error_size);
+      json_read_string(group, "categories", category_rules[i].mime_key, rule->mime,
+                       sizeof(rule->mime), &ok, error, error_size);
+    }
+    json_read_string(group, "categories", category_rules[i].folder_key, rule->folder,
+                     sizeof(rule->folder), &ok, error, error_size);
+    if (ok && !category_folder_valid(rule->folder)) {
+      snprintf(error, error_size, "categories.%s must be a subfolder name", category_rules[i].folder_key);
+      ok = false;
+    }
+  }
 
   group = json_group(root, "retry", &ok, error, error_size);
   json_read_int(group, "retry", "max_attempts", &next->retry_max_attempts, &ok,

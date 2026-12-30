@@ -32,7 +32,24 @@ uint64_t config_get_max_speed_bytes_per_sec(void); // default 0 (unlimited)
 
 typedef enum { PROXY_NONE = 0, PROXY_HTTP = 1, PROXY_SOCKS5 = 2 } ProxyMode;
 
+#define CDM_CATEGORY_RULE_COUNT 6
+
 typedef struct {
+  char extensions[512];
+  char mime[512];
+  char folder[128];
+} ConfigCategoryRule;
+
+typedef struct {
+  bool auto_route;
+  ConfigCategoryRule rules[CDM_CATEGORY_RULE_COUNT];
+} ConfigCategories;
+
+const char *config_category_name(size_t index);
+void config_get_categories(ConfigCategories *out);
+
+typedef struct {
+  ConfigCategories categories;
   int max_concurrent_downloads;
   const char *default_download_dir;
   int retry_max_attempts;

@@ -8,7 +8,7 @@
 
 /* SHA-256 hex for the root, video, audio and caption manifests. */
 #define STREAM_LAYOUT_SIZE 257
-#define DOWNLOAD_ADDRESS_EXPIRED_ERROR "Address may have expired. Refresh Download Address to resume saved segments."
+#define DOWNLOAD_ADDRESS_EXPIRED_ERROR "Address expired · Refresh download address"
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +25,7 @@ typedef struct {
   uint32_t media_kind; // internal; only export page v1 serializes it
   uint32_t site_grab; // internal; only export page v1 serializes it
   uint32_t requires_browser_context; // internal; only export page v1 serializes it
+  char last_error[256]; // internal; only list page with category v2 serializes it
 } DownloadListRecord;
 
 /* Daemon-owned transfer sample; queue mutex protects every read/write. */

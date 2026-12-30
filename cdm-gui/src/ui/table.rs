@@ -5,8 +5,8 @@ use std::rc::Rc;
 use crate::model::{AppModel, DownloadRow, FileTypeFilter, Status, StatusFilter};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, VirtualListScrollHandle, menu::DropdownMenu as _, tooltip::Tooltip,
-    v_virtual_list,
+    ActiveTheme as _, Icon, Sizable as _, VirtualListScrollHandle, checkbox::Checkbox,
+    menu::DropdownMenu as _, tooltip::Tooltip, v_virtual_list,
 };
 use gpui_kit::{
     AnyElement, Context, Div, FocusHandle, FontWeight, Pixels, Role, TextRun, WeakEntity, Window,
@@ -59,23 +59,23 @@ impl Grid {
 
     fn progress(self) -> f32 {
         if self.density == Density::Wide {
-            PROGRESS_WIDE
+            PROGRESS_WIDE + ((self.width - TABLE_WIDE_AT) * 0.35).min(PROGRESS_WIDE)
         } else {
             PROGRESS_COMPACT
         }
     }
 
     fn filename_width(self) -> f32 {
-        let width = self.width - 2. * INSET;
+        let width = self.width - 2. * INSET - SELECTION_COLUMN - GAP;
         let available = match self.density {
             Density::Wide => (width
-                - (PROGRESS_WIDE
+                - (self.progress()
                     + ETA_COLUMN
                     + SPEED_COLUMN
                     + SIZE_COLUMN
                     + STATUS_COLUMN
                     + ACTIONS_COLUMN
-                    + 6. * GAP))
+                    + 7. * GAP))
                 .max(FILE_MIN),
             Density::Medium => {
                 width
@@ -84,10 +84,10 @@ impl Grid {
                         + SPEED_COLUMN
                         + STATUS_COLUMN
                         + ACTIONS_COLUMN
-                        + 5. * GAP)
+                        + 6. * GAP)
             }
             Density::Compact => {
-                width - (PROGRESS_COMPACT + STATUS_COLUMN + ACTIONS_COLUMN + 3. * GAP)
+                width - (PROGRESS_COMPACT + STATUS_COLUMN + ACTIONS_COLUMN + 4. * GAP)
             }
             Density::Stacked => width - INLINE - GAP,
         };
@@ -108,40 +108,49 @@ impl Grid {
             .min_w_0()
     }
 
-    fn header(self, cx: &gpui_kit::App) -> Div {
+    fn header(self, checkbox: Checkbox, cx: &gpui_kit::App) -> Div {
         self.line()
             .h(px(HEADER))
             .flex_shrink_0()
             .border_b(px(STROKE))
             .border_color(cx.theme().border)
             .text_color(cx.theme().muted_foreground)
+            .child(cell(SELECTION_COLUMN).child(checkbox))
             .child(Text::Column.style(div()).flex_1().min_w_0().child("File"))
-            .child(Text::Column.style(cell(self.progress())).child("Progress"))
-            .when(self.has_telemetry_columns(), |header| {
+            .when(self.density != Density::Stacked, |header| {
                 header
+                    .child(Text::Column.style(cell(self.progress())).child("Progress"))
+                    .when(self.has_telemetry_columns(), |header| {
+                        header
+                            .child(
+                                Text::Column
+                                    .style(cell(ETA_COLUMN))
+                                    .text_right()
+                                    .child("ETA"),
+                            )
+                            .child(
+                                Text::Column
+                                    .style(cell(SPEED_COLUMN))
+                                    .text_right()
+                                    .child("Speed"),
+                            )
+                    })
+                    .when(self.density == Density::Wide, |header| {
+                        header.child(
+                            Text::Column
+                                .style(cell(SIZE_COLUMN))
+                                .text_right()
+                                .child("Size"),
+                        )
+                    })
                     .child(
                         Text::Column
-                            .style(cell(ETA_COLUMN))
-                            .text_right()
-                            .child("ETA"),
+                            .style(cell(STATUS_COLUMN))
+                            .ml(px(GAP))
+                            .child("Status"),
                     )
-                    .child(
-                        Text::Column
-                            .style(cell(SPEED_COLUMN))
-                            .text_right()
-                            .child("Speed"),
-                    )
+                    .child(cell(ACTIONS_COLUMN))
             })
-            .when(self.density == Density::Wide, |header| {
-                header.child(
-                    Text::Column
-                        .style(cell(SIZE_COLUMN))
-                        .text_right()
-                        .child("Size"),
-                )
-            })
-            .child(Text::Column.style(cell(STATUS_COLUMN)).child("Status"))
-            .child(cell(ACTIONS_COLUMN))
     }
 }
 
@@ -170,6 +179,22 @@ pub(super) fn download_list(
             .collect(),
     );
     let empty = ids.is_empty();
+    let selected = model.downloads.selected_rows().count();
+    let all_selected = selected != 0 && selected == ids.len();
+    let checkbox = Checkbox::new("select-visible")
+        .small()
+        .accessibility_label("Select all visible downloads")
+        .checked(all_selected)
+        .indeterminate(selected != 0 && !all_selected)
+        .on_change(cx.listener(move |this, _, window, cx| {
+            if all_selected {
+                this.clear_selection();
+                this.list_focus.focus(window, cx);
+                cx.notify();
+            } else {
+                this.select_visible(window, cx);
+            }
+        }));
     let view = cx.entity().downgrade();
     let item_sizes = Rc::new(vec![size(px(0.), px(grid.row_height())); ids.len()]);
     let ring = cx.theme().ring;
@@ -246,13 +271,16 @@ pub(super) fn download_list(
             this.select_list_index(usize::MAX, window, cx)
         }))
         .on_action(cx.listener(|this, _: &actions::ListActivate, window, cx| {
-            this.activate_selected_row(window, cx)
+            this.activate_focused_row(window, cx)
         }))
         .on_action(
             cx.listener(|this, _: &actions::ToggleSelection, window, cx| {
                 this.toggle_row_selection(window, cx)
             }),
         )
+        .on_action(cx.listener(|this, _: &actions::SelectVisible, window, cx| {
+            this.select_visible(window, cx)
+        }))
         .on_action(cx.listener(|this, _: &actions::RowActions, window, cx| {
             this.open_focused_row_menu(window, cx)
         }))
@@ -276,9 +304,7 @@ pub(super) fn download_list(
         .when(empty, |element| element.child(empty_state(model, cx)))
         .when(!empty, |element| {
             element
-                .when(grid.density != Density::Stacked, |element| {
-                    element.child(grid.header(cx))
-                })
+                .child(grid.header(checkbox, cx))
                 .child(div().flex_1().min_h_0().child(list))
         })
         .when(drag_over, |list| {
@@ -339,26 +365,21 @@ fn row_view(
     let speed = if row.status == Status::Active {
         format::rate(row.speed_bps)
     } else {
-        UNAVAILABLE.into()
+        String::new()
     };
     let eta = row
         .active_eta_seconds()
-        .map_or_else(|| UNAVAILABLE.into(), format::eta);
+        .map_or_else(String::new, format::eta);
     let size = if row.total_bytes > 0 {
         format::bytes(row.total_bytes)
     } else {
         UNAVAILABLE.into()
     };
-    let reason = matches!(row.status, Status::Error | Status::Expired).then(|| {
-        if row.status == Status::Expired {
-            return "Saved segments can be resumed with a refreshed address.".to_owned();
-        }
-        if row.error.is_empty() {
-            "Download failed".to_owned()
-        } else {
-            row.error.clone()
-        }
-    });
+    let reason = match row.status {
+        Status::Error | Status::Expired if !row.error.is_empty() => Some(row.error.clone()),
+        Status::Expired => Some("Address expired · Refresh download address".into()),
+        _ => None,
+    };
     let details = if row.status == Status::Active {
         format!("{speed} · {eta}")
     } else if row.total_bytes != 0 {
@@ -399,6 +420,12 @@ fn row_view(
             },
             |p| format!("{p:.0}%"),
         ));
+    let progress_cell = cell(grid.progress())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(percentage)
+        .child(progress);
     let stacked = grid.density == Density::Stacked;
     let actions = row_actions(
         row,
@@ -411,25 +438,45 @@ fn row_view(
         cx,
     );
 
+    let checkbox = cell(SELECTION_COLUMN).child(
+        Checkbox::new(("select-download", id))
+            .small()
+            .accessibility_label(format!("Select {}", row.filename()))
+            .checked(selected)
+            .on_change(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if window.modifiers().shift {
+                    this.extend_selection_to(id, window, cx);
+                } else {
+                    this.toggle_selection_at(id, window, cx);
+                }
+            })),
+    );
     let content = if stacked {
         div()
             .flex()
             .flex_col()
             .justify_center()
             .h_full()
-            .child(grid.line().child(name).child(actions))
-            .child(grid.line().justify_between().child(badge).child(percentage))
+            .child(grid.line().child(checkbox).child(name).child(actions))
             .child(
                 grid.line()
-                    .child(cell(PROGRESS_COMPACT).child(progress))
                     .child(
-                        Text::Metric
-                            .style(div())
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_color(if reason.is_some() { failure } else { muted })
-                            .child(reason.unwrap_or(details)),
-                    ),
+                            .child(badge)
+                            .child(
+                                Text::Metric
+                                    .style(div())
+                                    .truncate()
+                                    .text_color(if reason.is_some() { failure } else { muted })
+                                    .child(reason.unwrap_or(details)),
+                            ),
+                    )
+                    .child(progress_cell),
             )
     } else {
         let file = div()
@@ -449,7 +496,8 @@ fn row_view(
                 )
             })
             .when(
-                grid.density == Density::Compact && row.status != Status::Error,
+                grid.density == Density::Compact
+                    && !matches!(row.status, Status::Error | Status::Expired),
                 |file| {
                     file.child(
                         Text::Metric
@@ -463,15 +511,9 @@ fn row_view(
             );
         grid.line()
             .h_full()
+            .child(checkbox)
             .child(file)
-            .child(
-                cell(grid.progress())
-                    .flex()
-                    .flex_col()
-                    .gap(px(MICRO))
-                    .child(percentage)
-                    .child(progress),
-            )
+            .child(progress_cell)
             .when(grid.has_telemetry_columns(), |line| {
                 line.child(metric_cell(ETA_COLUMN, eta, muted))
                     .child(metric_cell(SPEED_COLUMN, speed, muted))
@@ -479,7 +521,7 @@ fn row_view(
             .when(grid.density == Density::Wide, |line| {
                 line.child(metric_cell(SIZE_COLUMN, size, muted))
             })
-            .child(cell(STATUS_COLUMN).child(badge))
+            .child(cell(STATUS_COLUMN).ml(px(GAP)).child(badge))
             .child(actions)
     };
     let row_element = div()
@@ -507,17 +549,7 @@ fn row_view(
                 cx.notify();
             }
         }))
-        .when(selected, |element| {
-            element.bg(selection).child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(FOCUS_STROKE))
-                    .bg(accent),
-            )
-        })
+        .when(selected, |element| element.bg(selection))
         .when(
             focused && menu_focus.contains_focused(window, cx)
                 || focused && window.last_input_was_keyboard(),
@@ -533,13 +565,9 @@ fn row_view(
         )
         .on_click(
             cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
-                if event.modifiers().shift {
-                    this.extend_selection_to(id, window, cx);
-                } else {
-                    this.select_row(id, window, cx);
-                }
-                if event.click_count() == 2 {
-                    this.activate_selected_row(window, cx);
+                this.focus_row(id, window, cx);
+                if event.click_count() == 2 && !event.modifiers().modified() {
+                    this.activate_focused_row(window, cx);
                 }
             }),
         )
@@ -680,7 +708,7 @@ fn row_actions(
     view: &WeakEntity<RootView>,
     window: &mut Window,
     cx: &mut Context<RootView>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     use gpui_kit::component::Disableable as _;
     let id = row.id;
     let trigger_focus = window
@@ -714,6 +742,7 @@ fn row_actions(
                     .accessibility_label(format!("{label}: {}", row.filename()))
                     .disabled(!spec.enabled || pending.is_some())
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.run_row_command(id, spec.command, window, cx);
                     })),
             )
@@ -917,6 +946,54 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn row_checkboxes_and_select_all_update_the_selection(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        click(cx, "download-1");
+        assert!(view.read_with(cx, |view, _| view.selected_ids().is_empty()));
+
+        cx.update(|window, cx| window.click(("select-download", 1u32), cx));
+        click(cx, "download-2");
+        click(cx, "download-1");
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
+
+        cx.update(|window, cx| window.click(("select-download", 2u32), cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected_ids()),
+            vec![1, 2]
+        );
+        cx.update(|window, cx| window.click(("select-download", 2u32), cx));
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
+
+        cx.update(|window, cx| {
+            assert_eq!(window.find("select-visible").indeterminate(), Some(true));
+            window.click("select-visible", cx);
+            assert_eq!(window.find("select-visible").checked(), Some(true));
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids().len()), 10);
+        cx.update(|window, cx| {
+            window.click("select-visible", cx);
+            assert_eq!(window.find("select-visible").checked(), Some(false));
+            assert_eq!(window.find("select-visible").indeterminate(), Some(false));
+        });
+        assert!(view.read_with(cx, |view, _| view.selected_ids().is_empty()));
+        cx.update(|window, cx| window.click("select-visible", cx));
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids().len()), 10);
+
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(view.read_with(cx, |view, _| view.selected_ids().is_empty()));
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(shortcut);
+        draw(cx);
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids().len()), 10);
+    }
+
+    #[gpui_kit::test]
     fn focus_and_selection_survive_a_refresh(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
@@ -939,6 +1016,9 @@ mod tests {
         draw(cx);
         assert_eq!(view.read_with(cx, |view, _| view.focused_row_id()), Some(1));
 
+        cx.update(|window, cx| window.press("space", cx));
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
+
         // A refresh replaces rows by identity, so the selection stays on the
         // same download instead of on a position.
         view.update(cx, |view, cx| {
@@ -948,14 +1028,28 @@ mod tests {
         });
         draw(cx);
         assert_eq!(view.read_with(cx, |view, _| view.focused_row_id()), Some(1));
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
     }
 
     #[gpui_kit::test]
     fn range_selection_toggle_and_keyboard_menu_use_the_focused_transfer(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
-        click(cx, "download-1");
+        cx.update(|window, cx| {
+            window.click(("select-download", 1u32), cx);
+            window.click_with_modifiers(("select-download", 2u32), Modifiers::shift(), cx);
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected_ids()),
+            vec![1, 2]
+        );
         cx.update(|window, cx| window.press("shift-down", cx));
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected_ids()),
+            vec![1, 2, 3]
+        );
+        cx.update(|window, cx| window.press("shift-up", cx));
         draw(cx);
         assert_eq!(
             view.read_with(cx, |view, _| view.selected_ids()),
@@ -985,6 +1079,23 @@ mod tests {
         assert!(view.read_with(cx, |view, _| {
             view.model.downloads.dialogs.is_open(Dialog::Details)
         }));
+    }
+
+    #[gpui_kit::test]
+    fn double_click_opens_the_clicked_row_without_changing_selection(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        cx.update(|window, cx| {
+            window.click(("select-download", 1u32), cx);
+            window
+                .within(("download-row", 2u32))
+                .double_click("progress-value", cx);
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.selected_ids()), vec![1]);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.dialogs.details_id),
+            Some(2)
+        );
     }
 
     #[gpui_kit::test]
@@ -1155,7 +1266,7 @@ mod tests {
 
         let (view, cx) = crate::ui::add_root_window(cx);
         draw(cx);
-        click(cx, "download-2");
+        cx.update(|window, cx| window.click(("select-download", 2u32), cx));
         assert_eq!(
             view.read_with(cx, |view, _| view.model.downloads.selected_id()),
             Some(2)

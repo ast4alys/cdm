@@ -30,6 +30,65 @@ static int find_category_row(const DbDownloadRow *row, void *ctx) {
   return 0;
 }
 
+Test(db, legacy_zip_assignments_merge_into_compressed) {
+  char path[] = "/tmp/cdm-zip-category-XXXXXX";
+  int fd = mkstemp(path);
+  cr_assert_geq(fd, 0);
+  close(fd);
+  cr_assert_eq(db_init(path), 0);
+  db_close();
+
+  sqlite3 *legacy = NULL;
+  cr_assert_eq(sqlite3_open(path, &legacy), SQLITE_OK);
+  cr_assert_eq(sqlite3_exec(legacy,
+      "PRAGMA foreign_keys=OFF;"
+      "PRAGMA user_version=20;"
+      "DELETE FROM categories WHERE name='Compressed';"
+      "INSERT INTO categories(id,name,extensions) VALUES(50,' ZiP ','zip');"
+      "INSERT INTO downloads(id,url,dest_path,status,category_id,category_manual) VALUES"
+      "(901,'https://example.com/old','/tmp/old.zip','DONE',50,1),"
+      "(902,'https://example.com/raw','/tmp/raw.zip','DONE','zip',0);",
+      NULL, NULL, NULL), SQLITE_OK);
+  sqlite3_close(legacy);
+
+  cr_assert_eq(db_init(path), 0);
+  Category *categories = NULL;
+  size_t count = 0;
+  cr_assert_eq(db_category_list(&categories, &count), 0);
+  cr_assert_eq(count, 6);
+  uint32_t compressed = 0;
+  for (size_t i = 0; i < count; i++)
+    if (strcmp(categories[i].name, "Compressed") == 0)
+      compressed = categories[i].id;
+  free(categories);
+  cr_assert_neq(compressed, 0);
+
+  cr_assert_eq(db_insert_download(903, "https://example.com/new",
+                                  "/tmp/new.ZIP", NULL), 0);
+  DbDownloadRow rows[3] = {0};
+  cr_assert_eq(db_list_all_downloads(rows, 3), 3);
+  for (size_t i = 0; i < 3; i++)
+    cr_assert_eq(rows[i].category_id, compressed);
+  cr_assert_str_eq(rows[2].dest_path, "/tmp/old.zip");
+  cr_assert_str_eq(rows[2].status, "DONE");
+  uint32_t manual = 0;
+  bool is_manual = false, route = false;
+  cr_assert_eq(db_category_preferences(901, &manual, &is_manual, &route), 0);
+  cr_assert(is_manual);
+  cr_assert_eq(manual, compressed);
+
+  Category alias = {.name = " ZIP ", .extensions = "zip"};
+  uint32_t alias_id = 0;
+  cr_assert_eq(db_category_create(&alias, &alias_id), -1);
+  db_close();
+  cr_assert_eq(db_init(path), 0);
+  cr_assert_eq(db_list_all_downloads(rows, 3), 3);
+  for (size_t i = 0; i < 3; i++)
+    cr_assert_eq(rows[i].category_id, compressed);
+  db_close();
+  unlink(path);
+}
+
 Test(db, category_assignment_survives_delete_as_default) {
   Category video = {0};
   strcpy(video.name, "Video");
@@ -326,7 +385,7 @@ Test(db, version_four_fixture_migrates_to_named_queues) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 20);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 22);
   sqlite3_finalize(statement);
   cr_assert_eq(sqlite3_prepare_v2(reader,
       "SELECT name,extensions,default_dir FROM categories WHERE id=1",
@@ -388,17 +447,23 @@ Test(db, version_five_migrates_and_categories_round_trip) {
   cr_assert_eq(sqlite3_open(path, &seed), SQLITE_OK);
   cr_assert_eq(sqlite3_exec(seed,
       "CREATE TABLE downloads(id INTEGER PRIMARY KEY,url TEXT NOT NULL,"
-      "dest_path TEXT NOT NULL,status TEXT DEFAULT 'QUEUED');"
+      "dest_path TEXT NOT NULL,status TEXT DEFAULT 'QUEUED',total_size INTEGER DEFAULT 0);"
       "CREATE TABLE chunks(download_id INTEGER,range_start INTEGER,"
       "range_end INTEGER,bytes_done INTEGER);"
+      "INSERT INTO downloads(id,url,dest_path,status) VALUES(901,'https://example.com/old.mkv','/tmp/old.mkv','DONE');"
       "PRAGMA user_version=5;", NULL, NULL, NULL), SQLITE_OK);
   sqlite3_close(seed);
   cr_assert_eq(db_init(path), 0);
   Category *categories = NULL;
   size_t count = 0;
   cr_assert_eq(db_category_list(&categories, &count), 0);
-  cr_assert_eq(count, 1);
-  cr_assert_str_eq(categories[0].name, "Default");
+  cr_assert_eq(count, 6);
+  cr_assert_str_eq(categories[0].name, "General / Other");
+  cr_assert_str_eq(categories[1].name, "Videos");
+  uint32_t migrated = 0;
+  cr_assert_eq(db_visit_downloads_page(find_category_row, &migrated, 0, 5), 1);
+  cr_assert_eq(migrated, categories[1].id);
+  uint32_t videos = categories[1].id;
   free(categories);
   Category video = {.name = "Video"};
   strcpy(video.extensions, "mp4,mkv");
@@ -414,19 +479,29 @@ Test(db, version_five_migrates_and_categories_round_trip) {
   strcpy(video.name, "Movies");
   cr_assert_eq(db_category_update(&video), 0);
   cr_assert_eq(db_category_list(&categories, &count), 0);
-  cr_assert_eq(count, 2);
-  cr_assert_str_eq(categories[1].name, "Movies");
-  cr_assert_str_eq(categories[1].extensions, "mp4,mkv");
+  cr_assert_eq(count, 7);
+  cr_assert_str_eq(categories[6].name, "Movies");
+  cr_assert_str_eq(categories[6].extensions, "mp4,mkv");
   free(categories);
   cr_assert_eq(db_category_delete(1), -1);
   cr_assert_eq(db_category_delete(created_id), 0);
+  uint32_t download = 901;
+  uint32_t missing[] = {901, 902};
+  cr_assert_eq(db_assign_category(1, missing, 2), -1);
+  cr_assert_eq(db_visit_downloads_page(find_category_row, &migrated, 0, 5), 1);
+  cr_assert_eq(migrated, videos);
+  cr_assert_eq(db_assign_category(1, &download, 1), 0);
+  db_close();
+  cr_assert_eq(db_init(path), 0);
+  cr_assert_eq(db_visit_downloads_page(find_category_row, &migrated, 0, 5), 1);
+  cr_assert_eq(migrated, 1);
   sqlite3 *reader = NULL;
   cr_assert_eq(sqlite3_open(path, &reader), SQLITE_OK);
   sqlite3_stmt *statement = NULL;
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 20);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 22);
   sqlite3_finalize(statement);
   sqlite3_close(reader);
   db_close();
@@ -461,7 +536,7 @@ Test(db, legacy_schema_migrates_transactionally) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 20);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 22);
   sqlite3_finalize(statement);
 
   cr_assert_eq(sqlite3_prepare_v2(

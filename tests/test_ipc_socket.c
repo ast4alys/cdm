@@ -497,16 +497,16 @@ Test(ipc, category_crud_and_paged_assignment_v1) {
   cr_assert_eq(thrd_create(&server, browser_server_thread, NULL), thrd_success);
   int client = ipc_client_connect_compatible(-1, NULL);
   cr_assert_geq(client, 0);
-  IpcCategoryV1 categories[4] = {0};
-  cr_assert_eq(ipc_send_category_list_v1(client, categories, 4), 2);
-  cr_assert_eq(categories[1].id, video_id);
+  IpcCategoryV1 categories[8] = {0};
+  cr_assert_eq(ipc_send_category_list_v1(client, categories, 8), 7);
+  cr_assert_eq(categories[6].id, video_id);
   IpcDownloadRecord row = {0};
   uint32_t total = 0;
   cr_assert_eq(ipc_send_list_page_with_category_v1(
       client, 0, 1, &row, 1, &total), 1);
   cr_assert_eq(row.category_id, video_id);
   IpcCategoryV1 documents = {0};
-  strcpy(documents.name, "Documents");
+  strcpy(documents.name, "Project documents");
   strcpy(documents.extensions, "pdf");
   uint32_t documents_id = 0;
   cr_assert_eq(ipc_send_category_create_v1(client, &documents,
@@ -530,6 +530,14 @@ Test(ipc, category_routing_reserves_final_path_but_respects_explicit_folder) {
   char root[] = "/tmp/cdm-category-ipc-XXXXXX";
   cr_assert_not_null(mkdtemp(root));
   cr_assert_eq(setenv("DOWNLOADMGR_ROOT", root, 1), 0);
+  char config_path[1024];
+  snprintf(config_path, sizeof(config_path), "%s/config.toml", root);
+  FILE *config = fopen(config_path, "w");
+  cr_assert_not_null(config);
+  fputs("[categories]\nauto_route = true\n", config);
+  cr_assert_eq(fclose(config), 0);
+  config_init(config_path);
+  cr_assert_eq(unlink(config_path), 0);
   cr_assert_eq(db_init(":memory:"), 0);
   Category category = {.name = "Video"};
   strcpy(category.extensions, "mp4");

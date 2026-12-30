@@ -7,6 +7,7 @@ use gpui_kit::component::{
     input::{InputEvent, InputState},
     label::Label,
     select::{SearchableVec, Select, SelectEvent, SelectState},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::{Context, Entity, Render, Subscription, WeakEntity, Window, div, prelude::*, px};
@@ -136,20 +137,33 @@ impl Render for BandwidthControl {
             });
         }
 
+        let global = matches!(self.scope, Scope::Global);
+        let toggle_speed = cx.listener(|this, checked: &bool, _, cx| {
+            this.edit(cx, |draft| draft.enabled = *checked);
+        });
+        let toggle = if global {
+            Switch::new("bandwidth-toggle")
+                .accessibility_label("Limit speed")
+                .checked(draft.enabled)
+                .on_change(toggle_speed)
+                .into_any_element()
+        } else {
+            Checkbox::new("bandwidth-toggle")
+                .checked(draft.enabled)
+                .label("Limit speed")
+                .on_change(toggle_speed)
+                .into_any_element()
+        };
         v_flex()
             .w_full()
             .gap(px(GAP))
             .child(
                 div()
+                    .when(global, |toggle| {
+                        toggle.self_start().flex().items_center().min_h(px(CONTROL))
+                    })
                     .debug_selector(|| "bandwidth-toggle".to_string())
-                    .child(
-                        Checkbox::new("bandwidth-toggle")
-                            .checked(draft.enabled)
-                            .label("Limit speed")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.edit(cx, |draft| draft.enabled = *checked);
-                            })),
-                    ),
+                    .child(toggle),
             )
             .when(draft.enabled, |form| {
                 form.child(
@@ -158,7 +172,8 @@ impl Render for BandwidthControl {
                         .gap(px(GAP))
                         .child(
                             div()
-                                .flex_1()
+                                .when(global, |amount| amount.w(SETTINGS_NUMBER))
+                                .when(!global, |amount| amount.flex_1())
                                 .min_w_0()
                                 .debug_selector(|| "bandwidth-amount".to_string())
                                 .child(
@@ -169,7 +184,7 @@ impl Render for BandwidthControl {
                         )
                         .child(
                             div()
-                                .w(px(SETTINGS_NUMBER))
+                                .w_24()
                                 .flex_shrink_0()
                                 .debug_selector(|| "bandwidth-unit".to_string())
                                 .child(

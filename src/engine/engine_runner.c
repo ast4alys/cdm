@@ -61,7 +61,7 @@ static int reserve_auto_destination(struct Download *d, const char *requested,
 #endif
 
 static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
-  if (!atomic_load(&d->auto_filename) || d->chunk_count > 0)
+  if (d->chunk_count > 0)
     return 0;
 
   char old_path[sizeof(d->dest_path)];
@@ -69,59 +69,77 @@ static int resolve_auto_filename(struct Download *d, const FileInfo *info) {
   char resolved[sizeof(d->dest_path)];
   memcpy(resolved, old_path, sizeof(resolved));
   char from_header[512];
-  bool header_name = path_filename_from_disposition(
+  bool header_name = atomic_load(&d->auto_filename) && path_filename_from_disposition(
       info->content_disposition, from_header, sizeof(from_header));
 #ifdef _WIN32
   FileIdentity old_identity = d->file_identity;
   FileIdentity new_identity = {0};
 #endif
 
-  if (header_name) {
-    const char *filename = path_last_component(old_path);
-    if (filename != old_path) {
-      char directory[sizeof(old_path)];
-      size_t length = (size_t)(filename - old_path);
-      memcpy(directory, old_path, length);
-      directory[length] = '\0';
-      char requested[sizeof(old_path)];
-      if (path_join(directory, from_header, requested, sizeof(requested)) &&
-          strcmp(requested, old_path) != 0) {
+  uint32_t assigned_category = 0;
+  bool manual_category = false, auto_route = false;
+  Category category = {0};
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  const char *filename = path_last_component(old_path);
+  const char *name = header_name ? from_header : filename;
+  if (db_category_preferences(d->id, &assigned_category, &manual_category, &auto_route) == 0) {
+    category_resolve(name, info->content_type, manual_category ? assigned_category : 0,
+                     &category);
+    if (category.id == 1 && assigned_category > 1)
+      category_resolve(name, NULL, assigned_category, &category);
+  }
+
+  int result = 0;
+  if (filename != old_path) {
+    char directory[sizeof(old_path)];
+    size_t length = (size_t)(filename - old_path);
+    memcpy(directory, old_path, length);
+    directory[length] = '\0';
+    char requested[sizeof(old_path)];
+    bool routing = auto_route && category.default_dir[0];
+    if (routing && !category_destination(old_path, name, &category,
+                                         requested, sizeof(requested))) {
+      dm_mutex_unlock(mutex);
+      queue_manager_set_site_error(d->id, "Could not open the category download folder");
+      return -1;
+    }
+    if ((routing || path_join(directory, name, requested, sizeof(requested))) &&
+        strcmp(requested, old_path) != 0) {
 #ifdef _WIN32
-        if (reserve_auto_destination(d, requested, resolved, sizeof(resolved),
-                                     &new_identity) != 0)
-          return -1;
+      result = reserve_auto_destination(d, requested, resolved, sizeof(resolved),
+                                        &new_identity);
 #else
-        bool linked = !d->reserved_file;
-        for (int attempt = 0; attempt < 1000000; attempt++) {
-          if (!path_make_unique_available(requested, d->reserved_file ? old_path : NULL,
-                                          resolved, sizeof(resolved), db_destination_exists))
-            return -1;
-          if (!d->reserved_file)
-            break;
-          if (strcmp(resolved, old_path) == 0 || link(old_path, resolved) == 0) {
-            linked = true;
-            break;
-          }
-          if (errno != EEXIST)
-            return -1;
+      bool linked = false;
+      for (int attempt = 0; attempt < 1000000; attempt++) {
+        if (!path_make_unique_available(requested, old_path, resolved,
+                                        sizeof(resolved), db_destination_exists))
+          break;
+        if (!d->reserved_file || strcmp(resolved, old_path) == 0 ||
+            link(old_path, resolved) == 0) {
+          linked = true;
+          break;
         }
-        if (!linked)
-          return -1;
-#endif
+        if (errno != EEXIST)
+          break;
       }
+      if (!linked)
+        result = -1;
+#endif
     }
   }
 
+  if (result != 0) {
+    dm_mutex_unlock(mutex);
+    return -1;
+  }
   bool moved = strcmp(old_path, resolved) != 0;
-  dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
-  dm_mutex_lock(mutex);
+  const FileIdentity *identity = NULL;
 #ifdef _WIN32
-  int persisted = moved && d->reserved_file
-                      ? db_set_owned_output(d->id, resolved, &new_identity)
-                      : db_update_resolved_destination(d->id, resolved);
-#else
-  int persisted = db_update_resolved_destination(d->id, resolved);
+  if (moved && d->reserved_file)
+    identity = &new_identity;
 #endif
+  int persisted = db_finish_auto_destination(d->id, resolved, category.id, identity);
   if (persisted == 0) {
     snprintf(d->dest_path, sizeof(d->dest_path), "%s", resolved);
 #ifdef _WIN32
@@ -487,7 +505,7 @@ static int stage_http_output(Download *d, char *partial, FileIdentity *identity)
 }
 
 static int prepare_http_output(Download *d, const FileInfo *info, FileHandle *out) {
-  if (d->http_output == HTTP_OUTPUT_DIRECT && atomic_load(&d->auto_filename)) {
+  if (d->http_output == HTTP_OUTPUT_DIRECT) {
     if (resolve_auto_filename(d, info) != 0)
       return -1;
     if (d->id)

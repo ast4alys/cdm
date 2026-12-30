@@ -19,7 +19,24 @@ pub(super) fn status_bar(
     let (state, rate) = if !model.connected {
         ("Disconnected".to_owned(), format::UNAVAILABLE.to_owned())
     } else if active == 0 {
-        ("Idle".to_owned(), format::rate(0))
+        let (count, bytes) =
+            model
+                .downloads
+                .selected_rows()
+                .fold((0, 0u64), |(count, bytes), row| {
+                    (
+                        count + 1,
+                        bytes.saturating_add(row.total_bytes.max(row.bytes_received)),
+                    )
+                });
+        if count > 0 {
+            (
+                format!("{count} selected · {}", format::bytes(bytes)),
+                String::new(),
+            )
+        } else {
+            ("Idle".to_owned(), format::rate(0))
+        }
     } else {
         let total = model
             .downloads
