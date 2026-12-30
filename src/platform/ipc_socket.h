@@ -97,6 +97,7 @@ typedef struct {
   uint64_t speed_limit_bps;
   const char *auth_user;
   const char *auth_password;
+  bool negotiated_auth;
   uint32_t queue_id; // 0 = default queue; MSG_ADD_DOWNLOAD_V2 only
   bool auto_directory; // v3 JSON only; no explicit destination folder
 } IpcDownloadOptions;

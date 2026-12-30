@@ -218,22 +218,32 @@ static void start_auth_server(int second_port) {
   cr_assert_neq(g_server_pid, -1);
   if (g_server_pid == 0) {
     static const char script[] =
-        "import base64,http.server,sys,threading\n"
+        "import base64,hashlib,http.server,sys,threading,urllib.request\n"
         "FIRST=int(sys.argv[1]); SECOND=int(sys.argv[2])\n"
         "AUTH='Basic '+base64.b64encode(b'auth-user:auth-pass').decode()\n"
         "BODY=b'auth-payload'\n"
         "class First(http.server.BaseHTTPRequestHandler):\n"
         " def log_message(self,*args): pass\n"
         " def reply(self,body):\n"
-        "  if self.headers.get('Authorization')!=AUTH:\n"
+        "  header=self.headers.get('Authorization','')\n"
+        "  digest=self.path.startswith('/digest')\n"
+        "  ok=header==AUTH and not digest\n"
+        "  if digest and header.startswith('Digest '):\n"
+        "   fields=urllib.request.parse_keqv_list(urllib.request.parse_http_list(header[7:]))\n"
+        "   H=lambda text: hashlib.md5(text.encode()).hexdigest()\n"
+        "   a1=H('auth-user:cdm-test:auth-pass')\n"
+        "   a2=H(self.command+':'+self.path)\n"
+        "   expected=H(':'.join([a1,'nonce',fields['nc'],fields['cnonce'],'auth',a2]))\n"
+        "   ok=fields['uri']==self.path and fields['response']==expected\n"
+        "  if not ok:\n"
         "   self.send_response(401)\n"
-        "   self.send_header('WWW-Authenticate','Basic realm=\"cdm-test\"')\n"
+        "   self.send_header('WWW-Authenticate','Digest realm=\"cdm-test\", nonce=\"nonce\", qop=\"auth\"' if digest else 'Basic realm=\"cdm-test\"')\n"
         "   self.end_headers(); return\n"
-        "  if self.path=='/redirect':\n"
+        "  if self.path in ('/redirect','/digest-redirect'):\n"
         "   self.send_response(302)\n"
         "   self.send_header('Location',f'http://127.0.0.1:{SECOND}/file')\n"
         "   self.end_headers(); return\n"
-        "  if self.path not in ('/file','/ua'): self.send_error(404); return\n"
+        "  if self.path not in ('/file','/digest','/ua'): self.send_error(404); return\n"
         "  if self.path=='/ua' and self.headers.get('User-Agent')!='cdm-test-agent/2':\n"
         "   self.send_error(400); return\n"
         "  self.send_response(200)\n"
@@ -344,24 +354,26 @@ static void teardown_engine_http(void) {
 TestSuite(engine_http_integration, .init = setup_engine_http,
           .fini = teardown_engine_http);
 
-Test(engine_http_integration, basic_auth_probe_worker_and_redirect_boundary) {
+static void check_origin_auth(bool negotiated) {
   int second_port = reserve_port();
   start_auth_server(second_port);
   char url[160];
-  snprintf(url, sizeof(url), "http://127.0.0.1:%d/file", g_server_port);
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d/%s", g_server_port,
+           negotiated ? "digest" : "file");
   FileInfo info = {0};
   cr_assert_eq(curl_client_head(url, NULL, &info), -1);
-  RequestContext context = {.auth_user = "auth-user",
+  RequestContext context = {.negotiated_auth = negotiated, .auth_user = "auth-user",
                             .auth_password = "auth-pass"};
   cr_assert_eq(curl_client_head(url, &context, &info), 0);
   cr_assert_eq(info.total_size, 12);
 
   snprintf(g_download_path, sizeof(g_download_path),
            "/tmp/cdm-auth-download-%ld.bin", (long)getpid());
-  Download d = {.id = 72};
+  Download d = {.id = negotiated ? 74 : 72};
   snprintf(d.url, sizeof(d.url), "%s", url);
   snprintf(d.dest_path, sizeof(d.dest_path), "%s", g_download_path);
   RequestOptions options = {0};
+  options.negotiated_auth = negotiated;
   snprintf(options.auth_user, sizeof(options.auth_user), "auth-user");
   snprintf(options.auth_password, sizeof(options.auth_password), "auth-pass");
   cr_assert_eq(db_insert_download(d.id, d.url, d.dest_path, &options), 0);
@@ -375,10 +387,26 @@ Test(engine_http_integration, basic_auth_probe_worker_and_redirect_boundary) {
   fclose(download);
   cr_assert_eq(memcmp(actual, "auth-payload", sizeof(actual)), 0);
 
-  snprintf(url, sizeof(url), "http://127.0.0.1:%d/redirect", g_server_port);
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d/%s", g_server_port,
+           negotiated ? "digest-redirect" : "redirect");
   cr_assert_eq(curl_client_head(url, &context, &info), 0);
   cr_assert_eq(info.total_size, 3);
+  cr_assert_eq(unlink(g_download_path), 0);
+  Download redirected = {.id = negotiated ? 76 : 75, .request = &options};
+  snprintf(redirected.url, sizeof(redirected.url), "%s", url);
+  snprintf(redirected.dest_path, sizeof(redirected.dest_path), "%s", g_download_path);
+  cr_assert_eq(db_insert_download(redirected.id, url, g_download_path, &options), 0);
+  cr_assert_eq(engine_run_download(&redirected), 0);
+  cr_assert_eq(file_get_size(g_download_path), 3);
   stop_server();
+}
+
+Test(engine_http_integration, basic_auth_probe_worker_and_redirect_boundary) {
+  check_origin_auth(false);
+}
+
+Test(engine_http_integration, digest_auth_probe_worker_and_redirect_boundary) {
+  check_origin_auth(true);
 }
 
 Test(engine_http_integration, configured_user_agent_reaches_probe_and_worker) {

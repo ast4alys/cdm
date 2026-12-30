@@ -241,7 +241,7 @@ int db_init(const char *db_path) {
                                           "site_format_id", "site_format_has_audio", "site_grab_public",
                                           "windows_file_identity", "windows_companion_identity",
                                           "http_resume_fingerprint", "posix_file_identity",
-                                          "http_strong_date", "http_output", "strict_stream", "stream_layout", "verified_address", "source_page"};
+                                          "http_strong_date", "http_output", "strict_stream", "stream_layout", "verified_address", "source_page", "negotiated_auth"};
   static const char *migration_types[] = {"TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "TEXT DEFAULT ''", "TEXT DEFAULT ''",
                                           "INTEGER DEFAULT 0", "INTEGER DEFAULT 0",
@@ -269,7 +269,7 @@ int db_init(const char *db_path) {
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(strict_stream IN (0,1))",
                                           "TEXT NOT NULL DEFAULT ''",
                                           "INTEGER NOT NULL DEFAULT 0 CHECK(verified_address IN (0,1))",
-                                          "TEXT NOT NULL DEFAULT ''"};
+                                          "TEXT NOT NULL DEFAULT ''", "INTEGER NOT NULL DEFAULT 0"};
 
   char *migration_error = NULL;
   /* SQLite requires a NULL default when adding REFERENCES with FK checks
@@ -401,7 +401,7 @@ int db_init(const char *db_path) {
     goto action_migration_failed;
 
   migration_error = NULL;
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 22; COMMIT;", NULL, NULL,
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 23; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -1068,8 +1068,8 @@ static int insert_download(uint32_t id, const char *url,
       "auto_filename, auth_user, auth_password, queue_id, category_id, "
       "requires_browser_context, media_kind, site_grab, site_format_id, "
       "site_format_has_audio, site_grab_public, windows_file_identity, strict_stream, stream_layout, "
-      "category_manual, auto_category_directory) "
-      "VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      "category_manual, auto_category_directory, negotiated_auth) "
+      "VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
     LOG_ERROR("prepare failed: %s", sqlite3_errmsg(g_db));
@@ -1108,6 +1108,7 @@ static int insert_download(uint32_t id, const char *url,
 
   sqlite3_bind_int(stmt, 25, opts && opts->category_id != 0);
   sqlite3_bind_int(stmt, 26, opts && opts->auto_category_directory);
+  sqlite3_bind_int(stmt, 27, opts && opts->negotiated_auth);
 
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
@@ -1549,7 +1550,7 @@ int db_replace_address(uint32_t id, const char *url, uint64_t size, const char *
   const char *sql = "UPDATE downloads SET url=?,total_size=?,etag=?,last_modified=?,"
       "verified_address=1,http_resume_fingerprint='',cookie=?,referrer=?,extra_headers=?,requires_browser_context=?,"
       "source_page=CASE WHEN ?6<>'' THEN ?6 WHEN source_page='' THEN COALESCE(referrer,'') ELSE source_page END,"
-      "auth_user='',auth_password='',status='QUEUED',schedule_paused=0,last_error='' "
+      "auth_user='',auth_password='',negotiated_auth=0,status='QUEUED',schedule_paused=0,last_error='' "
       "WHERE id=?9 AND status IN ('PAUSED','ERROR')";
   bool ephemeral = options->browser_context;
   bool ok = begun && sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) == SQLITE_OK &&
@@ -2070,7 +2071,7 @@ int db_restore_queue(void) {
                     "site_format_id, site_format_has_audio, site_grab_public, windows_file_identity, "
                     "EXISTS(SELECT 1 FROM windows_media_publications p WHERE p.download_id=downloads.id "
                     "AND p.primary_id=downloads.windows_file_identity), http_output, strict_stream, stream_layout, verified_address, "
-                    "COALESCE(NULLIF(source_page,''),referrer) "
+                    "COALESCE(NULLIF(source_page,''),referrer), negotiated_auth "
                     "FROM downloads WHERE status != 'DONE'";
 
   sqlite3_stmt *stmt = NULL;
@@ -2154,6 +2155,7 @@ int db_restore_queue(void) {
             sizeof(options.expected_sha256) - 1);
     atomic_init(&d->speed_limit, speed_limit);
     atomic_init(&d->bandwidth.next_us, 0);
+    options.negotiated_auth = sqlite3_column_int(stmt, 34) != 0;
     options.speed_limit_bps = speed_limit;
     strncpy(options.auth_user, auth_user ? auth_user : "",
             sizeof(options.auth_user) - 1);
@@ -2164,7 +2166,7 @@ int db_restore_queue(void) {
         (options.cookie[0] != '\0' || options.referrer[0] != '\0' ||
         options.extra_headers[0] != '\0' ||
         options.expected_sha256[0] != '\0' || options.speed_limit_bps != 0 ||
-        options.auth_user[0] != '\0' || options.auth_password[0] != '\0')) {
+        options.negotiated_auth || options.auth_user[0] != '\0' || options.auth_password[0] != '\0')) {
       d->request = malloc(sizeof(*d->request));
       if (!d->request) {
         free(d);

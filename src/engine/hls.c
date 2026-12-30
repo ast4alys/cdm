@@ -1169,6 +1169,18 @@ static bool context_allows(const Download *d, const RequestContext *ctx,
   return !ctx->sensitive || same_origin(d->url, url);
 }
 
+/* Nested playlists, keys, and segments may start on another origin. */
+static RequestContext asset_context(const Download *d, const RequestContext *ctx,
+                                    const char *url) {
+  RequestContext scoped = *ctx;
+  if ((ctx->auth_user || ctx->auth_password || ctx->negotiated_auth) &&
+      !same_origin(d->url, url)) {
+    scoped.auth_user = scoped.auth_password = NULL;
+    scoped.negotiated_auth = false;
+  }
+  return scoped;
+}
+
 /* GET bodies are bounded even when Content-Length is absent or gzip expands. */
 static bool fetch_body(Download *d, const RequestContext *ctx, const char *url,
                        HlsBody *body, char *effective, long *http_status) {
@@ -1193,9 +1205,10 @@ static bool fetch_body(Download *d, const RequestContext *ctx, const char *url,
   DownloadManagerConfig config;
   config_get(&config);
   struct curl_slist *headers = curl_client_build_headers(ctx->extra_headers);
+  RequestContext scoped = asset_context(d, ctx, url);
   bool ok = (!ctx->extra_headers || !*ctx->extra_headers || headers) &&
             curl_apply_proxy(curl, &config) == CURLE_OK &&
-            curl_apply_basic_auth(curl, ctx) == CURLE_OK;
+            curl_apply_origin_auth(curl, &scoped) == CURLE_OK;
 #define HLS_SET(option, value)                                                 \
   do {                                                                         \
     if (curl_easy_setopt(curl, option, value) != CURLE_OK)                     \
@@ -1631,13 +1644,14 @@ static bool transfer_segment(HlsJob *job, WorkerAsset *asset,
                              resolved, sizeof(resolved)))
     return false;
 #endif
+  RequestContext scoped = asset_context(job->download, job->context, job->url);
   return worker_pool_fetch_asset(
       job->url, range, path,
 #ifdef _WIN32
       &job->identity,
 #endif
       &job->download->bytes_downloaded, &job->download->cancel_requested,
-      &job->download->pause_requested, progress, job->context,
+      &job->download->pause_requested, progress, &scoped,
       asset, job->download->id);
 }
 
@@ -2196,6 +2210,7 @@ static int run_asset_playlist(Download *d, const char *destination,
       .user_agent = r && r->user_agent[0] ? r->user_agent : NULL,
       .extra_headers = r && r->extra_headers[0] ? r->extra_headers : NULL,
       .auth_user = r && r->auth_user[0] ? r->auth_user : NULL,
+      .negotiated_auth = r && r->negotiated_auth,
       .auth_password = r && r->auth_password[0] ? r->auth_password : NULL,
       .sensitive = r && r->browser_context && !r->public_audio_context};
   if (d->strict_stream)
@@ -3271,6 +3286,7 @@ int hls_fetch_manifest(Download *d, unsigned char *buffer, size_t capacity,
       .user_agent = r && r->user_agent[0] ? r->user_agent : NULL,
       .extra_headers = r && r->extra_headers[0] ? r->extra_headers : NULL,
       .auth_user = r && r->auth_user[0] ? r->auth_user : NULL,
+      .negotiated_auth = r && r->negotiated_auth,
       .auth_password = r && r->auth_password[0] ? r->auth_password : NULL,
       .sensitive = r && r->browser_context && !r->public_audio_context};
   if (d->strict_stream)

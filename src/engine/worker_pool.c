@@ -452,7 +452,7 @@ static void run_one_segment(WorkerContext *ctx) {
     curl_easy_cleanup(curl);
     return;
   }
-  CURLcode auth_result = stream_origin ? CURLE_OK : curl_apply_basic_auth(curl, ctx->request_ctx);
+  CURLcode auth_result = stream_origin ? CURLE_OK : curl_apply_origin_auth(curl, ctx->request_ctx);
   if (auth_result != CURLE_OK) {
     LOG_WARN("Could not configure authentication for worker: %s",
              curl_easy_strerror(auth_result));

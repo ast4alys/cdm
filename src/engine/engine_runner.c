@@ -714,6 +714,7 @@ static int engine_run_download_impl(struct Download *d) {
                  ? request->extra_headers
                  : NULL,
       .auth_user = request && request->auth_user[0] ? request->auth_user : NULL,
+      .negotiated_auth = request && request->negotiated_auth,
       .auth_password = request && request->auth_password[0]
                            ? request->auth_password
                            : NULL,

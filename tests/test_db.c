@@ -141,7 +141,7 @@ Test(db, queue_post_action_type_and_command_are_validated) {
 }
 
 Test(db, credentials_round_trip_and_restore) {
-  RequestOptions options = {0};
+  RequestOptions options = {.negotiated_auth = true};
   snprintf(options.auth_user, sizeof(options.auth_user), "example-user");
   snprintf(options.auth_password, sizeof(options.auth_password),
            "example-secret");
@@ -155,6 +155,7 @@ Test(db, credentials_round_trip_and_restore) {
   Download *download = queue_manager_find_by_id(93);
   cr_assert_not_null(download);
   cr_assert_not_null(download->request);
+  cr_assert(download->request->negotiated_auth);
   cr_assert_str_eq(download->request->auth_user, "example-user");
   cr_assert_str_eq(download->request->auth_password, "example-secret");
   queue_manager_remove(93);
@@ -385,7 +386,7 @@ Test(db, version_four_fixture_migrates_to_named_queues) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 22);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 23);
   sqlite3_finalize(statement);
   cr_assert_eq(sqlite3_prepare_v2(reader,
       "SELECT name,extensions,default_dir FROM categories WHERE id=1",
@@ -501,7 +502,7 @@ Test(db, version_five_migrates_and_categories_round_trip) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 22);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 23);
   sqlite3_finalize(statement);
   sqlite3_close(reader);
   db_close();
@@ -536,7 +537,7 @@ Test(db, legacy_schema_migrates_transactionally) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 22);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 23);
   sqlite3_finalize(statement);
 
   cr_assert_eq(sqlite3_prepare_v2(

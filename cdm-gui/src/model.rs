@@ -941,6 +941,9 @@ impl std::error::Error for DraftError {}
 pub struct AddDownloadDraft {
     pub url: String,
     pub folder: String,
+    pub username: String,
+    pub password: String,
+    pub negotiated_auth: bool,
     pub cookie: String,
     pub referrer: String,
     pub headers: String,
@@ -959,6 +962,9 @@ impl AddDownloadDraft {
         Self {
             url: String::new(),
             folder: default_folder.into(),
+            username: String::new(),
+            password: String::new(),
+            negotiated_auth: false,
             cookie: String::new(),
             referrer: String::new(),
             headers: String::new(),
@@ -993,6 +999,9 @@ impl AddDownloadDraft {
     /// Resets the form after a successful enqueue, matching `draw_add()`.
     pub fn reset(&mut self, default_folder: impl Into<String>) {
         self.url.clear();
+        self.username.clear();
+        self.password.clear();
+        self.negotiated_auth = false;
         self.cookie.clear();
         self.referrer.clear();
         self.headers.clear();

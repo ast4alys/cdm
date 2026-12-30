@@ -73,6 +73,8 @@ static bool parse_id(const char *text, uint32_t *out) {
 static bool parse_add_options(int argc, char **argv, int first_opt_index,
                               char *headers_buf, size_t headers_capacity,
                               IpcDownloadOptions *opts_out, bool *valid_out) {
+  const char *user = NULL, *password = NULL;
+  bool negotiated_auth = false;
   const char *cookie = NULL;
   const char *referrer = NULL;
   const char *sha256 = NULL;
@@ -82,7 +84,19 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
   bool valid = (argc - first_opt_index) % 2 == 0;
 
   for (int i = first_opt_index; i + 1 < argc; i += 2) {
-    if (strcmp(argv[i], "--cookie") == 0) {
+    if (strcmp(argv[i], "--user") == 0) {
+      user = argv[i + 1];
+      valid &= strlen(user) < 128;
+      has_options = true;
+    } else if (strcmp(argv[i], "--password") == 0) {
+      password = argv[i + 1];
+      valid &= strlen(password) < 256;
+      has_options = true;
+    } else if (strcmp(argv[i], "--auth") == 0) {
+      negotiated_auth = strcmp(argv[i + 1], "negotiated") == 0;
+      valid &= negotiated_auth || strcmp(argv[i + 1], "basic") == 0;
+      has_options = true;
+    } else if (strcmp(argv[i], "--cookie") == 0) {
       cookie = argv[i + 1];
       has_options = true;
     } else if (strcmp(argv[i], "--referrer") == 0) {
@@ -96,7 +110,7 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
       has_options = true;
     } else if (strcmp(argv[i], "--limit") == 0) {
       if (!parse_u64(argv[i + 1], &speed_limit)) {
-        LOG_WARN("Invalid speed limit: %s", argv[i + 1]);
+        LOG_WARN("Invalid speed limit");
         valid = false;
       }
       has_options = true;
@@ -114,12 +128,15 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
       }
       has_options = true;
     } else {
-      LOG_WARN("Unknown flag: %s", argv[i]);
+      LOG_WARN("Unknown add option");
       valid = false;
     }
   }
 
   *opts_out = (IpcDownloadOptions){
+      .auth_user = user,
+      .auth_password = password,
+      .negotiated_auth = negotiated_auth,
       .cookie = cookie,
       .referrer = referrer,
       .extra_headers = headers_buf[0] ? headers_buf : NULL,

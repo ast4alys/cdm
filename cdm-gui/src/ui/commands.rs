@@ -192,6 +192,9 @@ impl RootView {
                 let dest_path = destination_path(&add.folder, &url);
                 let auto = !add.folder_explicit;
                 let options = AddOptions {
+                    auth_user: optional(&add.username),
+                    auth_password: optional(&add.password),
+                    negotiated_auth: add.negotiated_auth,
                     cookie: optional(&add.cookie),
                     referrer: optional(&add.referrer),
                     extra_headers: optional(&add.headers),
@@ -200,7 +203,6 @@ impl RootView {
                     queue_id: add.queue_id,
                     category_id: add.category_id,
                     auto_directory: auto,
-                    ..Default::default()
                 };
 
                 let outcome = self

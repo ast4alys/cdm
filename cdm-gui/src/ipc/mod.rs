@@ -476,6 +476,7 @@ pub struct AddOptions {
     pub expected_sha256: Option<String>,
     /// Transfer cap in bytes per second; `0` means unlimited.
     pub speed_limit_bps: u64,
+    pub negotiated_auth: bool,
     pub auth_user: Option<String>,
     pub auth_password: Option<String>,
     /// Target queue; `0` selects the default queue. Requires protocol v5.
@@ -801,8 +802,17 @@ fn add_options_json(version: u16, options: &AddOptions, auto_filename: bool) -> 
     insert_optional(&mut map, "referrer", &options.referrer);
     insert_optional(&mut map, "extra_headers", &options.extra_headers);
     insert_optional(&mut map, "expected_sha256", &options.expected_sha256);
-    insert_optional(&mut map, "auth_user", &options.auth_user);
-    insert_optional(&mut map, "auth_password", &options.auth_password);
+    let mut negotiated = Map::new();
+    let credentials = if options.negotiated_auth {
+        &mut negotiated
+    } else {
+        &mut map
+    };
+    insert_optional(credentials, "auth_user", &options.auth_user);
+    insert_optional(credentials, "auth_password", &options.auth_password);
+    if options.negotiated_auth {
+        map.insert("negotiated_auth".into(), Value::Object(negotiated));
+    }
     if options.speed_limit_bps > 0 {
         map.insert(
             "speed_limit_bps".into(),
@@ -1878,6 +1888,7 @@ mod tests {
             extra_headers: Some("X-Test: 1\nX-Other: 2".into()),
             expected_sha256: Some("deadbeef".into()),
             speed_limit_bps: 4096,
+            negotiated_auth: false,
             auth_user: Some("user".into()),
             auth_password: Some("secret".into()),
             queue_id: 2,
@@ -1920,6 +1931,16 @@ mod tests {
         assert_eq!(json["speed_limit_bps"].as_u64(), Some(4096));
         assert_eq!(json["auth_user"], "user");
         assert_eq!(json["auth_password"], "secret");
+
+        let negotiated = AddOptions {
+            negotiated_auth: true,
+            ..options
+        };
+        let json: Value =
+            serde_json::from_str(&add_options_json(PROTOCOL_VERSION, &negotiated, true)).unwrap();
+        assert!(json.get("auth_user").is_none() && json.get("auth_password").is_none());
+        assert_eq!(json["negotiated_auth"]["auth_user"], "user");
+        assert_eq!(json["negotiated_auth"]["auth_password"], "secret");
     }
 
     #[test]

@@ -63,6 +63,7 @@ typedef struct RequestOptions {
   uint64_t speed_limit_bps; // 0 = use daemon default
   char auth_user[128];
   char auth_password[256];
+  bool negotiated_auth;
   uint32_t queue_id; // 0 = default queue
   uint32_t category_id; // explicit category, 0 = automatic
   bool auto_category_directory;

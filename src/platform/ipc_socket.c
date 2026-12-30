@@ -1748,11 +1748,15 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
         if (cJSON_IsNumber(v) && v->valuedouble > 0 &&
             v->valuedouble < (double)INT64_MAX)
           opts.speed_limit_bps = (uint64_t)v->valuedouble;
-        v = cJSON_GetObjectItemCaseSensitive(root, "auth_user");
+        cJSON *credentials = cJSON_GetObjectItemCaseSensitive(root, "negotiated_auth");
+        opts.negotiated_auth = cJSON_IsObject(credentials);
+        if (!opts.negotiated_auth)
+          credentials = root;
+        v = cJSON_GetObjectItemCaseSensitive(credentials, "auth_user");
         if (cJSON_IsString(v) && v->valuestring)
           strncpy(opts.auth_user, v->valuestring,
                   sizeof(opts.auth_user) - 1);
-        v = cJSON_GetObjectItemCaseSensitive(root, "auth_password");
+        v = cJSON_GetObjectItemCaseSensitive(credentials, "auth_password");
         if (cJSON_IsString(v) && v->valuestring)
           strncpy(opts.auth_password, v->valuestring,
                   sizeof(opts.auth_password) - 1);
@@ -3057,10 +3061,18 @@ static int send_add_download(IpcConnection sock, MsgType type, const char *url,
     if (options && options->speed_limit_bps > 0)
       cJSON_AddNumberToObject(root, "speed_limit_bps",
                               (double)options->speed_limit_bps);
+    cJSON *credentials = root;
+    if (options && options->negotiated_auth) {
+      credentials = cJSON_AddObjectToObject(root, "negotiated_auth");
+      if (!credentials) {
+        cJSON_Delete(root);
+        return -1;
+      }
+    }
     if (options && options->auth_user && options->auth_user[0])
-      cJSON_AddStringToObject(root, "auth_user", options->auth_user);
+      cJSON_AddStringToObject(credentials, "auth_user", options->auth_user);
     if (options && options->auth_password && options->auth_password[0])
-      cJSON_AddStringToObject(root, "auth_password", options->auth_password);
+      cJSON_AddStringToObject(credentials, "auth_password", options->auth_password);
     if ((type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3) &&
         options && options->queue_id)
       cJSON_AddNumberToObject(root, "queue_id", options->queue_id);

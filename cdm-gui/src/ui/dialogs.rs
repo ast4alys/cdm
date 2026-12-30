@@ -683,6 +683,8 @@ impl RootView {
 enum AddField {
     Url,
     Folder,
+    Username,
+    Password,
     Cookie,
     Referrer,
     Headers,
@@ -694,6 +696,8 @@ impl AddField {
         match self {
             Self::Url | Self::Referrer => 2048,
             Self::Folder | Self::Cookie => 1024,
+            Self::Username => 127,
+            Self::Password => 255,
             Self::Headers => 4096,
             Self::Sha256 => 65,
         }
@@ -703,6 +707,8 @@ impl AddField {
         match self {
             Self::Url => &mut draft.url,
             Self::Folder => &mut draft.folder,
+            Self::Username => &mut draft.username,
+            Self::Password => &mut draft.password,
             Self::Cookie => &mut draft.cookie,
             Self::Referrer => &mut draft.referrer,
             Self::Headers => &mut draft.headers,
@@ -748,6 +754,8 @@ struct AddDownloadDialog {
     root: WeakEntity<RootView>,
     url: Entity<InputState>,
     folder: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
     cookie: Entity<InputState>,
     referrer: Entity<InputState>,
     headers: Entity<InputState>,
@@ -815,6 +823,12 @@ impl AddDownloadDialog {
         let mut subscriptions = Vec::new();
         let url = new_input(window, cx, &draft.url, "https://example.com/file.zip");
         let folder = new_input(window, cx, &draft.folder, "/home/user/Downloads");
+        let username = new_input(window, cx, &draft.username, "");
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(draft.password.clone())
+                .masked(true)
+        });
         let cookie = new_input(window, cx, &draft.cookie, "session=…");
         let referrer = new_input(window, cx, &draft.referrer, "https://example.com/page");
         let headers = new_input(window, cx, &draft.headers, "Authorization: Bearer …");
@@ -825,6 +839,20 @@ impl AddDownloadDialog {
 
         bind_input(cx, window, &url, AddField::Url, &mut subscriptions);
         bind_input(cx, window, &folder, AddField::Folder, &mut subscriptions);
+        bind_input(
+            cx,
+            window,
+            &username,
+            AddField::Username,
+            &mut subscriptions,
+        );
+        bind_input(
+            cx,
+            window,
+            &password,
+            AddField::Password,
+            &mut subscriptions,
+        );
         bind_input(cx, window, &cookie, AddField::Cookie, &mut subscriptions);
         bind_input(
             cx,
@@ -862,6 +890,8 @@ impl AddDownloadDialog {
             root: root.downgrade(),
             url,
             folder,
+            username,
+            password,
             cookie,
             referrer,
             headers,
@@ -990,6 +1020,8 @@ impl Render for AddDownloadDialog {
             .unwrap_or_default();
         sync_input(&self.url, &draft.url, window, cx);
         sync_input(&self.folder, &draft.folder, window, cx);
+        sync_input(&self.username, &draft.username, window, cx);
+        sync_input(&self.password, &draft.password, window, cx);
         sync_input(&self.cookie, &draft.cookie, window, cx);
         sync_input(&self.referrer, &draft.referrer, window, cx);
         sync_input(&self.headers, &draft.headers, window, cx);
@@ -1084,6 +1116,29 @@ impl Render for AddDownloadDialog {
                         .flex_col()
                         .gap(px(INSET))
                         .child(self.speed.clone())
+                        .child(field("Username", "add-username", &self.username))
+                        .child(field("Password", "add-password", &self.password))
+                        .child(
+                            div()
+                                .self_start()
+                                .debug_selector(|| "add-negotiated-auth".into())
+                                .child(
+                                    gpui_kit::component::checkbox::Checkbox::new(
+                                        "add-negotiated-auth",
+                                    )
+                                    .label("Use Digest, NTLM, or Kerberos")
+                                    .checked(draft.negotiated_auth)
+                                    .on_change(cx.listener(
+                                        |this, checked, _, cx| {
+                                            let _ = this.root.update(cx, |root, cx| {
+                                                root.model.downloads.dialogs.add.negotiated_auth =
+                                                    *checked;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                                ),
+                        )
                         .child(field("Cookie", "add-cookie", &self.cookie))
                         .child(field("Referrer", "add-referrer", &self.referrer))
                         .child(field("Extra headers", "add-headers", &self.headers))
@@ -1811,6 +1866,17 @@ mod tests {
         );
 
         draw(cx);
+        click(cx, "add-username");
+        cx.simulate_input("campus-user");
+        click(cx, "add-password");
+        cx.simulate_input("test-password");
+        click(cx, "add-negotiated-auth");
+        view.read_with(cx, |view, _| {
+            let add = &view.model.downloads.dialogs.add;
+            assert_eq!(add.username, "campus-user");
+            assert!(add.password == "test-password");
+            assert!(add.negotiated_auth);
+        });
         click(cx, "add-download-submit");
 
         view.read_with(cx, |view, _| {
@@ -1819,6 +1885,8 @@ mod tests {
 
             let add = &view.model.downloads.dialogs.add;
             assert!(add.url.is_empty());
+            assert!(add.username.is_empty() && add.password.is_empty());
+            assert!(!add.negotiated_auth);
             assert!(add.cookie.is_empty());
             assert!(add.sha256.is_empty());
             assert!(!add.advanced);

@@ -113,7 +113,7 @@ static bool request_options_present(const RequestOptions *opts) {
          (opts->cookie[0] != '\0' || opts->referrer[0] != '\0' ||
           opts->extra_headers[0] != '\0' || opts->expected_sha256[0] != '\0' ||
           opts->speed_limit_bps != 0 || opts->auth_user[0] != '\0' ||
-          opts->auth_password[0] != '\0' || opts->media_title[0] ||
+          opts->negotiated_auth || opts->auth_password[0] != '\0' || opts->media_title[0] ||
           opts->media_author[0] || opts->media_cover_base64[0]);
 }
 
@@ -1080,6 +1080,7 @@ int queue_manager_refresh_url(uint32_t id) {
   RequestContext context = {
       .cookie = options.cookie, .referrer = options.referrer,
       .extra_headers = options.extra_headers, .auth_user = options.auth_user,
+      .negotiated_auth = options.negotiated_auth,
       .auth_password = options.auth_password,
       .user_agent = options.user_agent[0] ? options.user_agent : NULL,
       .sensitive = options.browser_context, .head_cache = cache};
@@ -1090,6 +1091,9 @@ int queue_manager_refresh_url(uint32_t id) {
        strncmp(info.effective_url, "https://", 8) != 0))
     goto clear;
 
+  /* Future requests with credentials must still start at their original URL. */
+  const char *refresh_url = options.auth_user[0] || options.auth_password[0] ||
+                            options.negotiated_auth ? url : info.effective_url;
   dm_mutex_lock(&g_mutex);
   d = g_head;
   while (d && d->id != id) d = d->next;
@@ -1107,9 +1111,9 @@ int queue_manager_refresh_url(uint32_t id) {
   else if (chunks > 0 && (size != info.total_size ||
            strcmp(etag, info.etag) || strcmp(modified, info.last_modified)))
     result = IPC_RESULT_REJECTED;
-  else if (db_refresh_download(id, info.effective_url, info.total_size,
+  else if (db_refresh_download(id, refresh_url, info.total_size,
                                info.etag, info.last_modified) == 0) {
-    memcpy(d->url, info.effective_url, sizeof(d->url));
+    memcpy(d->url, refresh_url, sizeof(d->url));
     memcpy(d->etag, info.etag, sizeof(d->etag));
     memcpy(d->last_modified, info.last_modified, sizeof(d->last_modified));
     d->total_size = info.total_size;

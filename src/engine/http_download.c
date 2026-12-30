@@ -857,7 +857,8 @@ static const char *worker_url(const HttpWorker *worker) {
   /* Let libcurl apply the original redirect credential scope. */
   if (worker->kind == BOUNDED && job->info.effective_url[0] &&
       (request->sensitive ||
-       (!request->auth_user && !request->cookie && !request->extra_headers)))
+       (!request->auth_user && !request->auth_password && !request->negotiated_auth &&
+        !request->cookie && !request->extra_headers)))
     return job->info.effective_url;
   return job->download->url;
 }
@@ -900,7 +901,7 @@ static bool configure_request(HttpWorker *worker, const char *url,
   const RequestContext *request = job->request;
   curl_easy_reset(curl);
   if (curl_apply_proxy(curl, &job->config) != CURLE_OK ||
-      curl_apply_basic_auth(curl, send_context ? request : NULL) != CURLE_OK)
+      curl_apply_origin_auth(curl, send_context ? request : NULL) != CURLE_OK)
     return false;
   const char *extra_headers = send_context ? request->extra_headers : NULL;
   *headers = curl_client_build_headers(extra_headers);

@@ -73,6 +73,7 @@ def main(cdm: str) -> None:
             url = f"http://127.0.0.1:{server.server_port}/sample.bin"
             added = subprocess.run(
                 [cdm, "cli", "add", url, temporary,
+                 "--user", "campus", "--password", "test-only", "--auth", "negotiated",
                  "--header", "X-Test: 1", "--header", "X-Test: 1"],
                 env=env, capture_output=True, text=True, timeout=10,
             )
@@ -97,6 +98,12 @@ def main(cdm: str) -> None:
             # The destination can briefly exist as an empty reservation.
             deadline = time.monotonic() + 10
             with closing(sqlite3.connect(data_dir / "downloads.db")) as db:
+                credentials = db.execute(
+                    "SELECT auth_user, auth_password, negotiated_auth FROM downloads WHERE id=?",
+                    (download_id,),
+                ).fetchone()
+                assert credentials == ("campus", "test-only", 1)
+                assert "test-only" not in added.stdout + added.stderr
                 while True:
                     status, = db.execute(
                         "SELECT status FROM downloads WHERE id=?", (download_id,),
