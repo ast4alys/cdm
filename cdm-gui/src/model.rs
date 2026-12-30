@@ -6,8 +6,7 @@
 //!
 //! # Fidelity notes
 //!
-//! * Rows are capped at [`MAX_ROWS`], and categories
-//!   at [`MAX_CATEGORIES`], matching the daemon's list bounds.
+//! * Categories are bounded by the daemon category limit.
 //! * [`Model::apply_snapshot`] keeps the newer v2 metrics/error from the
 //!   previous snapshot when the ID still exists, and keeps the newer progress
 //!   only when the status is unchanged.
@@ -28,8 +27,6 @@ use bandwidth::{BandwidthLimit, SpeedLimitError};
 
 use std::{collections::HashSet, fmt};
 
-/// Maximum downloads retained by the model.
-pub const MAX_ROWS: usize = 256;
 /// `IPC_CATEGORY_MAX`.
 pub const MAX_CATEGORIES: usize = 256;
 /// `GUI_SEARCH_CAP` minus the trailing NUL.
@@ -616,6 +613,10 @@ pub struct Category {
 }
 
 impl Category {
+    pub fn is_custom(&self) -> bool {
+        self.id > 1 && !CategoryDraft::reserved_name(&self.name)
+    }
+
     /// Convert a decoded `IpcCategoryV1` row.
     pub fn from_record(record: &crate::ipc::CategoryRecord) -> Self {
         Self {
@@ -896,6 +897,7 @@ pub enum DraftError {
     InvalidUrl,
     InvalidSpeedLimit(SpeedLimitError),
     MissingName,
+    ReservedCategory,
     InvalidPriority,
     InvalidMaxConcurrent,
     InvalidSchedule,
@@ -911,6 +913,7 @@ impl DraftError {
             DraftError::InvalidFolder => "Enter a valid destination folder.",
             DraftError::InvalidUrl => "Enter a valid http:// or https:// URL.",
             DraftError::InvalidSpeedLimit(error) => error.message(),
+            DraftError::ReservedCategory => "Choose a name outside the built-in categories.",
             DraftError::MissingName => "A name is required.",
             DraftError::InvalidPriority => "Priority must be between 0 and 1000.",
             DraftError::InvalidMaxConcurrent => {
@@ -1099,6 +1102,13 @@ pub struct CategoryDraft {
 }
 
 impl CategoryDraft {
+    fn reserved_name(name: &str) -> bool {
+        name.eq_ignore_ascii_case("General")
+            || crate::config::CATEGORY_SETTINGS
+                .iter()
+                .any(|(label, _)| name.eq_ignore_ascii_case(label))
+    }
+
     pub fn from_category(category: &Category) -> Self {
         Self {
             id: category.id,
@@ -1111,6 +1121,16 @@ impl CategoryDraft {
     pub fn validate(&self) -> Result<Category, DraftError> {
         if self.name.is_empty() {
             return Err(DraftError::MissingName);
+        }
+        if Self::reserved_name(&self.name) {
+            return Err(DraftError::ReservedCategory);
+        }
+        if self.default_dir.ends_with('.')
+            || self
+                .default_dir
+                .contains(['/', '\\', ':', '<', '>', '|', '"', '?', '*'])
+        {
+            return Err(DraftError::InvalidFolder);
         }
         Ok(Category {
             id: self.id,
@@ -1356,12 +1376,14 @@ impl Model {
     where
         I: IntoIterator<Item = DownloadRow>,
     {
-        let previous = std::mem::take(&mut self.rows);
+        let previous: std::collections::HashMap<_, _> = self
+            .rows
+            .drain(..)
+            .filter(|row| row.has_v2)
+            .map(|row| (row.id, row))
+            .collect();
         let mut next = Vec::new();
         for mut incoming in records {
-            if next.len() >= MAX_ROWS {
-                break;
-            }
             if incoming.has_v2 {
                 incoming.total_bytes = 0;
             }
@@ -1376,10 +1398,7 @@ impl Model {
             if !matches!(incoming.status, Status::Error | Status::Expired) {
                 incoming.error.clear();
             }
-            if let Some(saved) = previous
-                .iter()
-                .find(|row| row.id == incoming.id && row.has_v2)
-            {
+            if let Some(saved) = previous.get(&incoming.id) {
                 incoming.has_v2 = true;
                 incoming.bytes_received = saved.bytes_received;
                 if incoming.total_bytes == 0 || incoming.status != Status::Done {
@@ -1444,9 +1463,8 @@ impl Model {
         }
     }
 
-    /// Insert a just-queued download at the front of the bounded snapshot.
+    /// Insert a just-queued download at the front of the snapshot.
     pub fn add_local_row(&mut self, id: u32, url: impl Into<String>, dest_path: impl Into<String>) {
-        self.rows.truncate(MAX_ROWS - 1);
         let row = DownloadRow::new(id, 0, url, dest_path, Status::Queued, 0.0);
         self.rows.insert(0, row);
     }
@@ -1486,6 +1504,15 @@ impl Model {
         }
     }
 
+    pub fn apply_category_assignment(&mut self, category: u32, ids: &[u32]) {
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        for row in &mut self.rows {
+            if selected.contains(&row.id) {
+                row.category_id = category;
+            }
+        }
+    }
+
     /// Number of rows in a category, used by the category menu.
     pub fn count_in_category(&self, category_id: u32) -> usize {
         self.rows
@@ -1497,8 +1524,7 @@ impl Model {
     /// Replaces every row without the snapshot merge. This is for initial
     /// mock/preview data; live daemon snapshots go through
     /// [`Model::apply_snapshot`] so in-flight v2 metrics survive.
-    pub fn set_rows(&mut self, mut rows: Vec<DownloadRow>) {
-        rows.truncate(MAX_ROWS);
+    pub fn set_rows(&mut self, rows: Vec<DownloadRow>) {
         self.rows = rows;
     }
 }
@@ -2261,12 +2287,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_caps_the_row_count() {
+    fn snapshot_retains_multiple_pages() {
         let mut model = Model::new();
-        let records = (0..MAX_ROWS + 10).map(|index| row(index as u32, Status::Queued, "a"));
+        let records = (0..1010).map(|index| row(index, Status::Queued, &format!("file-{index}")));
         model.apply_snapshot(records);
-        assert_eq!(model.rows().len(), MAX_ROWS);
-        assert_eq!(model.rows().last().unwrap().id, (MAX_ROWS - 1) as u32);
+        assert_eq!(model.rows().len(), 1010);
+        assert_eq!(model.rows().last().unwrap().id, 1009);
+        model.filter.set_search("file-1009");
+        assert_eq!(model.visible_count(), 1);
     }
 
     // -- Status transitions -------------------------------------------------
@@ -2369,14 +2397,14 @@ mod tests {
     }
 
     #[test]
-    fn local_row_replaces_the_last_row_when_the_model_is_full() {
+    fn local_row_preserves_older_history() {
         let mut model = Model::new();
-        let records = (0..MAX_ROWS).map(|index| row(index as u32, Status::Queued, "a"));
+        let records = (0..900).map(|index| row(index as u32, Status::Queued, "a"));
         model.apply_snapshot(records);
         model.add_local_row(999, "https://example.com/new", "/downloads/new");
-        assert_eq!(model.rows().len(), MAX_ROWS);
+        assert_eq!(model.rows().len(), 901);
         assert_eq!(model.rows()[0].id, 999);
-        assert!(model.row((MAX_ROWS - 1) as u32).is_none());
+        assert!(model.row(899).is_some());
     }
 
     #[test]
@@ -2535,9 +2563,9 @@ mod tests {
         assert!(model.row(1).unwrap().has_v2);
         assert_eq!(model.row(1).unwrap().bytes_received, 42);
 
-        let records = (0..MAX_ROWS + 3).map(|index| row(index as u32, Status::Queued, "a"));
+        let records = (0..1003).map(|index| row(index as u32, Status::Queued, "a"));
         model.set_rows(records.collect());
-        assert_eq!(model.rows().len(), MAX_ROWS);
+        assert_eq!(model.rows().len(), 1003);
     }
 
     #[test]
@@ -2751,12 +2779,24 @@ mod tests {
         let mut draft = CategoryDraft::default();
         assert_eq!(draft.validate(), Err(DraftError::MissingName));
         draft.name = "Videos".to_string();
-        draft.extensions = "mp4,mkv".to_string();
-        draft.default_dir = "/videos".to_string();
-        let category = draft.validate().unwrap();
-        assert_eq!(category.name, "Videos");
-        assert_eq!(category.extensions, "mp4,mkv");
-        assert_eq!(category.default_dir, "/videos");
+        assert_eq!(draft.validate(), Err(DraftError::ReservedCategory));
+        draft.name = "Films".into();
+        draft.extensions = "mp4,mkv".into();
+        draft.default_dir = "../videos".into();
+        assert_eq!(draft.validate(), Err(DraftError::InvalidFolder));
+        draft.default_dir = "Films".into();
+        let mut model = Model::new();
+        draft.id = 22;
+        model.apply_categories(vec![draft.validate().unwrap()]);
+        assert!(model.category(22).unwrap().is_custom());
+        model.filter.set_category(Some(22));
+        draft.name = "Cinema".into();
+        model.apply_categories(vec![draft.validate().unwrap()]);
+        assert_eq!(model.category(22).unwrap().name, "Cinema");
+        assert_eq!(model.filter.category(), Some(22));
+        model.apply_categories(vec![]);
+        assert!(model.category(22).is_none());
+        assert_eq!(model.filter.category(), None);
     }
 
     #[test]

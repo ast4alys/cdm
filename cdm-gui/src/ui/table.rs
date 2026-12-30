@@ -852,7 +852,6 @@ fn empty_state(model: &AppModel, cx: &mut Context<RootView>) -> impl IntoElement
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::MAX_ROWS;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{Modifiers, ScrollStrategy, TestAppContext};
 
@@ -915,7 +914,7 @@ mod tests {
     fn long_lists_render_only_the_visible_range(cx: &mut TestAppContext) {
         let (view, cx) = crate::ui::add_root_window(cx);
         view.update(cx, |view, cx| {
-            let rows = (1..=MAX_ROWS as u32)
+            let rows = (1..=1100)
                 .map(|id| {
                     DownloadRow::new(
                         id,
@@ -939,10 +938,10 @@ mod tests {
         );
 
         view.update(cx, |view, _| {
-            view.list_scroll.scroll_to_item(200, ScrollStrategy::Top);
+            view.list_scroll.scroll_to_item(1000, ScrollStrategy::Top);
         });
         draw(cx);
-        assert!(cx.debug_bounds("download-201").is_some());
+        assert!(cx.debug_bounds("download-1001").is_some());
     }
 
     #[gpui_kit::test]

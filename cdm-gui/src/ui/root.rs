@@ -4,7 +4,6 @@ use std::{
 };
 
 use crate::daemon::{DaemonClient, DaemonEvent, REFRESH_INTERVAL};
-use crate::ipc::LIST_PAGE_MAX;
 use crate::model::{
     AppModel, Category, DownloadRow, DownloadSort, FileTypeFilter, MAX_SEARCH_CHARS, Status,
     StatusFilter, Tab, TransferControl, default_download_folder,
@@ -39,6 +38,7 @@ struct PendingControl {
 pub struct RootView {
     pub(crate) model: AppModel,
     pub(crate) daemon: Option<DaemonClient>,
+    history_loading: bool,
     pending_controls: HashMap<u32, PendingControl>,
     storage_refreshing: bool,
     telemetry: crate::model::telemetry::Telemetry,
@@ -134,6 +134,7 @@ impl RootView {
         let mut view = Self {
             model,
             daemon,
+            history_loading: false,
             pending_controls: HashMap::new(),
             storage_refreshing: false,
             telemetry: Default::default(),
@@ -900,7 +901,7 @@ impl RootView {
                     let position = this.queue_position();
                     let (repaint, refresh) = this.pump_events(cx);
                     if scheduled || refresh {
-                        this.refresh_snapshot();
+                        this.refresh_snapshot(cx);
                     }
                     if scheduled
                         && this
@@ -1008,7 +1009,7 @@ impl RootView {
             self.apply_theme(cx);
         }
         self.model.default_folder = self.settings.default_directory.clone();
-        if let Ok(page) = daemon.page(0, LIST_PAGE_MAX) {
+        if let Ok(page) = daemon.history() {
             let rows = page
                 .rows
                 .iter()
@@ -1129,32 +1130,43 @@ impl RootView {
     }
 
     /// Replace the download list with a fresh daemon snapshot.
-    fn refresh_snapshot(&mut self) {
-        let result = self
-            .daemon
-            .as_mut()
-            .map(|daemon| daemon.page(0, LIST_PAGE_MAX));
-        match result {
-            Some(Ok(page)) => {
-                let rows = page
-                    .rows
-                    .iter()
-                    .map(|record| DownloadRow::from_record(record, record.category_id))
-                    .collect::<Vec<_>>();
-                self.model.downloads.apply_snapshot(rows);
-                self.model.downloads.sync_selection();
-                self.model.connected = true;
-            }
-            Some(Err(_)) => self.model.connected = false,
-            None => {}
+    pub(super) fn refresh_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.daemon.is_none() || self.history_loading {
+            return;
         }
+        self.history_loading = true;
+        let task = cx.background_spawn(async {
+            let page = crate::ipc::IpcClient::connect()?.history()?;
+            Ok::<_, crate::ipc::IpcError>(
+                page.rows
+                    .iter()
+                    .map(|row| DownloadRow::from_record(row, row.category_id))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                view.history_loading = false;
+                view.model.connected = result.is_ok();
+                if let Ok(rows) = result {
+                    let position = view.queue_position();
+                    view.model.downloads.apply_snapshot(rows);
+                    view.model.downloads.sync_selection();
+                    view.reconcile_controls();
+                    view.restore_queue_position(position);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         if self.model.update.is_none() {
             self.refresh_update_status();
         }
     }
 
     /// Reload the category table after `CATS_CHANGED`.
-    fn refresh_categories(&mut self) {
+    pub(super) fn refresh_categories(&mut self) {
         let result = self.daemon.as_mut().map(|daemon| daemon.categories());
         if let Some(Ok(records)) = result {
             let categories = records
@@ -1416,7 +1428,7 @@ fn connect_live() -> (AppModel, Option<DaemonClient>) {
     };
     match DaemonClient::connect_or_start() {
         Ok(mut daemon) => {
-            if let Ok(page) = daemon.page(0, LIST_PAGE_MAX) {
+            if let Ok(page) = daemon.history() {
                 let rows = page
                     .rows
                     .iter()

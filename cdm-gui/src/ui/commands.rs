@@ -312,22 +312,28 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let assigned = match self.daemon.as_mut() {
-            Some(daemon) => daemon
-                .assign_category(category, ids)
-                .is_ok_and(|result| result.is_ok()),
-            None => !self.live,
-        };
-        if assigned {
-            for &id in ids {
-                if let Some(row) = self.model.downloads.row_mut(id) {
-                    row.category_id = category;
-                }
+        let max_ids = crate::ipc::MAX_FRAME_SIZE as usize / size_of::<u32>() - 1;
+        for batch in ids.chunks(max_ids) {
+            let assigned = match self.daemon.as_mut() {
+                Some(daemon) => daemon
+                    .assign_category(category, batch)
+                    .is_ok_and(|result| result.is_ok()),
+                None => !self.live,
+            };
+            if !assigned {
+                window.push_notification(
+                    Notification::error(
+                        "Could not change the category for all selected downloads.",
+                    ),
+                    cx,
+                );
+                break;
             }
-            self.model.downloads.sync_selection();
-        } else {
-            window.push_notification(Notification::error("Could not change the category."), cx);
+            self.model
+                .downloads
+                .apply_category_assignment(category, batch);
         }
+        self.model.downloads.sync_selection();
         cx.notify();
     }
 

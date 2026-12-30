@@ -185,8 +185,21 @@ impl DaemonClient {
     }
 
     /// Fetch one page including sizes and category IDs.
+    #[cfg(test)]
     pub fn page(&mut self, offset: u32, limit: u32) -> ipc::Result<Page> {
         self.retry(|client| client.list_page_with_category(offset, limit))
+    }
+
+    pub fn history(&mut self) -> ipc::Result<Page> {
+        self.retry(IpcClient::history)
+    }
+
+    pub fn save_category(&mut self, category: &crate::model::CategoryDraft) -> ipc::Result<()> {
+        self.command.save_category(category)
+    }
+
+    pub fn delete_category(&mut self, id: u32) -> ipc::Result<()> {
+        self.command.delete_category(id)
     }
 
     /// Fetch the category table (protocol v7+).

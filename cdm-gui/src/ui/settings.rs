@@ -296,6 +296,8 @@ pub(super) struct SettingsDialog {
     update_source_open: bool,
     network_open: bool,
     categories_open: bool,
+    custom_fields: [Entity<InputState>; 3],
+    editing_category: u32,
     category_inputs: Vec<(&'static str, Entity<InputState>)>,
     browse_focus: gpui_kit::FocusHandle,
     footer_focus: gpui_kit::FocusHandle,
@@ -325,6 +327,59 @@ pub(super) struct SettingsDialog {
 }
 
 impl SettingsDialog {
+    fn clear_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_category = 0;
+        for field in &self.custom_fields {
+            sync_input(field, "", window, cx);
+        }
+        cx.notify();
+    }
+
+    fn commit_category(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let [name, extensions, default_dir] = self
+            .custom_fields
+            .each_ref()
+            .map(|field| field.read(cx).value().trim().to_string());
+        let draft = crate::model::CategoryDraft {
+            id: self.editing_category,
+            name,
+            extensions: extensions
+                .split(',')
+                .map(|ext| ext.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(","),
+            default_dir,
+        };
+        let saved = root.update(cx, |root, cx| {
+            let result = root
+                .daemon
+                .as_mut()
+                .ok_or_else(|| "Daemon disconnected".to_string())
+                .and_then(|daemon| {
+                    if delete {
+                        daemon.delete_category(draft.id)
+                    } else {
+                        daemon.save_category(&draft)
+                    }
+                    .map_err(|e| e.to_string())
+                });
+            let ok = result.is_ok();
+            root.settings_message = result.err();
+            if ok {
+                root.refresh_categories();
+                root.refresh_snapshot(cx);
+            }
+            cx.notify();
+            ok
+        });
+        if saved {
+            self.clear_category(window, cx);
+        }
+    }
+
     fn new(
         root: Entity<RootView>,
         settings: UiSettings,
@@ -601,6 +656,9 @@ impl SettingsDialog {
             update_source_open: false,
             network_open: false,
             categories_open: false,
+            custom_fields: ["Category name", "Extensions", "Subfolder"]
+                .map(|label| new_input(window, cx, "", label)),
+            editing_category: 0,
             category_inputs,
             browse_focus: cx.focus_handle(),
             footer_focus: cx.focus_handle(),
@@ -1051,6 +1109,76 @@ impl Render for SettingsDialog {
                                 ))
                             }))
                     }))
+                    .child(
+                        settings_group("Custom categories")
+                            .children(
+                                root.read(cx)
+                                    .model
+                                    .downloads
+                                    .categories()
+                                    .iter()
+                                    .filter(|category| category.is_custom())
+                                    .map(|category| {
+                                        let category = category.clone();
+                                        components::button(("edit-category", category.id as usize))
+                                            .outline()
+                                            .caption(category.name.clone())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.editing_category = category.id;
+                                                for (input, value) in
+                                                    this.custom_fields.iter().zip([
+                                                        &category.name,
+                                                        &category.extensions,
+                                                        &category.default_dir,
+                                                    ])
+                                                {
+                                                    sync_input(input, value, window, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                    }),
+                            )
+                            .children(
+                                [
+                                    ("custom-name", "Name"),
+                                    ("custom-extensions", "Extensions"),
+                                    ("custom-folder", "Subfolder"),
+                                ]
+                                .into_iter()
+                                .zip(&self.custom_fields)
+                                .map(|((id, label), input)| {
+                                    row(label, text_field(id, label, input).into_any_element())
+                                }),
+                            )
+                            .child(
+                                components::button("save-custom-category")
+                                    .caption(if self.editing_category == 0 {
+                                        "Add category"
+                                    } else {
+                                        "Save category"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_category(false, window, cx)
+                                    })),
+                            )
+                            .when(self.editing_category != 0, |group| {
+                                group
+                                    .child(
+                                        components::button("delete-custom-category")
+                                            .caption("Delete and reassign to General")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.commit_category(true, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        components::button("clear-custom-category")
+                                            .caption("New category")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_category(window, cx)
+                                            })),
+                                    )
+                            }),
+                    )
             });
         let connections = section(SettingsSection::Connections)
             .child(row(

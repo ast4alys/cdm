@@ -1269,6 +1269,25 @@ impl IpcClient {
         Ok(Page { total, rows })
     }
 
+    pub fn history(&mut self) -> Result<Page> {
+        let mut history = self.list_page_with_category(0, LIST_PAGE_MAX)?;
+        while history.rows.len() < history.total as usize {
+            let page = self.list_page_with_category(history.rows.len() as u32, LIST_PAGE_MAX)?;
+            if page.total != history.total
+                || page.rows.is_empty()
+                || history
+                    .rows
+                    .last()
+                    .zip(page.rows.first())
+                    .is_some_and(|(last, first)| last.id <= first.id)
+            {
+                return Err(IpcError::Protocol("History changed while paging".into()));
+            }
+            history.rows.extend(page.rows);
+        }
+        Ok(history)
+    }
+
     fn require_queue_protocol(&self) -> Result<()> {
         if self.version < 5 {
             return Err(IpcError::Unsupported {
@@ -1342,6 +1361,49 @@ impl IpcClient {
             });
         }
         Ok(queues)
+    }
+
+    pub fn save_category(&mut self, category: &crate::model::CategoryDraft) -> Result<()> {
+        category
+            .validate()
+            .map_err(|error| IpcError::Protocol(error.message().into()))?;
+        if self.version < 7 {
+            return Err(IpcError::Protocol(
+                "Custom categories require daemon protocol 7".into(),
+            ));
+        }
+        let mut row = vec![0; CATEGORY_V1_SIZE];
+        row[..4].copy_from_slice(&category.id.to_ne_bytes());
+        for (range, value) in [
+            (4..132, &category.name),
+            (132..644, &category.extensions),
+            (644..1668, &category.default_dir),
+        ] {
+            if value.len() >= range.len() || value.contains('\0') {
+                return Err(IpcError::Protocol(
+                    "Invalid category field length or NUL".into(),
+                ));
+            }
+            row[range.start..range.start + value.len()].copy_from_slice(value.as_bytes());
+        }
+        let create = category.id == 0;
+        let kind = if create {
+            MsgType::CategoryCreateV1
+        } else {
+            MsgType::CategoryUpdateV1
+        };
+        let result = self.command(&frame(kind, row)?)?;
+        if create {
+            read_u32(&mut self.stream)?;
+        }
+        check_result(result)
+    }
+
+    pub fn delete_category(&mut self, id: u32) -> Result<()> {
+        if self.version < 7 || id <= 1 {
+            return Err(IpcError::Protocol("Cannot delete category".into()));
+        }
+        check_result(self.command(&encode_id_command(MsgType::CategoryDeleteV1, id))?)
     }
 
     pub fn categories(&mut self) -> Result<Vec<CategoryRecord>> {
@@ -2154,6 +2216,95 @@ mod tests {
         assert_eq!(rows[0].id, 8);
         assert_eq!(rows[0].status, "QUEUED");
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn history_reads_every_page() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let handler = thread::spawn(move || {
+            for (offset, count) in [(0, 500), (500, 1)] {
+                let mut request = [0; 16];
+                server.read_exact(&mut request).unwrap();
+                assert_eq!(
+                    request.to_vec(),
+                    encode_list_page_with_category(offset, 500)
+                );
+                let mut reply = Vec::new();
+                push_u32(&mut reply, 501);
+                push_u32(&mut reply, count);
+                for index in offset..offset + count {
+                    push_u32(&mut reply, 501 - index);
+                    for value in ["https://example.com/file", "/tmp/file", "DONE"] {
+                        push_string(&mut reply, value);
+                    }
+                    push_f32(&mut reply, 1.0);
+                    push_u64(&mut reply, 42);
+                    push_u32(&mut reply, 1);
+                }
+                server.write_all(&reply).unwrap();
+            }
+        });
+        let mut ipc = IpcClient {
+            stream: Box::new(client),
+            version: 7,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+            stop: None,
+        };
+        let page = ipc.history().unwrap();
+        assert_eq!(page.rows.len(), 501);
+        assert_eq!(page.rows[500].id, 1);
+        handler.join().unwrap();
+    }
+
+    #[test]
+    fn custom_category_commands_round_trip() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let handler = thread::spawn(move || {
+            for (kind, name) in [
+                (MsgType::CategoryCreateV1, "Books"),
+                (MsgType::CategoryUpdateV1, "Reading"),
+                (MsgType::CategoryDeleteV1, ""),
+            ] {
+                let mut header = [0; 8];
+                server.read_exact(&mut header).unwrap();
+                let header = decode_header(&header).unwrap();
+                assert_eq!(header.msg_type, kind);
+                let mut body = vec![0; header.length as usize];
+                server.read_exact(&mut body).unwrap();
+                if kind == MsgType::CategoryDeleteV1 {
+                    assert_eq!(body, 17u32.to_ne_bytes());
+                } else {
+                    let rows = decode_category_records(1, &body).unwrap();
+                    assert_eq!(rows[0].name, name);
+                    assert_eq!(rows[0].extensions, "epub,pdf");
+                    assert_eq!(rows[0].default_dir, "Books");
+                }
+                server.write_all(&[0]).unwrap();
+                if kind == MsgType::CategoryCreateV1 {
+                    server.write_all(&17u32.to_ne_bytes()).unwrap();
+                }
+            }
+        });
+        let mut ipc = IpcClient {
+            stream: Box::new(client),
+            version: 7,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+            stop: None,
+        };
+        let mut draft = crate::model::CategoryDraft {
+            id: 0,
+            name: "Books".into(),
+            extensions: "epub,pdf".into(),
+            default_dir: "Books".into(),
+        };
+        ipc.save_category(&draft).unwrap();
+        draft.id = 17;
+        draft.name = "Reading".into();
+        ipc.save_category(&draft).unwrap();
+        ipc.delete_category(draft.id).unwrap();
+        handler.join().unwrap();
     }
 
     #[test]
