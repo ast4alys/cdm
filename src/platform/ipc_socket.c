@@ -3381,13 +3381,14 @@ int ipc_send_category_delete_v1(IpcConnection sock, uint32_t id) {
 static int read_download_rows(IpcConnection sock, uint32_t count,
                               IpcDownloadRecord *out, int max,
                               bool with_size, bool with_category,
-                              bool with_export) {
+                              bool with_export, bool with_error) {
   int n = 0;
   for (uint32_t i = 0; i < count; i++) {
     uint32_t id;
     char url[IPC_MAX_URL_LEN];
     char dest_path[IPC_MAX_PATH_LEN];
     char status[16];
+    char detail[sizeof(out->last_error)] = {0};
     float progress;
     uint64_t total_size = 0;
     uint32_t category_id = 0;
@@ -3402,6 +3403,7 @@ static int read_download_rows(IpcConnection sock, uint32_t count,
          ipc_read_exact(sock, &total_size, sizeof(total_size)) != 0) ||
         (with_category &&
          ipc_read_exact(sock, &category_id, sizeof(category_id)) != 0) ||
+        (with_error && read_string(sock, detail, sizeof(detail)) != 0) ||
         (with_export &&
          (ipc_read_exact(sock, &media_kind, sizeof(media_kind)) != 0 ||
           ipc_read_exact(sock, &site_grab, sizeof(site_grab)) != 0 ||
@@ -3410,6 +3412,7 @@ static int read_download_rows(IpcConnection sock, uint32_t count,
       return -1;
 
     if (n < max) {
+      memcpy(out[n].last_error, detail, sizeof(detail));
       out[n].id = id;
       strncpy(out[n].url, url, sizeof(out[n].url) - 1);
       out[n].url[sizeof(out[n].url) - 1] = '\0';
@@ -3438,7 +3441,7 @@ int ipc_send_list_all(IpcConnection sock, IpcDownloadRecord *out, int max) {
   uint32_t count = 0;
   if (ipc_read_exact(sock, &count, sizeof(count)) != 0)
     return -1;
-  return read_download_rows(sock, count, out, max, false, false, false);
+  return read_download_rows(sock, count, out, max, false, false, false, false);
 }
 
 static int send_list_page_type(IpcConnection sock, MsgType type, uint32_t offset,
@@ -3459,8 +3462,9 @@ static int send_list_page_type(IpcConnection sock, MsgType type, uint32_t offset
   int count = read_download_rows(sock, returned, out, max,
                                  type != MSG_LIST_PAGE,
                                  type == MSG_LIST_PAGE_WITH_CATEGORY_V1 ||
+                                     type == MSG_LIST_PAGE_WITH_CATEGORY_V2 ||
                                      type == MSG_EXPORT_PAGE_V1,
-                                 type == MSG_EXPORT_PAGE_V1);
+                                 type == MSG_EXPORT_PAGE_V1, type == MSG_LIST_PAGE_WITH_CATEGORY_V2);
   if (count >= 0)
     *total_out = total;
   return count;
@@ -3483,6 +3487,13 @@ int ipc_send_list_page_with_category_v1(IpcConnection sock, uint32_t offset,
                                          uint32_t limit, IpcDownloadRecord *out,
                                          int max, uint32_t *total_out) {
   return send_list_page_type(sock, MSG_LIST_PAGE_WITH_CATEGORY_V1, offset,
+                             limit, out, max, total_out);
+}
+
+int ipc_send_list_page_with_category_v2(IpcConnection sock, uint32_t offset,
+                                         uint32_t limit, IpcDownloadRecord *out,
+                                         int max, uint32_t *total_out) {
+  return send_list_page_type(sock, MSG_LIST_PAGE_WITH_CATEGORY_V2, offset,
                              limit, out, max, total_out);
 }
 

@@ -325,14 +325,12 @@ independent of the daemon IPC protocol.
 
 ## Refresh a download URL
 
-Use **Refresh URL** in a non-active row menu or a stopped browser popup. With
-protocol v9, cdm probes the stored URL with its request options and saves the
-final redirected URL, size, ETag, and Last-Modified together. It does not resume
-the transfer automatically. Probe/database failure leaves the record unchanged.
-Active downloads, lost browser context, concurrent changes, and size/validator
-changes for an existing partial download are refused. Changed partial content
-requires re-downloading. This follows existing redirects; it cannot obtain a
-new expired signed URL from a site or recreate browser login state.
+Choose **Refresh Download Address…** in the desktop row menu or the failed
+Offer window. Paste a fresh URL and select **Verify and Resume**, or use
+**Refresh via Browser** to capture a replacement. If verification finds a
+different representation, **Restart Download from Scratch** discards saved
+segments and downloads the replacement. Cancel to keep the partial download.
+
 
 ## Remove browser integration on Linux
 

@@ -147,6 +147,12 @@ static void print_list_row(const IpcDownloadRecord *row) {
   printf("%u\t%s\t%s\t%s\t", row->id, row->status, percent, size);
   for (const char *p = filename; *p; p++)
     putchar(*p == '\t' || *p == '\n' || *p == '\r' ? ' ' : *p);
+  if (row->last_error[0]) {
+    fputs("  (", stdout);
+    for (const unsigned char *p = (const unsigned char *)row->last_error; *p; p++)
+      putchar(*p < 32 || *p == 127 ? ' ' : *p);
+    putchar(')');
+  }
   putchar('\n');
 }
 
@@ -207,7 +213,7 @@ static int run_list(IpcConnection sock, uint16_t daemon_version, int argc, char 
   while (printed < limit) {
     uint32_t total = 0;
     uint32_t request_limit = status[0] ? IPC_LIST_PAGE_MAX : limit;
-    int count = ipc_send_list_page_with_size(sock, raw_offset, request_limit,
+    int count = (daemon_version >= 23 ? ipc_send_list_page_with_category_v2 : ipc_send_list_page_with_size)(sock, raw_offset, request_limit,
                                               rows, IPC_LIST_PAGE_MAX, &total);
     if (count < 0) {
       fprintf(stderr, "%s\n", tr("cli.error.list_ipc"));
@@ -219,6 +225,9 @@ static int run_list(IpcConnection sock, uint16_t daemon_version, int argc, char 
       header_printed = true;
     }
     for (int i = 0; i < count && printed < limit; i++) {
+      /* Category pages distinguish expired addresses within ERROR. */
+      if (strcmp(rows[i].status, "Address expired") == 0)
+        strcpy(rows[i].status, "ERROR");
       if (status[0] && strcmp(rows[i].status, status) != 0)
         continue;
       if (status[0] && matched++ < offset)

@@ -105,7 +105,6 @@ enum OfferEvent {
     Legacy(BrowserProgress),
     Rich(crate::ipc::EventProgressV2),
     Disconnected,
-    RefreshFinished(std::result::Result<IpcResult, String>),
     MediaInfo(std::result::Result<BrowserMediaInfo, String>),
 }
 
@@ -402,17 +401,6 @@ impl OfferView {
                         Err(_) => {}
                     }
                 }
-                OfferEvent::RefreshFinished(result) => {
-                    self.model.submitting = false;
-                    self.model.error = match result {
-                        Ok(result) if result.is_ok() => {
-                            Some("URL refreshed. Resume from the main window.".into())
-                        }
-                        _ => Some(
-                            "Could not refresh the URL. Re-offer the media and try again.".into(),
-                        ),
-                    };
-                }
             }
         }
     }
@@ -612,33 +600,6 @@ impl OfferView {
             }
         })
         .detach();
-    }
-
-    fn refresh_url(&mut self, cx: &mut Context<Self>) {
-        if self.model.submitting {
-            return;
-        }
-        self.model.submitting = true;
-        self.model.error = None;
-        let download_id = self.model.download_id;
-        let sender = self.sender.clone();
-        let spawned = thread::Builder::new()
-            .name("cdm-offer-refresh".into())
-            .spawn(move || {
-                let result = IpcClient::connect()
-                    .map_err(|error| error.to_string())
-                    .and_then(|mut client| {
-                        client
-                            .refresh_url(download_id)
-                            .map_err(|error| error.to_string())
-                    });
-                let _ = sender.send(OfferEvent::RefreshFinished(result));
-            });
-        if spawned.is_err() {
-            self.model.submitting = false;
-            self.model.error = Some("Could not start the refresh operation.".into());
-        }
-        cx.notify();
     }
 
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -966,9 +927,11 @@ impl OfferView {
         } else if self.model.is_failed() {
             actions = actions.child(
                 components::button("offer-refresh")
-                    .caption("Refresh URL")
+                    .caption("Refresh Download Address…")
                     .loading(self.model.submitting)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_url(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        super::refresh::open_address_refresh(this.model.download_id, window, cx)
+                    })),
             );
         } else if !canceled && !self.model.is_done() {
             actions = actions.child(
@@ -1672,6 +1635,25 @@ mod tests {
         draw(cx);
         cx.update(|window, cx| window.click("offer-cancel", cx));
         view.read_with(cx, |view, _| assert_eq!(view.model.offer.offer_id, 0));
+    }
+
+    #[gpui_kit::test]
+    fn failed_offer_opens_address_recovery(cx: &mut TestAppContext) {
+        let (view, cx) = add_window(cx);
+        view.update(cx, |view, cx| {
+            view.model.download_id = 7;
+            view.model.phase = OfferPhase::Progress;
+            view.model.apply_rich_progress(crate::ipc::EventProgressV2 {
+                download_id: 7,
+                status: "ERROR".into(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, cx| window.click("offer-refresh", cx));
+        draw(cx);
+        assert!(cx.debug_bounds("refresh-url").is_some());
     }
 
     #[gpui_kit::test]

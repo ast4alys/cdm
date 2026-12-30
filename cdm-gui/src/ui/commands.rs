@@ -447,7 +447,7 @@ impl RootView {
                 self.request_control(row_id, crate::model::TransferControl::Cancel, window, cx)
             }
             RowCommand::Redownload => self.redownload(&row, window, cx),
-            RowCommand::RefreshUrl => self.open_address_refresh(row_id, window, cx),
+            RowCommand::RefreshUrl => super::refresh::open_address_refresh(row_id, window, cx),
             RowCommand::Details => {
                 self.show_details(row_id, window, cx);
             }

@@ -2,7 +2,7 @@
 //! command connection so editing the form and dismissing it stay responsive.
 use super::components::ButtonLabel as _;
 use super::forms::{input_widget, new_input};
-use super::{RootView, components, tokens::*};
+use super::{components, tokens::*};
 use crate::ipc::{IpcClient, browser::RefreshOutcome};
 use gpui_kit::component::{
     WindowExt as _,
@@ -13,40 +13,33 @@ use gpui_kit::component::{
 use gpui_kit::{Context, Entity, Render, Window, div, prelude::*, px};
 use std::time::Duration;
 
-impl RootView {
-    pub(super) fn open_address_refresh(
-        &mut self,
-        id: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let view = cx.new(|cx| AddressForm {
-            id,
-            url: new_input(window, cx, "", "https://example.com/file"),
-            headers: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, 4)
-                    .placeholder("One Name: value per line")
-            }),
-            message: String::new(),
-            browser: false,
-            busy: false,
-            mismatch: None,
-            resumed: false,
-            closed: false,
-        });
-        window.open_dialog(cx, move |dialog, _, _| {
-            let form = view.clone();
-            dialog
-                .centered()
-                .w(px(FORM_WIDTH))
-                .title("Refresh Download Address")
-                .child(view.clone())
-                .on_close(move |_, _, cx| {
-                    form.update(cx, |form, cx| form.close(cx));
-                })
-        });
-    }
+pub(super) fn open_address_refresh<T: 'static>(id: u32, window: &mut Window, cx: &mut Context<T>) {
+    let view = cx.new(|cx| AddressForm {
+        id,
+        url: new_input(window, cx, "", "https://example.com/file"),
+        headers: cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .placeholder("One Name: value per line")
+        }),
+        message: String::new(),
+        browser: false,
+        busy: false,
+        mismatch: None,
+        resumed: false,
+        closed: false,
+    });
+    window.open_dialog(cx, move |dialog, _, _| {
+        let form = view.clone();
+        dialog
+            .centered()
+            .w(px(FORM_WIDTH))
+            .title("Refresh Download Address")
+            .child(view.clone())
+            .on_close(move |_, _, cx| {
+                form.update(cx, |form, cx| form.close(cx));
+            })
+    });
 }
 
 struct AddressForm {
@@ -138,7 +131,7 @@ impl AddressForm {
                         form.browser = false;
                         "Browser refresh is unavailable or timed out. Try again or paste a URL.".into()
                     }
-                    Err(error) => { form.browser = false; error.to_string() },
+                    Err(error) => { form.browser = false; format!("{error}. Retry or paste a fresh download URL.") },
                 };
                 cx.notify();
             }).is_ok() && waiting {
@@ -210,8 +203,8 @@ mod tests {
     #[gpui_kit::test]
     fn recovery_dialog_validates_input_and_dismisses(cx: &mut gpui_kit::TestAppContext) {
         let (root, cx) = crate::ui::add_root_window(cx);
-        root.update_in(cx, |root, window, cx| {
-            root.open_address_refresh(7, window, cx)
+        root.update_in(cx, |_, window, cx| {
+            super::open_address_refresh(7, window, cx)
         });
         cx.update(|window, cx| window.render_frame(cx));
         assert!(cx.debug_bounds("refresh-url").is_some());

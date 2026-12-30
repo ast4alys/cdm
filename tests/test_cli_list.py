@@ -109,6 +109,8 @@ def main(cdm: str) -> None:
                      for i in range(1, 601)],
                 )
 
+                db.execute("UPDATE downloads SET last_error='Address expired' WHERE id=1")
+
             listed = subprocess.run(
                 [cdm, "cli", "list", "--offset", "500", "--limit", "100"],
                 env=env, capture_output=True, text=True, timeout=15,
@@ -121,7 +123,7 @@ def main(cdm: str) -> None:
                 ident = 100 - index
                 assert row == [str(ident), "DONE" if ident % 2 == 0 else "ERROR",
                                "100%" if ident % 2 == 0 else "0%",
-                               str(ident * 10), f"item-{ident}"], row
+                               str(ident * 10), f"item-{ident}" + ("  (Address expired)" if ident == 1 else "")], row
 
             filtered = subprocess.run(
                 [cdm, "cli", "list", "--status", "DONE", "--offset", "250",

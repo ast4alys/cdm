@@ -188,6 +188,10 @@ int ipc_send_list_page_with_size(IpcConnection sock, uint32_t offset, uint32_t l
 int ipc_send_list_page_with_category_v1(IpcConnection sock, uint32_t offset,
                                          uint32_t limit, IpcDownloadRecord *out,
                                          int max, uint32_t *total_out);
+
+int ipc_send_list_page_with_category_v2(IpcConnection sock, uint32_t offset,
+                                         uint32_t limit, IpcDownloadRecord *out,
+                                         int max, uint32_t *total_out);
 int ipc_send_get_details(IpcConnection sock, uint32_t id, IpcDownloadDetails *out);
 /* v2 adds auth_user and has_password after the legacy details payload. */
 int ipc_send_get_details_v2(IpcConnection sock, uint32_t id, IpcDownloadDetails *out);
