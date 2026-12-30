@@ -92,6 +92,7 @@ typedef enum {
   MSG_BROWSER_CONFIRM_CATEGORY_V1 = 86, // JSON destination and category options
   MSG_ASSIGN_CATEGORY_V1 = 87, // uint32_t category followed by download IDs
   MSG_LIST_PAGE_WITH_CATEGORY_V2 = 88, // v1 category records plus length-prefixed failure details
+  MSG_SET_SPEED_LIMIT_V1 = 89, // uint32 download ID followed by uint64 bytes/sec
 } MsgType;
 
 #define IPC_PROTOCOL_VERSION 23

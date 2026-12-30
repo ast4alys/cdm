@@ -463,6 +463,7 @@ def check_rate_budget(cdm, root, env, origin, output, config, database, only=Non
             with (output / name).open("rb") as file:
                 file.seek(offset)
                 assert file.read() == TAIL_BODY[offset:]
+        assert min(times) >= TAIL_SIZE / (2 * MIB) - 0.025, times
         assert times[1] < max(0.9, times[0] * 2.5), times
 
     if only != "tail-cap":
@@ -519,9 +520,15 @@ def check_http(cdm, root, env, origin, output, database, only=None):
             origin.stolen.clear()
             expected = (REPLACEMENT if name == "oversized-etag.bin" else
                         BODY[:24 * 1024] if name == "slow.bin" else BODY)
-            options = ("--limit", "4096") if name == "slow.bin" else ()
+            options = ("--limit", "1") if name == "slow.bin" else ()
             job = add(cdm, env, origin, output, name, expected=expected,
                       checksum=name != "oversized-etag.bin", options=options)
+            if name == "slow.bin":
+                wait_for(lambda: origin.requests, "limited request did not start")
+                command(cdm, env, "set-speed-limit", str(job), "0")
+                with closing(sqlite3.connect(database)) as db:
+                    assert db.execute("SELECT speed_limit_bps FROM downloads WHERE id=?",
+                                      (job,)).fetchone() == (0,)
             wait_for(lambda: job_state(database, job) == "DONE",
                      f"{name} did not finish", timeout=12)
             assert (output / name).read_bytes() == expected, origin.requests

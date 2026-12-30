@@ -5,6 +5,7 @@
 #define CORE_QUEUE_MANAGER_H
 
 #include "download_record.h"
+#include "../platform/bandwidth.h"
 #include "../platform/file_io.h"
 #include "../platform/ipc_protocol.h"
 
@@ -113,6 +114,8 @@ typedef struct Download {
 
   _Atomic bool finishing; // local processing after transfer; never persisted
   _Atomic bool cancel_requested;
+  BandwidthLimiter bandwidth;
+  _Atomic uint64_t speed_limit;
   _Atomic bool pause_requested;
   _Atomic uint64_t bytes_downloaded;
   _Atomic uint64_t chunk_live_bytes[QM_MAX_CHUNKS];
@@ -260,6 +263,7 @@ bool queue_manager_cancel(uint32_t id);
 void queue_manager_clear_resume_state(uint32_t id);
 
 /** Request pause. Returns true if found. */
+bool queue_manager_set_speed_limit(uint32_t id, uint64_t cap);
 bool queue_manager_pause(uint32_t id);
 
 /** Request resume. Returns true if found. */

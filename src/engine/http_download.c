@@ -73,8 +73,6 @@ typedef struct {
   size_t complete_count, complete_capacity;
   Segment segments[MAX_WORKERS];
   _Atomic bool interrupt_transfer[MAX_WORKERS];
-  uint64_t speed_limit_bps;
-  BandwidthLimiter bandwidth;
   HttpFairJob fair;
   int64_t rate_sample_at, last_split_at;
   uint64_t rate_sample_bytes, sampled_rate, request_latency_ms;
@@ -383,8 +381,9 @@ typedef enum { NO_MORE, WAIT, CLAIMED } Claim;
 
 static uint64_t effective_speed_cap(const DownloadJob *job) {
   uint64_t cap = config_get_max_speed_bytes_per_sec();
-  if (job->speed_limit_bps && (!cap || job->speed_limit_bps < cap))
-    cap = job->speed_limit_bps;
+  uint64_t limit = atomic_load(&job->download->speed_limit);
+  if (limit && (!cap || limit < cap))
+    cap = limit;
   return cap;
 }
 
@@ -800,7 +799,7 @@ static size_t receive_body(char *data, size_t size, size_t count, void *context)
   }
   dm_mutex_unlock(&job->lock);
 
-  if (writable && !bandwidth_acquire_for_job(&job->bandwidth, job->speed_limit_bps,
+  if (writable && !bandwidth_acquire_for_job(&job->download->bandwidth, &job->download->speed_limit,
                        &job->fair.soft_cap_bps, writable,
                        &job->download->cancel_requested, &job->download->pause_requested,
                        &job->interrupt_transfer[worker->index])) {
@@ -1571,11 +1570,9 @@ int http_download_run(Download *download, const RequestContext *request,
   config_get(&job.config);
   origin_key(download->url, job.origin);
   download->http_googleusercontent |= googleusercontent_url(download->url);
-  job.speed_limit_bps = download->request ? download->request->speed_limit_bps : 0;
   for (unsigned i = 0; i < MAX_WORKERS; i++) {
     atomic_init(&job.interrupt_transfer[i], false);
   }
-  atomic_init(&job.bandwidth.next_us, 0);
   int result = 0;
   if (count) {
     job.info.total_size = download->total_size;

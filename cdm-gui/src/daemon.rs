@@ -275,6 +275,10 @@ impl DaemonClient {
     }
 
     /// Fetch the persisted request options for the details dialog.
+    pub fn set_speed_limit(&mut self, id: u32, cap: u64) -> ipc::Result<ipc::IpcResult> {
+        self.retry(|client| client.set_speed_limit(id, cap))
+    }
+
     pub fn details(&mut self, id: u32) -> ipc::Result<Option<ipc::DownloadDetails>> {
         self.retry(|client| client.get_details(id))
     }

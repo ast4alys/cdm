@@ -2451,6 +2451,16 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
       ipc_broadcast_status(0, "QUEUES_CHANGED", 0.0f);
     break;
   }
+  case MSG_SET_SPEED_LIMIT_V1: {
+    uint32_t id;
+    uint64_t cap;
+    if (ipc_read_exact(client_fd, &id, sizeof(id)) ||
+        ipc_read_exact(client_fd, &cap, sizeof(cap)))
+      return;
+    send_command_result(client_fd, queue_manager_set_speed_limit(id, cap) ?
+                        IPC_RESULT_OK : IPC_RESULT_REJECTED);
+    break;
+  }
   case MSG_QUEUE_DELETE:
   case MSG_QUEUE_REORDER: {
     uint32_t id = 0;
@@ -3304,6 +3314,13 @@ static int queue_command(IpcConnection sock, MsgType type, const void *payload,
       ipc_read_exact(sock, &result, sizeof(result)) != 0)
     return -1;
   return result;
+}
+
+int ipc_send_speed_limit(IpcConnection sock, uint32_t id, uint64_t cap) {
+  uint8_t payload[sizeof(id) + sizeof(cap)];
+  memcpy(payload, &id, sizeof(id));
+  memcpy(payload + sizeof(id), &cap, sizeof(cap));
+  return queue_command(sock, MSG_SET_SPEED_LIMIT_V1, payload, sizeof(payload));
 }
 
 int ipc_send_queue_update(IpcConnection sock, const Queue *queue) {

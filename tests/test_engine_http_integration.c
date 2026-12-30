@@ -1,5 +1,7 @@
 #include "../src/core/queue_manager.h"
 #include "../src/engine/engine_runner.h"
+#include "../src/engine/worker_pool.h"
+#include "../src/platform/thread.h"
 #include "../src/persistence/db.h"
 #include "../src/platform/curl_client.h"
 #include "../src/platform/file_io.h"
@@ -662,4 +664,39 @@ Test(engine_http_integration, real_download_resumes_from_partial_file) {
   free(buf);
 
   stop_server();
+}
+
+Test(engine_http_integration, media_asset_obeys_job_cap) {
+  char payload[8192] = {0};
+  start_server(payload, sizeof(payload));
+  snprintf(g_download_path, sizeof(g_download_path), "/tmp/cdm-asset-%ld.bin", (long)getpid());
+  cr_assert_eq(close(creat(g_download_path, 0600)), 0);
+  char url[160];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d/payload.bin", g_server_port);
+  Download job = {.speed_limit = 16384};
+  WorkerAsset asset = {.limiter = &job.bandwidth, .cap = &job.speed_limit};
+  Range range = {.whole_file = true, .unknown_size = true};
+  int64_t start = dm_monotonic_us();
+  cr_assert(worker_pool_fetch_asset(url, range, g_download_path, &job.bytes_downloaded,
+      &job.cancel_requested, &job.pause_requested, NULL, NULL, &asset, 1));
+  cr_assert_geq(dm_monotonic_us() - start, 470000);
+  cr_assert_eq(file_get_size(g_download_path), sizeof(payload));
+}
+
+static int acquire_slow_chunk(void *arg) {
+  Download *job = arg;
+  return bandwidth_acquire_for_job(&job->bandwidth, &job->speed_limit, NULL, 8192,
+                                   &job->cancel_requested, NULL, NULL);
+}
+
+Test(engine_http_integration, cap_edit_releases_waiting_callback, .timeout = 4) {
+  Download job = {.speed_limit = 1};
+  dm_thread_t worker;
+  cr_assert_eq(dm_thread_create(&worker, acquire_slow_chunk, &job), 0);
+  while (!atomic_load(&job.bandwidth.next_us))
+    dm_thread_sleep_ms(1);
+  atomic_store(&job.speed_limit, 0);
+  int completed = 0;
+  cr_assert_eq(dm_thread_join(&worker, &completed), 0);
+  cr_assert_eq(completed, 1);
 }

@@ -15,7 +15,8 @@ static uint64_t acquire_available(BandwidthLimiter *limiter, uint64_t rate,
                                   uint64_t remaining, uint64_t now) {
   if (!rate)
     return remaining;
-  uint64_t floor = now > BURST_US ? now - BURST_US : 0;
+  uint64_t burst = rate < 63 ? (1000000 + rate - 1) / rate : BURST_US;
+  uint64_t floor = now > burst ? now - burst : 0;
   uint64_t previous = atomic_load(&limiter->next_us), grant, next;
   do {
     uint64_t start = previous > floor ? previous : floor;
@@ -42,21 +43,22 @@ static unsigned wait_ms(uint64_t remaining, uint64_t rate) {
   return delay >= MAX_WAIT_MS ? MAX_WAIT_MS : (unsigned)delay + 1;
 }
 
-bool bandwidth_acquire_for_job(BandwidthLimiter *job, uint64_t job_cap,
+bool bandwidth_acquire_for_job(BandwidthLimiter *job, const _Atomic uint64_t *cap,
                                const _Atomic uint64_t *soft_cap, uint64_t bytes,
                                const _Atomic bool *cancel, const _Atomic bool *pause,
                                const _Atomic bool *interrupted) {
-  uint64_t global_cap = config_get_max_speed_bytes_per_sec();
-  uint64_t global_remaining = global_cap ? bytes : 0;
+  uint64_t global_remaining = bytes;
   uint64_t job_remaining = job ? bytes : 0;
   for (;;) {
     if ((cancel && atomic_load(cancel)) || (pause && atomic_load(pause)) ||
         (interrupted && atomic_load(interrupted)))
       return false;
+    uint64_t job_cap = cap ? atomic_load(cap) : 0;
     uint64_t rate = soft_cap ? atomic_load(soft_cap) : 0;
     if (!rate || (job_cap && job_cap < rate))
       rate = job_cap;
-    if (!global_remaining && (!job_remaining || !rate))
+    uint64_t global_cap = config_get_max_speed_bytes_per_sec();
+    if ((!global_remaining || !global_cap) && (!job_remaining || !rate))
       return true;
     uint64_t now = (uint64_t)dm_monotonic_us();
     if (job_remaining && rate) {
@@ -67,9 +69,9 @@ bool bandwidth_acquire_for_job(BandwidthLimiter *job, uint64_t job_cap,
       }
     }
     /* Let other jobs use the global budget while this job waits for its cap. */
-    if (global_remaining) {
+    if (global_remaining && global_cap) {
       global_remaining -= acquire_available(&global_limiter, global_cap, global_remaining, now);
-      if (global_remaining) {
+      if (global_remaining && global_cap) {
         dm_thread_sleep_ms(wait_ms(global_remaining, global_cap));
         continue;
       }
@@ -80,5 +82,5 @@ bool bandwidth_acquire_for_job(BandwidthLimiter *job, uint64_t job_cap,
 
 bool bandwidth_acquire(uint64_t bytes, const _Atomic bool *cancel,
                        const _Atomic bool *pause) {
-  return bandwidth_acquire_for_job(NULL, 0, NULL, bytes, cancel, pause, NULL);
+  return bandwidth_acquire_for_job(NULL, NULL, NULL, bytes, cancel, pause, NULL);
 }

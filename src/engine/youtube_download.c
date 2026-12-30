@@ -177,6 +177,7 @@ typedef struct {
   size_t length, limit;
   YoutubeResponseFile spool;
   Download *download;
+  int64_t last_receive_us;
   uint64_t base_bytes;
 } ResponseBuffer;
 
@@ -190,7 +191,10 @@ static void response_release(ResponseBuffer *response) {
 static int response_progress(void *userdata, curl_off_t total,
     curl_off_t now, curl_off_t upload_total, curl_off_t upload_now) {
   (void)total; (void)now; (void)upload_total; (void)upload_now;
-  Download *d = userdata;
+  ResponseBuffer *buffer = userdata;
+  Download *d = buffer->download;
+  if (d && dm_monotonic_us() - buffer->last_receive_us > 30000000)
+    return 1;
   if (d) {
     dm_mutex_t *mutex = queue_manager_get_mutex();
     dm_mutex_lock(mutex);
@@ -210,6 +214,10 @@ static size_t response_write(char *data, size_t unit, size_t count,
   if (unit && count > SIZE_MAX / unit) return 0;
   size_t amount = unit * count;
   if (buffer->spool.file) {
+    Download *job = buffer->download;
+    if (!bandwidth_acquire_for_job(&job->bandwidth, &job->speed_limit, NULL, amount,
+                                   &job->cancel_requested, &job->pause_requested, NULL)) return 0;
+    buffer->last_receive_us = dm_monotonic_us();
     if (!youtube_response_append(&buffer->spool, data, amount)) return 0;
     buffer->length = buffer->spool.length;
     if (buffer->download)
@@ -267,10 +275,10 @@ static bool https_get_or_post(const char *url, const void *body,
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, download ? 0L : 30L);
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
-  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, download ? 0L : 30L);
   curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
   curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, response_progress);
-  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, download);
+  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &received);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, response_write);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &received);
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -283,6 +291,7 @@ static bool https_get_or_post(const char *url, const void *body,
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
   }
+  received.last_receive_us = dm_monotonic_us();
   CURLcode code = curl_easy_perform(curl);
   long http_status = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);

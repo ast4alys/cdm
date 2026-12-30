@@ -92,6 +92,87 @@ impl BrowserConfirmState {
 // ---------------------------------------------------------------------------
 
 impl RootView {
+    pub(super) fn open_speed_limit(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(details) = self
+            .daemon
+            .as_mut()
+            .and_then(|daemon| daemon.details(id).ok().flatten())
+        else {
+            window.push_notification(Notification::error("Could not load the speed limit."), cx);
+            return;
+        };
+        self.show_speed_limit(id, details.speed_limit_bps, window, cx);
+    }
+
+    fn show_speed_limit(&self, id: u32, cap: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let input = new_input(window, cx, &cap.to_string(), "0");
+        let root = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let root = root.clone();
+            let value = input.clone();
+            dialog
+                .centered()
+                .w(px(360.))
+                .px(px(FORM_INSET))
+                .py(px(INSET))
+                .title("Set speed limit")
+                .child(
+                    v_flex()
+                        .gap(px(GAP))
+                        .child("Bytes per second (0 for unlimited)")
+                        .child(input_widget("speed-limit-input", &input)),
+                )
+                .footer(forms::download_footer(
+                    components::button("speed-limit-cancel")
+                        .ghost()
+                        .caption("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    components::button("speed-limit-save")
+                        .primary()
+                        .caption("Save")
+                        .on_click(move |_, window, cx| {
+                            let Some(cap) = value
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|cap| *cap <= i64::MAX as u64)
+                            else {
+                                window.push_notification(
+                                    Notification::error(
+                                        "Enter a whole number from 0 to 9223372036854775807.",
+                                    ),
+                                    cx,
+                                );
+                                return;
+                            };
+                            let saved = root
+                                .update(cx, |view, _| {
+                                    view.daemon
+                                        .as_mut()
+                                        .and_then(|daemon| daemon.set_speed_limit(id, cap).ok())
+                                        .is_some_and(|result| result.is_ok())
+                                })
+                                .unwrap_or(false);
+                            if saved {
+                                window.close_dialog(cx);
+                            } else {
+                                window.push_notification(
+                                    Notification::error("Could not save the speed limit."),
+                                    cx,
+                                );
+                            }
+                        }),
+                ))
+        });
+    }
+
     pub(super) fn open_add_download_from_url(
         &mut self,
         url: &str,
@@ -1474,6 +1555,19 @@ mod tests {
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not rendered"));
         cx.simulate_click(bounds.center(), Modifiers::none());
+    }
+
+    #[gpui_kit::test]
+    fn escape_dismisses_speed_limit_editor(cx: &mut TestAppContext) {
+        let (root, cx) = crate::ui::add_root_window(cx);
+        root.update_in(cx, |view, window, cx| {
+            view.show_speed_limit(2, 4096, window, cx)
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("speed-limit-input").is_some());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(cx.debug_bounds("speed-limit-input").is_none());
     }
 
     #[gpui_kit::test]

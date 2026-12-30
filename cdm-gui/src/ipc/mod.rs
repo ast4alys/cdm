@@ -169,6 +169,7 @@ pub enum MsgType {
     BrowserConfirmCategoryV1 = 86,
     AssignCategoryV1 = 87,
     ListPageWithCategoryV2 = 88,
+    SetSpeedLimitV1 = 89,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -249,6 +250,7 @@ impl TryFrom<u32> for MsgType {
             86 => BrowserConfirmCategoryV1,
             87 => AssignCategoryV1,
             88 => ListPageWithCategoryV2,
+            89 => SetSpeedLimitV1,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }
@@ -1682,6 +1684,12 @@ impl IpcClient {
     }
 
     /// Send an id-only command and read its one-byte `IpcResult`.
+    pub fn set_speed_limit(&mut self, id: u32, cap: u64) -> Result<IpcResult> {
+        let mut payload = id.to_ne_bytes().to_vec();
+        payload.extend_from_slice(&cap.to_ne_bytes());
+        self.command(&frame(MsgType::SetSpeedLimitV1, payload)?)
+    }
+
     fn command(&mut self, frame: &[u8]) -> Result<IpcResult> {
         self.send(frame)?;
         IpcResult::try_from(u32::from(read_u8(&mut self.stream)?))

@@ -18,8 +18,8 @@ typedef struct {
 
 /* Pace useful bytes against the current global cap and optional job cap.
  * The job limiter is shared by all its workers and starts zero-initialized.
- * An optional soft cap can change or become unlimited while a worker waits. */
-bool bandwidth_acquire_for_job(BandwidthLimiter *job, uint64_t job_cap,
+ * Both job and fairness caps are reloaded while waiting. Zero is unlimited. */
+bool bandwidth_acquire_for_job(BandwidthLimiter *job, const _Atomic uint64_t *cap,
                                const _Atomic uint64_t *soft_cap, uint64_t bytes,
                                const _Atomic bool *cancel, const _Atomic bool *pause,
                                const _Atomic bool *interrupted);

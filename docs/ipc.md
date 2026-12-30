@@ -93,6 +93,7 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 | 86 | `MSG_BROWSER_CONFIRM_CATEGORY_V1` | JSON with `offer_id`, `dest_path`, `media`, `auto_filename`, `auto_directory`, optional `category_id`, and the type 81 `selection` when `media` is true → `IpcAddResponse`. |
 | 87 | `MSG_ASSIGN_CATEGORY_V1` | Native `uint32_t category_id` followed by one or more native `uint32_t download_id` values → `uint8_t IpcResult`. Assigns the entire set in one transaction. |
 | 88 | `MSG_LIST_PAGE_WITH_CATEGORY_V2` | Type 55's request and reply with a length-prefixed failure reason following each row's category ID. |
+| 89 | `MSG_SET_SPEED_LIMIT_V1` | Native-endian download ID (uint32) and bytes per second (uint64). Zero clears the job cap. Returns a one-byte command result after persistence. |
 
 ### Update messages (v19)
 

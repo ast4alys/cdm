@@ -229,7 +229,21 @@ typedef struct {
   bool range_rejected, output_error, disk_full;
   bool range_header_seen, range_header_valid;
   long response_status;
+  int64_t last_asset_receive_us;
+  int64_t asset_timeout_us;
 } WorkerContext;
+
+/* The write callback can spend longer than the network timeout pacing a
+ * single curl buffer. Start the idle clock again when it returns to curl. */
+static int asset_progress(void *arg, curl_off_t total, curl_off_t received,
+                          curl_off_t upload_total, curl_off_t uploaded) {
+  (void)total;
+  (void)received;
+  (void)upload_total;
+  (void)uploaded;
+  WorkerContext *ctx = arg;
+  return dm_monotonic_us() - ctx->last_asset_receive_us > ctx->asset_timeout_us;
+}
 
 static bool strict_range(const WorkerContext *ctx) {
   return !ctx->range.whole_file &&
@@ -364,9 +378,13 @@ static size_t worker_write_callback(void *data, size_t size, size_t nmemb,
       (ctx->asset && ctx->range.whole_file && ctx->response_status != 200))
     return 0;
 
-  if (!bandwidth_acquire((uint64_t)total, ctx->cancel_flag, ctx->pause_flag))
+  if (!bandwidth_acquire_for_job(ctx->asset ? ctx->asset->limiter : NULL,
+                                 ctx->asset ? ctx->asset->cap : NULL, NULL,
+                                 total, ctx->cancel_flag, ctx->pause_flag, NULL))
     return 0;
 
+  if (ctx->asset)
+    ctx->last_asset_receive_us = dm_monotonic_us();
   uint64_t start = ctx->range.start + ctx->range.resume_offset;
   if (done > (uint64_t)INT64_MAX - start)
     return 0;
@@ -538,6 +556,14 @@ static void run_one_segment(WorkerContext *ctx) {
     return;
   }
 
+  if (ctx->asset) {
+    ctx->asset_timeout_us = (int64_t)config.transfer_timeout_sec * 1000000;
+    ctx->last_asset_receive_us = dm_monotonic_us();
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, asset_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, ctx);
+  }
   CURLcode res = curl_perform_interruptible(curl, ctx->cancel_flag,
                                             ctx->pause_flag);
 
@@ -803,12 +829,12 @@ bool worker_pool_fetch_asset(const char *url, Range range, const char *dest_path
 #endif
                              _Atomic uint64_t *downloaded, _Atomic bool *cancel,
                              _Atomic bool *pause, _Atomic uint64_t *progress,
-                             uint64_t speed_limit, const RequestContext *request,
+                             const RequestContext *request,
                              WorkerAsset *asset, uint32_t download_id) {
   return run_pool(url, &range, 1, dest_path,
 #ifdef _WIN32
                   identity,
 #endif
-                  downloaded, cancel, pause, &progress, speed_limit, request,
+                  downloaded, cancel, pause, &progress, 0, request,
                   NULL, download_id, asset).all_succeeded;
 }

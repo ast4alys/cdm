@@ -166,6 +166,7 @@ int ipc_send_remove_download(IpcConnection sock, uint32_t id, bool delete_file,
  * Queue records use the native ABI, consistent with existing raw IPC structs. */
 int ipc_send_queue_list(IpcConnection sock, Queue *out, int max);
 int ipc_send_queue_create(IpcConnection sock, const Queue *queue, uint32_t *out_id);
+int ipc_send_speed_limit(IpcConnection sock, uint32_t id, uint64_t cap);
 int ipc_send_queue_update(IpcConnection sock, const Queue *queue);
 int ipc_send_queue_delete(IpcConnection sock, uint32_t id);
 int ipc_send_queue_reorder(IpcConnection sock, uint32_t id, int priority);

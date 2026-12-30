@@ -65,6 +65,8 @@ bool ipc_request_header_valid(const MsgHeader *header) {
     return header->length == sizeof(uint32_t);
   case MSG_QUEUE_DELETE:
     return header->length == sizeof(uint32_t);
+  case MSG_SET_SPEED_LIMIT_V1:
+    return header->length == sizeof(uint32_t) + sizeof(uint64_t);
   case MSG_QUEUE_REORDER:
     return header->length == sizeof(uint32_t) + sizeof(int32_t);
   case MSG_LIST_PAGE:

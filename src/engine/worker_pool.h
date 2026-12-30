@@ -8,6 +8,7 @@
 #ifdef _WIN32
 #include "../platform/file_io.h"
 #endif
+#include "../platform/bandwidth.h"
 #include "segmenter.h"               // for Range, MAX_WORKERS
 
 #include <stdatomic.h>
@@ -111,6 +112,8 @@ worker_pool_run(const char *url, const Range *ranges, int n_workers,
 
 /* State for one direct media asset GET, including optional cache revalidation. */
 typedef struct {
+  BandwidthLimiter *limiter;
+  const _Atomic uint64_t *cap;
   const char *if_none_match;
   const char *if_modified_since;
   bool http1;
@@ -125,7 +128,7 @@ bool worker_pool_fetch_asset(const char *url, Range range, const char *dest_path
 #endif
                              _Atomic uint64_t *downloaded, _Atomic bool *cancel,
                              _Atomic bool *pause, _Atomic uint64_t *progress,
-                             uint64_t speed_limit, const RequestContext *request,
+                             const RequestContext *request,
                              WorkerAsset *asset, uint32_t download_id);
 
 #ifdef __cplusplus

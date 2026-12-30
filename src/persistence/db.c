@@ -998,6 +998,22 @@ int queue_reorder(uint32_t id, int new_priority) {
   return step == SQLITE_DONE && changed == 1 ? 0 : -1;
 }
 
+int db_set_speed_limit(uint32_t id, uint64_t cap) {
+  if (!db_ready() || !id)
+    return -1;
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(g_db,
+          "UPDATE downloads SET speed_limit_bps=? WHERE id=?", -1,
+          &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, (sqlite3_int64)cap);
+  sqlite3_bind_int64(stmt, 2, (sqlite3_int64)id);
+  int step = sqlite3_step(stmt);
+  int changed = sqlite3_changes(g_db);
+  sqlite3_finalize(stmt);
+  return step == SQLITE_DONE && changed == 1 ? 0 : -1;
+}
+
 int db_set_schedule_paused(uint32_t id, bool paused) {
   if (!db_ready() || !id)
     return -1;
@@ -2136,6 +2152,8 @@ int db_restore_queue(void) {
             sizeof(options.extra_headers) - 1);
     strncpy(options.expected_sha256, sha256 ? sha256 : "",
             sizeof(options.expected_sha256) - 1);
+    atomic_init(&d->speed_limit, speed_limit);
+    atomic_init(&d->bandwidth.next_us, 0);
     options.speed_limit_bps = speed_limit;
     strncpy(options.auth_user, auth_user ? auth_user : "",
             sizeof(options.auth_user) - 1);

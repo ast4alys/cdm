@@ -1969,6 +1969,7 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.help.header"));
     puts(tr("cli.help.batch"));
     puts(tr("cli.help.pause"));
+    puts("  set-speed-limit <id> <bytes/sec>   Change speed limit (0 for unlimited)");
     puts(tr("cli.help.resume"));
     puts("  refresh ID URL [--header HEADER] [--force]  Replace address and resume");
     puts(tr("cli.help.cancel"));
@@ -2056,6 +2057,14 @@ int run_cli(int argc, char **argv) {
     ret = submit_add(sock, daemon_version, url, dest_dir,
                      has_opts ? &opts : NULL);
 
+  } else if (strcmp(cmd, "set-speed-limit") == 0) {
+    uint32_t id;
+    uint64_t cap;
+    if (argc != 4 || !parse_id(argv[2], &id) || !parse_u64(argv[3], &cap) ||
+        cap > INT64_MAX || ipc_send_speed_limit(sock, id, cap) != 0) {
+      fprintf(stderr, "Could not set speed limit. Usage: set-speed-limit ID BYTES_PER_SECOND\n");
+      ret = 1;
+    }
   } else if (strcmp(cmd, "pause") == 0 && argc >= 3) {
     uint32_t id = 0;
     if (!parse_id(argv[2], &id)) {

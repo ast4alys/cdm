@@ -102,6 +102,19 @@ pub(super) fn build_row_menu(
     }
 
     menu = menu.accessibility_label(format!("Actions for {}", row.filename()));
+    if matches!(
+        row.status,
+        crate::model::Status::Active | crate::model::Status::Queued
+    ) {
+        let root = view.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Set speed limit…")
+                .disabled(pending)
+                .on_click(move |_, window, cx| {
+                    let _ = root.update(cx, |this, cx| this.open_speed_limit(row_id, window, cx));
+                }),
+        );
+    }
     for item in row_commands(&row) {
         if item.separator_before {
             menu = menu.separator();

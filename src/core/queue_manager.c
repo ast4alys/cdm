@@ -332,6 +332,8 @@ static uint32_t add_download(const char *url, const char *dest_path,
   }
 
   d->status = DOWNLOAD_QUEUED;
+  atomic_init(&d->speed_limit, opts ? opts->speed_limit_bps : 0);
+  atomic_init(&d->bandwidth.next_us, 0);
   d->priority = 0;
   d->queue_id = opts && opts->queue_id ? opts->queue_id : 1;
   d->created_at = time(NULL);
@@ -918,6 +920,21 @@ void queue_manager_clear_resume_state(uint32_t id) {
     break;
   }
   dm_mutex_unlock(&g_mutex);
+}
+
+bool queue_manager_set_speed_limit(uint32_t id, uint64_t cap) {
+  ensure_mutex();
+  bool updated = false;
+  dm_mutex_lock(&g_mutex);
+  for (Download *d = g_head; d; d = d->next) {
+    if (d->id == id && cap <= INT64_MAX && db_set_speed_limit(id, cap) == 0) {
+      atomic_store(&d->speed_limit, cap);
+      updated = true;
+      break;
+    }
+  }
+  dm_mutex_unlock(&g_mutex);
+  return updated;
 }
 
 bool queue_manager_pause(uint32_t id) {

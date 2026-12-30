@@ -1095,7 +1095,6 @@ typedef struct {
   HlsSaved *saved;
   HlsEstimate *estimate;
   size_t count, parallel;
-  uint64_t worker_speed_limit;
 
   dm_mutex_t mutex;
   size_t next, pending;
@@ -1115,7 +1114,6 @@ typedef struct {
   FileIdentity identity;
 #endif
   HlsSaved saved;
-  uint64_t speed_limit;
   HlsEstimate *estimate;
   double duration;
   uint64_t observed_bytes;
@@ -1131,9 +1129,6 @@ static size_t body_write(char *data, size_t size, size_t count, void *arg) {
     return 0;
   size_t bytes = size * count;
   if (stopped(body->download) || bytes > body->limit - body->size)
-    return 0;
-  if (!bandwidth_acquire(bytes, &body->download->cancel_requested,
-                         &body->download->pause_requested))
     return 0;
   memcpy(body->data + body->size, data, bytes);
   body->size += bytes;
@@ -1184,6 +1179,9 @@ static bool fetch_body(Download *d, const RequestContext *ctx, const char *url,
   if (ctx->stream_origin) {
     CurlStreamBudget budget = curl_stream_budget(ctx->stream_origin, &d->cancel_requested);
     if (!curl_stream_get(&budget, url, 0, 0, body->data, body->limit, &body->size) || stopped(d))
+      return false;
+    if (!bandwidth_acquire_for_job(&d->bandwidth, &d->speed_limit, NULL, body->size,
+                                   &d->cancel_requested, &d->pause_requested, NULL))
       return false;
     if (effective)
       strcpy(effective, url);
@@ -1245,7 +1243,8 @@ static bool fetch_body(Download *d, const RequestContext *ctx, const char *url,
   }
   curl_slist_free_all(headers);
   curl_easy_cleanup(curl);
-  return ok;
+  return ok && bandwidth_acquire_for_job(&d->bandwidth, &d->speed_limit, NULL, body->size,
+                                         &d->cancel_requested, &d->pause_requested, NULL);
 }
 
 static const char *manifest_http_error(long status) {
@@ -1638,7 +1637,7 @@ static bool transfer_segment(HlsJob *job, WorkerAsset *asset,
       &job->identity,
 #endif
       &job->download->bytes_downloaded, &job->download->cancel_requested,
-      &job->download->pause_requested, progress, job->speed_limit, job->context,
+      &job->download->pause_requested, progress, job->context,
       asset, job->download->id);
 }
 
@@ -1674,7 +1673,8 @@ static int download_segment(HlsJob *job) {
                      NULL) &&
           body.size == 16 && digest_bytes(key, sizeof(key), key_digest);
     }
-    WorkerAsset asset = {.http1 = http1};
+    WorkerAsset asset = {.http1 = http1, .limiter = &job->download->bandwidth,
+                         .cap = &job->download->speed_limit};
     size_t tag_length = strlen(old.etag);
     bool strong_tag = tag_length >= 2 && old.etag[0] == '"' &&
                       strchr(old.etag + 1, '"') == old.etag + tag_length - 1;
@@ -1877,8 +1877,7 @@ static int segment_queue_worker(void *arg) {
                   .context = queue->context,
                   .config = *queue->config,
                   .saved = queue->saved[index],
-                  .estimate = queue->estimate,
-                  .speed_limit = queue->worker_speed_limit};
+                  .estimate = queue->estimate};
     dm_mutex_unlock(&queue->mutex);
 
     const HlsPlaylist *playlist = queue->playlist;
@@ -2393,16 +2392,13 @@ static int run_asset_playlist(Download *d, const char *destination,
   }
   DownloadManagerConfig config;
   config_get(&config);
-  uint64_t limit = r ? r->speed_limit_bps : 0;
   size_t parallel = (size_t)config.max_connections_per_download;
   if (parallel < 1)
     parallel = 1;
   if (parallel > MAX_WORKERS)
     parallel = MAX_WORKERS;
-  if (limit && parallel > count)
+  if (parallel > count)
     parallel = count;
-  if (limit && limit < parallel)
-    parallel = (size_t)limit;
   HlsSegmentQueue queue = {.download = d,
                            .playlist = &playlist,
                            .context = &context,
@@ -2416,8 +2412,7 @@ static int run_asset_playlist(Download *d, const char *destination,
                            .saved = saved,
                            .estimate = estimate_hls ? &estimate : NULL,
                            .count = count,
-                           .parallel = parallel,
-                           .worker_speed_limit = limit / parallel};
+                           .parallel = parallel};
   load_state(&queue);
   bool all_ok = download_segments(&queue);
   char concat[HLS_PATH_MAX];
