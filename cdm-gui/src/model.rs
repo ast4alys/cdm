@@ -22,6 +22,7 @@
 
 pub(crate) mod bandwidth;
 pub(crate) mod batch;
+pub(crate) mod clipboard;
 pub(crate) mod telemetry;
 use bandwidth::{BandwidthLimit, SpeedLimitError};
 
@@ -771,7 +772,9 @@ impl UpdateStatus {
         if self.latest_version.is_empty() {
             return "No update information yet.".to_string();
         }
-        if self.available {
+        if self.ready_to_install() {
+            format!("cdm {} is ready to install.", self.latest_version)
+        } else if self.available {
             format!(
                 "cdm {} is available (you have {}).",
                 self.latest_version, self.current_version
@@ -779,6 +782,10 @@ impl UpdateStatus {
         } else {
             format!("cdm {} is up to date.", self.current_version)
         }
+    }
+
+    pub fn ready_to_install(&self) -> bool {
+        self.available && self.can_apply && self.phase == "downloaded"
     }
 }
 

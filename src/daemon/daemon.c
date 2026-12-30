@@ -57,6 +57,12 @@ static void broadcast_update(const CdmUpdateResult *result, const char *json) {
   if (json)
     ipc_broadcast_update_available(json);
   char title[128];
+  if (strcmp(result->phase, "downloaded") == 0) {
+    snprintf(title, sizeof(title), "cdm %s is ready to install",
+             result->latest_version);
+    dm_notify_send(title, "Open cdm to install the verified update.", DM_NOTIFY_INFO);
+    return;
+  }
   snprintf(title, sizeof(title), "cdm %s is available", result->latest_version);
   char body[512];
   if (result->managed)
@@ -85,12 +91,13 @@ static int update_periodic_thread(void *arg) {
       DownloadManagerConfig config;
       config_get(&config);
       CdmUpdateResult result;
-      if (cdm_update_check_run(&config, CDM_VERSION, false, &result)) {
+      if (!cdm_update_periodic_run(&config, CDM_VERSION, &result) &&
+          result.error[0])
+        LOG_DEBUG("Scheduled update failed: %s", result.error);
+      if (result.available && result.notify) {
         char *json = cdm_update_result_json(&result);
         broadcast_update(&result, json);
         cdm_update_result_json_free(json);
-      } else if (result.error[0]) {
-        LOG_DEBUG("Update check failed: %s", result.error);
       }
     }
     for (int i = 0; i < 150 && !atomic_load(&g_update_stop); i++)

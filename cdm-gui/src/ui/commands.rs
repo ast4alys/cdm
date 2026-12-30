@@ -283,6 +283,7 @@ impl RootView {
                 Ok((version, settings)) => {
                     self.config_version = version;
                     self.settings = settings;
+                    self.watch_clipboard(self.settings.clipboard_monitor, cx);
                     self.settings_original = Some(self.settings.clone());
                     self.apply_theme(cx);
                     self.model.default_folder = self.settings.default_directory.clone();

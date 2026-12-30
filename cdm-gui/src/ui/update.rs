@@ -36,6 +36,8 @@ pub(super) fn update_banner(
 
     let heading = if status.latest_version.is_empty() {
         "Update failed".to_string()
+    } else if status.ready_to_install() {
+        format!("cdm {} is ready to install", status.latest_version)
     } else {
         format!(
             "Update available · {} → {}",

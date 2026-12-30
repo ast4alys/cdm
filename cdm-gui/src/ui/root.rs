@@ -11,7 +11,9 @@ use crate::model::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, StyledExt as _, TITLE_BAR_HEIGHT, TitleBar, VirtualListScrollHandle,
-    WindowExt as _, h_flex,
+    WindowExt as _,
+    button::ButtonVariants as _,
+    h_flex,
     input::{InputEvent, InputState},
     notification::Notification,
 };
@@ -57,6 +59,8 @@ pub struct RootView {
     pub(super) settings_original: Option<crate::config::UiSettings>,
     pub(crate) settings_message: Option<String>,
     pub(super) settings_saved: Option<gpui_kit::Task<()>>,
+    clipboard_watch: Option<gpui_kit::Task<()>>,
+    clipboard_offer: Option<String>,
     /// Last OS appearance seen by the window observer. `ui.theme = system`
     /// resolves against this value.
     pub(crate) system_is_dark: bool,
@@ -146,6 +150,8 @@ impl RootView {
             settings_original: None,
             settings_message: None,
             settings_saved: None,
+            clipboard_watch: None,
+            clipboard_offer: None,
             system_is_dark,
             browser_confirm: None,
             list_focus: cx.focus_handle(),
@@ -175,6 +181,7 @@ impl RootView {
         })
         .detach();
         if view.live {
+            view.watch_clipboard(view.settings.clipboard_monitor, cx);
             view.refresh_update_status();
             view.refresh_storage(cx);
             view.start_sync(cx);
@@ -701,8 +708,80 @@ impl RootView {
     /// Adopt a daemon update status object.
     pub(crate) fn adopt_update_status(&mut self, value: &serde_json::Value) {
         if let Some(status) = crate::model::UpdateStatus::from_json(value) {
+            if status.ready_to_install()
+                && self.model.update.as_ref().is_some_and(|previous| {
+                    previous.latest_version == status.latest_version && !previous.ready_to_install()
+                })
+            {
+                self.update_banner_dismissed = None;
+            }
             self.model.update = Some(status);
         }
+    }
+
+    pub(super) fn watch_clipboard(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !enabled {
+            self.clipboard_watch = None;
+            if self.clipboard_offer.take().is_some() {
+                cx.notify();
+            }
+        } else if self.clipboard_watch.is_none() {
+            let mut urls = crate::model::clipboard::ClipboardUrls::default();
+            let baseline = cx.read_from_clipboard().and_then(|item| item.text());
+            urls.observe(baseline.as_deref());
+            self.clipboard_watch = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let result = view.update(cx, |view, cx| {
+                        let text = cx.read_from_clipboard().and_then(|item| item.text());
+                        if let Some(url) = urls.observe(text.as_deref()) {
+                            view.clipboard_offer = Some(url);
+                            cx.notify();
+                        }
+                    });
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn clipboard_prompt(&self, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        self.clipboard_offer.as_ref()?;
+        Some(
+            h_flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(Text::Body.style(div()).child("URL copied to clipboard"))
+                .child(
+                    div().debug_selector(|| "clipboard-review".into()).child(
+                        super::components::button("clipboard-review")
+                            .label("Review…")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if !window.has_active_dialog(cx)
+                                    && let Some(url) = view.clipboard_offer.clone()
+                                {
+                                    view.open_add_download_from_url(&url, window, cx);
+                                }
+                            })),
+                    ),
+                )
+                .child(
+                    super::components::button("clipboard-dismiss")
+                        .ghost()
+                        .label("Dismiss")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.clipboard_offer = None;
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     /// Query the daemon's current update status (no network request).
@@ -921,6 +1000,7 @@ impl RootView {
         if let Ok(response) = daemon.config_get()
             && let Ok((version, settings)) = crate::config::parse_config_response(&response)
         {
+            self.watch_clipboard(settings.clipboard_monitor, cx);
             self.settings = settings;
             self.config_version = version;
         }
@@ -1017,16 +1097,16 @@ impl RootView {
                 DaemonEvent::ConfigChanged(value) => {
                     // Do not clobber fields the user is editing; a save from
                     // this dialog will then hit the daemon's version check.
-                    if !self.settings_open
-                        && let Ok((version, settings)) =
-                            crate::config::parse_config_response(&value)
-                    {
-                        let saved_theme = self.settings.theme.clone();
-                        self.settings = settings;
-                        self.config_version = version;
-                        self.model.default_folder = self.settings.default_directory.clone();
-                        if self.settings.theme != saved_theme {
-                            self.apply_theme(cx);
+                    if let Ok((version, settings)) = crate::config::parse_config_response(&value) {
+                        self.watch_clipboard(settings.clipboard_monitor, cx);
+                        if !self.settings_open {
+                            let saved_theme = self.settings.theme.clone();
+                            self.settings = settings;
+                            self.config_version = version;
+                            self.model.default_folder = self.settings.default_directory.clone();
+                            if self.settings.theme != saved_theme {
+                                self.apply_theme(cx);
+                            }
                         }
                     }
                     self.refresh_categories();
@@ -1282,6 +1362,41 @@ impl RootView {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
+
+    #[gpui_kit::test]
+    fn clipboard_review_prefills_add_without_opening_it_automatically(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        let executor = cx.executor();
+        cx.write_to_clipboard(ClipboardItem::new_string("https://example.test/old".into()));
+        view.update(cx, |view, cx| view.watch_clipboard(true, cx));
+        cx.run_until_parked();
+        executor.advance_clock(Duration::from_secs(1));
+        assert!(view.read_with(cx, |view, _| view.clipboard_offer.is_none()));
+
+        let url = "https://example.test/download.zip";
+        cx.write_to_clipboard(ClipboardItem::new_string(url.into()));
+        executor.advance_clock(Duration::from_secs(1));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.update(|window, cx| window.click("clipboard-review", cx));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.dialogs.add.url.clone()),
+            url
+        );
+
+        view.update(cx, |view, cx| view.watch_clipboard(false, cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("https://example.test/new".into()));
+        executor.advance_clock(Duration::from_secs(1));
+        assert!(view.read_with(cx, |view, _| view.clipboard_offer.is_none()));
+    }
+}
+
 /// A command "applies" when the daemon accepted it, or when there is no daemon
 /// and the optimistic preview should stand in for it.
 pub(super) fn command_applies(result: Option<crate::ipc::Result<crate::ipc::IpcResult>>) -> bool {
@@ -1441,6 +1556,7 @@ impl Render for RootView {
                                     self.update_banner_dismissed.as_deref(),
                                     cx,
                                 ))
+                                .children(self.clipboard_prompt(cx))
                                 .child(table::download_list(
                                     &self.model,
                                     &self.list_focus,

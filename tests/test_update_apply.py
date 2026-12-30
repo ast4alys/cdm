@@ -142,6 +142,42 @@ def current_version(prefix: Path) -> str:
     return Path(target).name
 
 
+def check_periodic_modes(cdm, env, root, prefix, config, port, feed) -> None:
+    socket_path = Path(env["XDG_RUNTIME_DIR"]) / "cdm.sock"
+    for mode in ("notify", "download", "auto"):
+        state_home = root / f"periodic-{mode}"
+        write_config(config, port, mode)
+        before = feed.asset_requests
+        daemon = subprocess.Popen(
+            [cdm, "daemon"],
+            env=dict(env, XDG_STATE_HOME=str(state_home), CDM_FOREGROUND="1"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for_socket(socket_path, daemon)
+            stage = mode != "notify"
+            status = wait_for_status(
+                socket_path,
+                lambda value: value["available"] and (not stage or value["phase"] == "downloaded"),
+            )
+            assert status["mode"] == mode, status
+            assert status["can_apply"], status
+            assert status["phase"] == ("downloaded" if stage else ""), status
+            assert daemon.poll() is None
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=15)
+        assert feed.asset_requests == before + int(stage), mode
+        staged = state_home / "cdm" / "updates" / feed.version / "cdm.tar.gz"
+        if stage:
+            assert staged.read_bytes() == feed.asset
+        else:
+            assert not staged.exists()
+        assert current_version(prefix) == "0.3.1", mode
+
+
 def main(cdm: str) -> None:
     with tempfile.TemporaryDirectory(prefix="cdm-update-apply-") as temporary:
         root = Path(temporary)
@@ -171,8 +207,10 @@ def main(cdm: str) -> None:
         server = make_server(feed)
         port = server.server_address[1]
         config = root / ".config/cdm/config.toml"
-        write_config(config, port)
         try:
+            check_periodic_modes(cdm, env, root, prefix, config, port, feed)
+            feed.asset_requests = 0
+            write_config(config, port)
             checked = run(cdm, env, "update", "check", "--force")
             assert checked.returncode == 0, checked
             assert feed.version in checked.stdout, checked.stdout

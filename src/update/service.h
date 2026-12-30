@@ -70,6 +70,12 @@ bool cdm_update_check_run(const DownloadManagerConfig *config,
                           const char *current_version, bool force,
                           CdmUpdateResult *result);
 
+/** Run a scheduled check and stage an eligible asset in download or auto mode.
+ * Auto requires confirmation to restart, so it also stops at staging. */
+bool cdm_update_periodic_run(const DownloadManagerConfig *config,
+                             const char *current_version,
+                             CdmUpdateResult *result);
+
 typedef struct {
   const char *root;
   unsigned long wait_pid;

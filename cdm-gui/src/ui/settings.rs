@@ -114,6 +114,7 @@ impl RootView {
                 match daemon.config_get() {
                     Ok(response) => match crate::config::parse_config_response(&response) {
                         Ok((version, settings)) => {
+                            self.watch_clipboard(settings.clipboard_monitor, cx);
                             self.settings = settings;
                             self.config_version = version;
                         }
@@ -1180,7 +1181,22 @@ impl Render for SettingsDialog {
         let updates = section(SettingsSection::Updates)
             .child(row(
                 "Update mode",
-                self.update_mode.clone().into_any_element(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(self.update_mode.clone())
+                    .when(settings.update_mode == "auto", |control| {
+                        control.child(Text::Help.style(div()).child(
+                            "Downloads and verifies eligible updates. Installing requires confirmation because cdm must restart.",
+                        ))
+                    })
+                    .child(
+                        Text::Help.style(div()).child(
+                            "Package-managed installs show upgrade instructions. Source and unknown installs use manual checks.",
+                        ),
+                    )
+                    .into_any_element(),
             ))
             .child(row(
                 "Release channel",
@@ -1481,8 +1497,8 @@ fn proxy_mode_label(mode: u8) -> &'static str {
 
 fn update_mode_label(mode: &str) -> &'static str {
     match mode {
-        "download" => "Download in background",
-        "auto" => "Install automatically",
+        "download" => "Download and notify",
+        "auto" => "Auto · Confirm before installing",
         "off" => "Off",
         _ => "Notify only",
     }
@@ -1958,8 +1974,8 @@ mod tests {
         assert!(popup.size.width >= trigger.size.width);
         for label in [
             "Notify only",
-            "Download in background",
-            "Install automatically",
+            "Download and notify",
+            "Auto · Confirm before installing",
             "Off",
         ] {
             let row = cx.debug_bounds(label).expect(label);
@@ -1972,7 +1988,7 @@ mod tests {
 
         cx.update(|window, cx| window.press("space", cx));
         draw(cx);
-        let row = cx.debug_bounds("Download in background").unwrap();
+        let row = cx.debug_bounds("Download and notify").unwrap();
         cx.simulate_click(row.center(), Modifiers::none());
         draw(cx);
         assert_eq!(

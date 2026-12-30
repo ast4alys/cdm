@@ -159,6 +159,12 @@ static bool state_matches_feed(const DownloadManagerConfig *config,
           strcmp(fallback, state->feed_url) == 0);
 }
 
+static bool asset_is_staged(const CdmUpdateState *state) {
+  return state->downloaded_path[0] &&
+         strcmp(state->downloaded_version, state->latest_version) == 0 &&
+         file_path_exists(state->downloaded_path);
+}
+
 static void fill_from_state(const DownloadManagerConfig *config,
                             const char *current_version,
                             const CdmUpdateState *state,
@@ -213,6 +219,9 @@ static void fill_from_state(const DownloadManagerConfig *config,
     result->can_apply = cdm_update_install_root(root, sizeof(root));
   }
 #endif
+  if (result->available && format &&
+      strcmp(format, state->latest_asset_format) == 0 && asset_is_staged(state))
+    copy_text(result->phase, sizeof(result->phase), "downloaded");
 }
 
 void cdm_update_status_snapshot(const DownloadManagerConfig *config,
@@ -406,16 +415,24 @@ static bool check_run_locked(const DownloadManagerConfig *config,
             manifest->min_supported);
   state.latest_rollout = manifest->rollout;
   state.latest_kill_switch = manifest->kill_switch;
-  state.latest_asset_url[0] = '\0';
-  state.latest_asset_format[0] = '\0';
-  state.latest_asset_sha256[0] = '\0';
-  state.latest_asset_signature[0] = '\0';
-  state.latest_asset_size = 0;
   const char *format = install_format(result->install_source);
   const char *const install_formats[] = {format, NULL};
   const CdmUpdateAsset *asset = cdm_update_manifest_select_asset(
       manifest, cdm_update_platform_name(), cdm_update_arch_name(),
       format ? install_formats : cdm_update_platform_formats(cdm_update_platform_name()));
+  if (!asset || strcmp(state.downloaded_version, manifest->version) != 0 ||
+      strcmp(state.latest_asset_format, asset->format) != 0 ||
+      strcmp(state.latest_asset_sha256, asset->sha256) != 0 ||
+      strcmp(state.latest_asset_signature, asset->signature) != 0 ||
+      state.latest_asset_size != asset->size) {
+    state.downloaded_version[0] = '\0';
+    state.downloaded_path[0] = '\0';
+  }
+  state.latest_asset_url[0] = '\0';
+  state.latest_asset_format[0] = '\0';
+  state.latest_asset_sha256[0] = '\0';
+  state.latest_asset_signature[0] = '\0';
+  state.latest_asset_size = 0;
   if (asset) {
     copy_text(state.latest_asset_url, sizeof(state.latest_asset_url),
               asset->url);
@@ -427,12 +444,6 @@ static bool check_run_locked(const DownloadManagerConfig *config,
               sizeof(state.latest_asset_signature), asset->signature);
     state.latest_asset_size = asset->size;
   }
-  /* A download belongs to one release; a newer manifest invalidates it. */
-  if (strcmp(state.downloaded_version, manifest->version) != 0) {
-    state.downloaded_version[0] = '\0';
-    state.downloaded_path[0] = '\0';
-  }
-
   fill_from_state(config, current_version, &state, result);
   free(manifest);
 
@@ -479,37 +490,14 @@ static void download_progress(unsigned long long bytes, void *context) {
   }
 }
 
-static bool install_locked(const DownloadManagerConfig *config,
-                           const char *current_version,
-                           const CdmUpdateInstallOptions *options,
-                           CdmUpdatePhaseCallback report, void *context,
-                           CdmUpdateResult *result) {
-  cdm_update_result_init(result);
-  fill_install_source(result);
+static bool install_asset_locked(const DownloadManagerConfig *config,
+                                 const char *current_version,
+                                 const CdmUpdateInstallOptions *options,
+                                 CdmUpdatePhaseCallback report, void *context,
+                                 CdmUpdateResult *result) {
   const char *format = install_format(result->install_source);
-  if (!cdm_update_apply_allowed(result->install_source, result->error,
-                                sizeof(result->error)))
-    return false;
-  if (!format) {
-    copy_text(result->error, sizeof(result->error),
-              "automatic installation is unavailable for this install source");
-    return false;
-  }
-#ifdef _WIN32
-  char failure_path[1024];
-  cdm_path_state_file("update-error", failure_path, sizeof(failure_path));
-  (void)file_remove(failure_path);
-#endif
-  report("checking", 0, context);
-  if (!check_run_locked(config, current_version, true, result))
-    return false;
-  if (!result->available) {
-    copy_text(result->error, sizeof(result->error), result->message);
-    return false;
-  }
-
   CdmUpdateState state;
-  if (!cdm_update_state_load(NULL, &state) ||
+  if (!format || !cdm_update_state_load(NULL, &state) ||
       !state_matches_feed(config, &state) ||
       strcmp(state.latest_asset_format, format) != 0 ||
       !state.latest_asset_size || !state.latest_asset_signature[0]) {
@@ -547,10 +535,13 @@ static bool install_locked(const DownloadManagerConfig *config,
     }
   }
 #else
-  get_self_exe_path(restart_exe, sizeof(restart_exe));
-  if (!restart_exe[0]) {
-    copy_text(result->error, sizeof(result->error), "could not locate the installed cdm executable");
-    return false;
+  (void)current_version;
+  if (!options->download_only) {
+    get_self_exe_path(restart_exe, sizeof(restart_exe));
+    if (!restart_exe[0]) {
+      copy_text(result->error, sizeof(result->error), "could not locate the installed cdm executable");
+      return false;
+    }
   }
 #endif
 
@@ -641,6 +632,38 @@ static bool install_locked(const DownloadManagerConfig *config,
 #endif
 }
 
+static bool install_locked(const DownloadManagerConfig *config,
+                           const char *current_version,
+                           const CdmUpdateInstallOptions *options,
+                           CdmUpdatePhaseCallback report, void *context,
+                           CdmUpdateResult *result) {
+  cdm_update_result_init(result);
+  fill_install_source(result);
+  if (!cdm_update_apply_allowed(result->install_source, result->error,
+                                sizeof(result->error)))
+    return false;
+  if (!install_format(result->install_source)) {
+    copy_text(result->error, sizeof(result->error),
+              "automatic installation is unavailable for this install source");
+    return false;
+  }
+#ifdef _WIN32
+  char failure_path[1024];
+  cdm_path_state_file("update-error", failure_path, sizeof(failure_path));
+  (void)file_remove(failure_path);
+#endif
+  report("checking", 0, context);
+  if (!check_run_locked(config, current_version, true, result))
+    return false;
+  if (!result->available) {
+    copy_text(result->error, sizeof(result->error), result->message);
+    return false;
+  }
+
+  return install_asset_locked(config, current_version, options, report,
+                              context, result);
+}
+
 bool cdm_update_install(const DownloadManagerConfig *config,
                         const char *current_version,
                         const CdmUpdateInstallOptions *options,
@@ -648,7 +671,38 @@ bool cdm_update_install(const DownloadManagerConfig *config,
                         CdmUpdateResult *result) {
   ensure_check_mutex();
   dm_mutex_lock(&g_check_mutex);
-  bool ok = install_locked(config, current_version, options, report, context, result);
+  bool ok = install_locked(config, current_version, options, report, context,
+                           result);
+  dm_mutex_unlock(&g_check_mutex);
+  result->ok = ok;
+  return ok;
+}
+
+static void ignore_progress(const char *phase, unsigned progress, void *context) {
+  (void)phase;
+  (void)progress;
+  (void)context;
+}
+
+bool cdm_update_periodic_run(const DownloadManagerConfig *config,
+                             const char *current_version,
+                             CdmUpdateResult *result) {
+  ensure_check_mutex();
+  dm_mutex_lock(&g_check_mutex);
+  bool ok = check_run_locked(config, current_version, false, result);
+  if (ok && result->checked && result->can_apply &&
+      strcmp(result->phase, "downloaded") != 0 &&
+      (strcmp(config->update_mode, "download") == 0 ||
+       strcmp(config->update_mode, "auto") == 0)) {
+    const CdmUpdateInstallOptions options = {.download_only = true};
+    if (install_asset_locked(config, current_version, &options, ignore_progress,
+                             NULL, result)) {
+      copy_text(result->phase, sizeof(result->phase), "downloaded");
+      result->notify = true;
+    } else {
+      ok = false;
+    }
+  }
   dm_mutex_unlock(&g_check_mutex);
   result->ok = ok;
   return ok;

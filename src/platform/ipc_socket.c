@@ -926,7 +926,7 @@ static int update_install_worker(void *arg) {
   dm_mutex_lock(&g_client_mutex);
   snprintf(g_update_error, sizeof(g_update_error), "%s", result.error);
   dm_mutex_unlock(&g_client_mutex);
-  const char *phase = ok ? (download_only ? "downloaded" : "restarting") : "failed";
+  const char *phase = ok ? (download_only ? "" : "restarting") : "failed";
   update_progress(phase, 0, NULL);
   update_status(&config, &result);
   char *json = cdm_update_result_json(&result);
