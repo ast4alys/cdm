@@ -77,6 +77,7 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
   const char *referrer = NULL;
   const char *sha256 = NULL;
   uint64_t speed_limit = 0;
+  uint32_t queue_id = 0;
   bool has_options = false;
   bool valid = (argc - first_opt_index) % 2 == 0;
 
@@ -89,6 +90,9 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
       has_options = true;
     } else if (strcmp(argv[i], "--sha256") == 0) {
       sha256 = argv[i + 1];
+      has_options = true;
+    } else if (strcmp(argv[i], "--queue") == 0) {
+      valid &= parse_id(argv[i + 1], &queue_id);
       has_options = true;
     } else if (strcmp(argv[i], "--limit") == 0) {
       if (!parse_u64(argv[i + 1], &speed_limit)) {
@@ -121,6 +125,7 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
       .extra_headers = headers_buf[0] ? headers_buf : NULL,
       .expected_sha256 = sha256,
       .speed_limit_bps = speed_limit,
+      .queue_id = queue_id,
   };
 
   *valid_out = valid;
@@ -1833,6 +1838,102 @@ usage:
   return 2;
 }
 
+static bool queue_text(char *dest, size_t size, const char *value) {
+  if (strlen(value) >= size)
+    return false;
+  strcpy(dest, value);
+  return true;
+}
+
+static int run_queue(IpcConnection sock, int argc, char **argv) {
+  Queue queue = {0};
+  uint32_t id = 0;
+  if (argc < 3)
+    goto usage;
+  bool list = strcmp(argv[2], "list") == 0 && argc == 3;
+  bool set = strcmp(argv[2], "set") == 0 && argc >= 6;
+  bool add = strcmp(argv[2], "add") == 0 && argc >= 4;
+  if (strcmp(argv[2], "delete") == 0 && argc == 4 && parse_id(argv[3], &id))
+    return ipc_send_queue_delete(sock, id) != IPC_RESULT_OK;
+  if (set && !parse_id(argv[3], &id))
+    goto usage;
+  if (list || set) {
+    Queue *rows = NULL;
+    int capacity = 64;
+    int count;
+    do {
+      free(rows);
+      rows = calloc((size_t)capacity, sizeof(*rows));
+      if (!rows)
+        return 1;
+      count = ipc_send_queue_list(sock, rows, capacity);
+      if (count <= capacity)
+        break;
+      capacity = count;
+    } while (true);
+    for (int i = 0; i < count; i++) {
+      if (list)
+        printf("%u\t%s\tpriority=%d\tlimit=%d\t%s-%s\t%s\t%s\n", rows[i].id,
+               rows[i].name, rows[i].priority, rows[i].max_concurrent,
+               rows[i].schedule_start, rows[i].schedule_stop,
+               rows[i].post_action, rows[i].post_action_arg);
+      if (rows[i].id == id)
+        queue = rows[i];
+    }
+    free(rows);
+    if (list || count < 0)
+      return count < 0;
+    if (!queue.id)
+      return 1;
+  } else if (!add || !queue_text(queue.name, sizeof(queue.name), argv[3]))
+    goto usage;
+  for (int i = 4; i < argc; i += 2) {
+    if (i + 1 == argc)
+      goto usage;
+    const char *flag = argv[i], *value = argv[i + 1];
+    uint64_t n;
+    if (!strcmp(flag, "--priority") || !strcmp(flag, "--limit")) {
+      if (!parse_u64(value, &n) || n > 1000)
+        goto usage;
+      if (!strcmp(flag, "--priority"))
+        queue.priority = (int)n;
+      else
+        queue.max_concurrent = (int)n;
+    } else if (!strcmp(flag, "--name") && id != 1) {
+      if (!queue_text(queue.name, sizeof(queue.name), value))
+        goto usage;
+    } else if (!strcmp(flag, "--start")) {
+      if (!queue_text(queue.schedule_start, sizeof(queue.schedule_start),
+                      value))
+        goto usage;
+    } else if (!strcmp(flag, "--stop")) {
+      if (!queue_text(queue.schedule_stop, sizeof(queue.schedule_stop), value))
+        goto usage;
+    } else if (!strcmp(flag, "--action")) {
+      if (!queue_text(queue.post_action, sizeof(queue.post_action), value))
+        goto usage;
+    } else if (!strcmp(flag, "--command")) {
+      if (!queue_text(queue.post_action_arg, sizeof(queue.post_action_arg),
+                      value))
+        goto usage;
+    } else
+      goto usage;
+  }
+  if (set)
+    return ipc_send_queue_update(sock, &queue) != IPC_RESULT_OK;
+  if (ipc_send_queue_create(sock, &queue, &id) != 0)
+    return 1;
+  printf("%u\n", id);
+  return 0;
+usage:
+  fputs(
+      "Usage: cdm queue list | add NAME | set ID | delete ID\n"
+      "Options: --name NAME --priority N --limit N --start HH:MM --stop HH:MM "
+      "--action none|sleep|shutdown|command --command COMMAND\n",
+      stderr);
+  return 2;
+}
+
 int run_cli(int argc, char **argv) {
   if (argc >= 2)
     log_context_set("cmd", argv[1]);
@@ -1864,6 +1965,7 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.usage.main"));
     puts(tr("cli.commands"));
     puts(tr("cli.help.add"));
+    puts(tr("cli.help.queue"));
     puts(tr("cli.help.header"));
     puts(tr("cli.help.batch"));
     puts(tr("cli.help.pause"));
@@ -1906,7 +2008,10 @@ int run_cli(int argc, char **argv) {
   int ret = 0;
 
   /* ---------- dispatch ---------- */
-  if (strcmp(cmd, "list") == 0) {
+  if (strcmp(cmd, "queue") == 0) {
+    ret = daemon_version >= 5 ? run_queue(sock, argc, argv) : 1;
+    if (ret == 1) fputs("Queue operation failed.\n", stderr);
+  } else if (strcmp(cmd, "list") == 0) {
     ret = run_list(sock, daemon_version, argc, argv);
 
   } else if (strcmp(cmd, "config") == 0) {
@@ -1942,7 +2047,7 @@ int run_cli(int argc, char **argv) {
     bool has_opts =
         parse_add_options(argc, argv, first_opt_index, headers_buf,
                           sizeof(headers_buf), &opts, &valid_opts);
-    if (!valid_opts) {
+    if (!valid_opts || (opts.queue_id && daemon_version < 5)) {
       fprintf(stderr, "%s\n", tr("cli.error.add_options"));
       ipc_client_disconnect(sock);
       return 1;

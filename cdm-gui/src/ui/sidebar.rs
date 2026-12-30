@@ -136,6 +136,11 @@ pub(super) fn sidebar(
                 }),
         )
         .child(
+            components::button("queue-manager")
+                .label("Manage queues")
+                .on_click(cx.listener(|this, _, window, cx| this.open_queue_manager(window, cx))),
+        )
+        .child(
             div().p(px(INSET)).child(
                 nav_row(
                     "Settings".into(),

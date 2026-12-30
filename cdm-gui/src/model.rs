@@ -6,7 +6,7 @@
 //!
 //! # Fidelity notes
 //!
-//! * Rows are capped at [`MAX_ROWS`], queues at [`MAX_QUEUES`], and categories
+//! * Rows are capped at [`MAX_ROWS`], and categories
 //!   at [`MAX_CATEGORIES`], matching the daemon's list bounds.
 //! * [`Model::apply_snapshot`] keeps the newer v2 metrics/error from the
 //!   previous snapshot when the ID still exists, and keeps the newer progress
@@ -28,8 +28,6 @@ use std::{collections::HashSet, fmt};
 
 /// Maximum downloads retained by the model.
 pub const MAX_ROWS: usize = 256;
-/// Maximum queues retained by the model.
-pub const MAX_QUEUES: usize = 64;
 /// `IPC_CATEGORY_MAX`.
 pub const MAX_CATEGORIES: usize = 256;
 /// `GUI_SEARCH_CAP` minus the trailing NUL.
@@ -1504,11 +1502,10 @@ impl Model {
         self.anchor = self.anchor.filter(|anchor| *anchor != id);
     }
 
-    /// Replaces the queue list. Like `gui_model_apply_queues()`, an oversized
-    /// list is rejected and the previous list is kept.
+    /// Retain the draft assignment across refreshes while its queue exists.
     pub fn apply_queues(&mut self, queues: Vec<Queue>) {
-        if queues.len() > MAX_QUEUES {
-            return;
+        if !queues.iter().any(|q| q.id == self.dialogs.add.queue_id) {
+            self.dialogs.add.queue_id = 0;
         }
         self.queues = queues;
     }
@@ -2492,24 +2489,27 @@ mod tests {
     }
 
     #[test]
-    fn oversized_queue_and_category_lists_are_rejected() {
+    fn queue_refresh_preserves_assignment_until_queue_deleted() {
         let mut model = Model::new();
-        model.apply_queues(vec![Queue {
-            id: 1,
-            name: "kept".to_string(),
+        let queue = Queue {
+            id: 7,
+            name: "Night".into(),
             ..Queue::default()
+        };
+        model.apply_queues(vec![queue.clone()]);
+        model.dialogs.add.queue_id = 7;
+        model.apply_queues(vec![Queue {
+            name: "Renamed".into(),
+            ..queue
         }]);
-        let queues = (0..MAX_QUEUES + 5)
-            .map(|index| Queue {
-                id: index as u32,
-                name: format!("queue {index}"),
-                ..Queue::default()
-            })
-            .collect();
-        model.apply_queues(queues);
-        assert_eq!(model.queues().len(), 1);
-        assert_eq!(model.queues()[0].name, "kept");
+        assert_eq!(model.dialogs.add.queue_id, 7);
+        model.apply_queues(vec![]);
+        assert_eq!(model.dialogs.add.queue_id, 0);
+    }
 
+    #[test]
+    fn oversized_category_lists_are_rejected() {
+        let mut model = Model::new();
         model.apply_categories(vec![Category {
             id: 1,
             name: "kept".to_string(),

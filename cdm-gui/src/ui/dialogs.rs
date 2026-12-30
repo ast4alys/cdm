@@ -92,6 +92,186 @@ impl BrowserConfirmState {
 // ---------------------------------------------------------------------------
 
 impl RootView {
+    pub(super) fn open_queue_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let queues = root.read(cx).model.downloads.queues().to_vec();
+            let mut list = v_flex().gap_2();
+            for queue in queues {
+                let id = queue.id;
+                let edit = root.clone();
+                let delete = root.clone();
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .child(Label::new(queue.name.clone()))
+                        .child(
+                            components::button(("edit-queue", id))
+                                .caption("Edit")
+                                .on_click(move |_, window, cx| {
+                                    edit.update(cx, |root, cx| {
+                                        root.open_queue_editor(Some(&queue), window, cx)
+                                    });
+                                }),
+                        )
+                        .when(id != 1, |row| {
+                            row.child(
+                                components::button(("delete-queue", id))
+                                    .caption("Delete")
+                                    .on_click(move |_, window, cx| {
+                                        delete.update(cx, |root, cx| {
+                                            if let Some(daemon) = root.daemon.as_mut()
+                                                && let Err(error) = daemon.delete_queue(id)
+                                            {
+                                                window.push_notification(
+                                                    Notification::error(error.to_string()),
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                            )
+                        }),
+                );
+            }
+            let add = root.clone();
+            dialog
+                .title("Queue Manager")
+                .child(
+                    div()
+                        .id("queues-scroll")
+                        .max_h(px(360.))
+                        .overflow_y_scroll()
+                        .child(list),
+                )
+                .child(
+                    components::button("create-queue")
+                        .caption("Create queue")
+                        .on_click(move |_, window, cx| {
+                            add.update(cx, |root, cx| root.open_queue_editor(None, window, cx));
+                        }),
+                )
+        });
+    }
+
+    fn open_queue_editor(
+        &mut self,
+        queue: Option<&crate::model::Queue>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::model::QueueDraft;
+        let draft = queue.map(QueueDraft::from_queue).unwrap_or_default();
+        let id = draft.id;
+        let fields = [
+            ("Name", draft.name),
+            ("Priority (0–1000)", draft.priority_text),
+            ("Concurrent downloads (0–64)", draft.max_concurrent_text),
+            ("Local start (HH:MM)", draft.schedule_start),
+            ("Local stop (HH:MM)", draft.schedule_stop),
+            ("Custom command", draft.post_action_arg),
+        ]
+        .map(|(label, value)| (label, new_input(window, cx, &value, "")));
+        let actions = ["None", "Sleep", "Shutdown", "Custom command"];
+        let index = match draft.post_action.as_str() {
+            "sleep" => 1,
+            "shutdown" => 2,
+            "command" => 3,
+            _ => 0,
+        };
+        let action = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(actions.map(str::to_owned).to_vec()),
+                Some(IndexPath::new(index)),
+                window,
+                cx,
+            )
+        });
+        let root = cx.entity();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let mut form = v_flex().gap_2();
+            for (label, input) in &fields {
+                form = form
+                    .child(Label::new(*label))
+                    .child(input_widget(label, input));
+            }
+            form = form
+                .child(Label::new("Post-queue action"))
+                .child(Select::new(&action).id("queue-action"));
+            let action = action.clone();
+            let fields = fields.clone();
+            let root = root.clone();
+            dialog
+                .title(if id == 0 {
+                    "Create queue"
+                } else {
+                    "Edit queue"
+                })
+                .child(
+                    div()
+                        .id("queue-fields")
+                        .max_h(window.viewport_size().height * 0.6)
+                        .overflow_y_scroll()
+                        .child(form),
+                )
+                .child(
+                    components::button("save-queue")
+                        .primary()
+                        .caption("Save")
+                        .on_click(move |_, window, cx| {
+                            let [
+                                name,
+                                priority_text,
+                                max_concurrent_text,
+                                schedule_start,
+                                schedule_stop,
+                                post_action_arg,
+                            ] = fields
+                                .clone()
+                                .map(|(_, field)| field.read(cx).value().to_string());
+                            let post_action =
+                                match action.read(cx).selected_value().map(String::as_str) {
+                                    Some("Sleep") => "sleep",
+                                    Some("Shutdown") => "shutdown",
+                                    Some("Custom command") => "command",
+                                    _ => "none",
+                                }
+                                .to_owned();
+                            let draft = QueueDraft {
+                                id,
+                                name,
+                                priority_text,
+                                max_concurrent_text,
+                                schedule_start,
+                                schedule_stop,
+                                post_action,
+                                post_action_arg,
+                            };
+                            let result = draft
+                                .validate(|action| {
+                                    matches!(action, "sleep" | "shutdown" | "command")
+                                })
+                                .map_err(|e| e.to_string())
+                                .and_then(|queue| {
+                                    root.update(cx, |root, _| {
+                                        root.daemon
+                                            .as_mut()
+                                            .ok_or_else(|| "Daemon disconnected".to_string())?
+                                            .save_queue(&queue)
+                                            .map_err(|e| e.to_string())
+                                    })
+                                });
+                            match result {
+                                Ok(()) => window.close_dialog(cx),
+                                Err(error) => {
+                                    window.push_notification(Notification::error(error), cx)
+                                }
+                            }
+                        }),
+                )
+        });
+    }
+
     pub(super) fn open_add_download_from_url(
         &mut self,
         url: &str,
@@ -648,6 +828,7 @@ struct AddDownloadDialog {
     headers: Entity<InputState>,
     sha256: Entity<InputState>,
     speed: Entity<BandwidthControl>,
+    queue_rows: Vec<crate::model::Queue>,
     queue: Entity<SelectState<SearchableVec<String>>>,
     category: Entity<SelectState<SearchableVec<String>>>,
     browse_focus: FocusHandle,
@@ -673,7 +854,7 @@ impl AddDownloadDialog {
         }
         let selected = queues
             .iter()
-            .position(|queue| queue.id == draft.queue_id)
+            .position(|queue| queue.id == draft.queue_id.max(1))
             .or_else(|| (draft.queue_id == 0 && queues.is_empty()).then_some(0))
             .unwrap_or(0);
         let queue = cx.new(|cx| {
@@ -684,7 +865,27 @@ impl AddDownloadDialog {
                 cx,
             )
         });
-        let root_subscription = cx.observe(&root, |_, _, cx| cx.notify());
+        let root_subscription = cx.observe_in(&root, window, |this, root, window, cx| {
+            let model = &root.read(cx).model.downloads;
+            if model.queues() != this.queue_rows {
+                this.queue_rows = model.queues().to_vec();
+                let id = model.dialogs.add.queue_id.max(1);
+                let index = this.queue_rows.iter().position(|q| q.id == id);
+                let mut labels = this
+                    .queue_rows
+                    .iter()
+                    .map(|q| q.name.clone())
+                    .collect::<Vec<_>>();
+                if labels.is_empty() {
+                    labels.push("Default queue".into());
+                }
+                this.queue.update(cx, |state, cx| {
+                    state.set_items(SearchableVec::new(labels), window, cx);
+                    state.set_selected_index(index.map(IndexPath::new), window, cx);
+                });
+            }
+            cx.notify();
+        });
 
         let mut subscriptions = Vec::new();
         let url = new_input(window, cx, &draft.url, "https://example.com/file.zip");
@@ -741,6 +942,7 @@ impl AddDownloadDialog {
             headers,
             sha256,
             speed,
+            queue_rows: queues,
             queue,
             category,
             browse_focus: cx.focus_handle(),
@@ -775,17 +977,11 @@ impl AddDownloadDialog {
     fn set_queue(&mut self, name: String, cx: &mut Context<Self>) {
         if let Some(root) = self.root.upgrade() {
             root.update(cx, |root, cx| {
-                let queue_id = if name == "Default queue" {
-                    0
-                } else {
-                    root.model
-                        .downloads
-                        .queues()
-                        .iter()
-                        .find(|queue| queue.name == name)
-                        .map(|queue| queue.id)
-                        .unwrap_or(0)
-                };
+                let queue_id = self
+                    .queue_rows
+                    .iter()
+                    .find(|q| q.name == name)
+                    .map_or(0, |q| q.id);
                 root.model.downloads.dialogs.add.queue_id = queue_id;
                 cx.notify();
             });
@@ -1434,6 +1630,40 @@ mod tests {
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is not rendered"));
         cx.simulate_click(bounds.center(), Modifiers::none());
+    }
+
+    #[gpui_kit::test]
+    fn open_add_form_refreshes_and_assigns_a_named_queue(cx: &mut TestAppContext) {
+        let (root, cx) = crate::ui::add_root_window(cx);
+        let dialog = cx.update(|window, cx| {
+            cx.new(|cx| {
+                AddDownloadDialog::new(
+                    root.clone(),
+                    &AddDownloadDraft::default(),
+                    vec![],
+                    vec![],
+                    window,
+                    cx,
+                )
+            })
+        });
+        root.update_in(cx, |root, _, cx| {
+            root.model.downloads.apply_queues(vec![crate::model::Queue {
+                id: 8,
+                name: "Night".into(),
+                ..Default::default()
+            }]);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        dialog.update_in(cx, |view, _, cx| {
+            assert_eq!(view.queue_rows[0].name, "Night");
+            view.set_queue("Night".into(), cx);
+        });
+        assert_eq!(
+            root.read_with(cx, |view, _| view.model.downloads.dialogs.add.queue_id),
+            8
+        );
     }
 
     #[gpui_kit::test]

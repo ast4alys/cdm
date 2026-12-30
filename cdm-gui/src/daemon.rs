@@ -190,6 +190,16 @@ impl DaemonClient {
     }
 
     /// Fetch the category table (protocol v7+).
+    pub fn save_queue(&mut self, queue: &crate::model::Queue) -> ipc::Result<()> {
+        self.command.save_queue(queue)
+    }
+    pub fn delete_queue(&mut self, id: u32) -> ipc::Result<()> {
+        self.command.delete_queue(id)
+    }
+    pub fn queues(&mut self) -> ipc::Result<Vec<crate::model::Queue>> {
+        self.retry(IpcClient::queues)
+    }
+
     pub fn categories(&mut self) -> ipc::Result<Vec<CategoryRecord>> {
         self.retry(IpcClient::categories)
     }

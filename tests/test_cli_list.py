@@ -84,6 +84,21 @@ def main(cdm: str) -> None:
                 time.sleep(0.05)
             assert socket_path.exists(), "daemon did not create IPC socket"
 
+            def queue(*args, success=True):
+                result = subprocess.run([cdm, *args], env=env, capture_output=True,
+                                        text=True, timeout=10)
+                assert (result.returncode == 0) == success, result
+                return result.stdout
+
+            ident = queue("queue", "add", "Night", "--start", "22:30",
+                          "--stop", "06:00", "--limit", "2").strip()
+            queue("cli", "queue", "set", ident, "--name", "Overnight", "--priority", "8")
+            assert "Overnight\tpriority=8\tlimit=2\t22:30-06:00" in queue("queue", "list")
+            queue("queue", "set", ident, "--action", "shutdown", success=False)
+            queue("queue", "delete", "1", success=False)
+            queue("queue", "delete", ident)
+            assert "Overnight" not in queue("queue", "list")
+
             database = root / ".local/share/cdm/downloads.db"
             with sqlite3.connect(database) as db:
                 db.executemany(

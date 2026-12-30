@@ -272,7 +272,7 @@ int main(int argc, char **argv) {
     return run_cli(argc - 1, argv + 1);
   }
 
-  if (strcmp(mode, "refresh") == 0)
+  if (strcmp(mode, "refresh") == 0 || strcmp(mode, "queue") == 0)
     return ensure_daemon_running() == 0 ? run_cli(argc, argv) : 1;
 
   if (strcmp(mode, "config") == 0) {

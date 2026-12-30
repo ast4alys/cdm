@@ -205,6 +205,24 @@ cdm log tail -n 50
 
 Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. Run `cdm doctor` for the installed version, paths, daemon status, and recent log lines. Use `cdm log path` to find logs and `cdm config` to manage daemon settings.
 
+Use **Manage queues** in the desktop sidebar or create a queue from the CLI.
+This example limits the queue to two concurrent downloads between 22:00 and
+06:00 local time. Creating a queue prints its ID.
+
+```sh
+queue_id=$(cdm queue add Night --limit 2 --start 22:00 --stop 06:00)
+cdm cli add https://example.invalid/file.zip --queue "$queue_id"
+cdm queue set "$queue_id" --priority 10
+cdm queue list
+```
+
+Clear the schedule with `--start '' --stop ''`. Use `--action sleep`,
+`--action shutdown`, or `--action command --command '...'` after enabling the
+corresponding `post_actions.allow_*` permission. Choose `--action none` to
+disable the action. Deleting a queue with `cdm queue delete ID` moves its jobs
+to Default.
+
+
 ## Browser integration
 
 The optional extensions hand supported GET downloads to cdm. Sites can share bounded session context with per-origin consent. Authorization headers require a separate opt-in. POST bodies, Blob/data URLs, and browser-internal URLs are unsupported. Browser cancellation is best effort and can leave a partial browser file.

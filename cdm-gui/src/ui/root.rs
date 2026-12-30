@@ -936,6 +936,9 @@ impl RootView {
                 .collect::<Vec<_>>();
             self.model.downloads.apply_snapshot(rows);
         }
+        if let Ok(queues) = daemon.queues() {
+            self.model.downloads.apply_queues(queues);
+        }
         if let Ok(records) = daemon.categories() {
             let categories = records
                 .iter()
@@ -1032,9 +1035,12 @@ impl RootView {
                 DaemonEvent::UpdateAvailable(value) => {
                     self.adopt_update_status(&value);
                 }
-                // Queue management is not part of the GPUI client yet; the Add
-                // dialog therefore always targets the daemon's default queue.
-                DaemonEvent::QueuesChanged => {}
+                DaemonEvent::QueuesChanged => {
+                    if let Some(Ok(queues)) = self.daemon.as_mut().map(DaemonClient::queues) {
+                        self.model.downloads.apply_queues(queues);
+                        repaint = true;
+                    }
+                }
             }
         }
         repaint |= self.telemetry.flush(&mut self.model.downloads, now);
@@ -1302,6 +1308,9 @@ fn connect_live() -> (AppModel, Option<DaemonClient>) {
                     .map(|record| DownloadRow::from_record(record, record.category_id))
                     .collect::<Vec<_>>();
                 app.downloads.apply_snapshot(rows);
+            }
+            if let Ok(queues) = daemon.queues() {
+                app.downloads.apply_queues(queues);
             }
             if let Ok(records) = daemon.categories() {
                 let categories = records

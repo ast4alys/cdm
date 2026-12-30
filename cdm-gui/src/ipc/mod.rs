@@ -1269,7 +1269,81 @@ impl IpcClient {
         Ok(Page { total, rows })
     }
 
-    /// `MSG_CATEGORY_LIST_V1` (protocol v7+).
+    fn require_queue_protocol(&self) -> Result<()> {
+        if self.version < 5 {
+            return Err(IpcError::Unsupported {
+                feature: "queues",
+                required: 5,
+                daemon: self.version,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn save_queue(&mut self, q: &crate::model::Queue) -> Result<()> {
+        self.require_queue_protocol()?;
+        let mut row = vec![0; 688];
+        row[..4].copy_from_slice(&q.id.to_ne_bytes());
+        row[132..136].copy_from_slice(&q.priority.to_ne_bytes());
+        row[136..140].copy_from_slice(&q.max_concurrent.to_ne_bytes());
+        for (range, value) in [
+            (4..132, &q.name),
+            (140..146, &q.schedule_start),
+            (146..152, &q.schedule_stop),
+            (152..168, &q.post_action),
+            (168..680, &q.post_action_arg),
+        ] {
+            if value.len() >= range.len() || value.contains('\0') {
+                return Err(IpcError::Protocol(
+                    "Queue field is too long or contains NUL".into(),
+                ));
+            }
+            row[range.start..range.start + value.len()].copy_from_slice(value.as_bytes());
+        }
+        let kind = if q.id == 0 {
+            MsgType::QueueCreate
+        } else {
+            MsgType::QueueUpdate
+        };
+        let result = self.command(&frame(kind, row)?)?;
+        if q.id == 0 {
+            read_u32(&mut self.stream)?;
+        }
+        check_result(result)
+    }
+    pub fn delete_queue(&mut self, id: u32) -> Result<()> {
+        self.require_queue_protocol()?;
+        check_result(self.command(&encode_id_command(MsgType::QueueDelete, id))?)
+    }
+
+    pub fn queues(&mut self) -> Result<Vec<crate::model::Queue>> {
+        self.require_queue_protocol()?;
+        self.send(&encode_queue_list())?;
+        let count = read_u32(&mut self.stream)?;
+        if count == u32::MAX {
+            return Err(IpcError::Protocol(format!(
+                "Unexpected queue count {count}"
+            )));
+        }
+        let mut queues = Vec::new();
+        for _ in 0..count {
+            let mut row = [0; 688];
+            self.stream.read_exact(&mut row)?;
+            queues.push(crate::model::Queue {
+                id: u32::from_ne_bytes(row[..4].try_into().unwrap()),
+                name: c_string(&row[4..132]),
+                priority: i32::from_ne_bytes(row[132..136].try_into().unwrap()),
+                max_concurrent: i32::from_ne_bytes(row[136..140].try_into().unwrap()),
+                schedule_start: c_string(&row[140..146]),
+                schedule_stop: c_string(&row[146..152]),
+                post_action: c_string(&row[152..168]),
+                post_action_arg: c_string(&row[168..680]),
+                created_at: i64::from_ne_bytes(row[680..].try_into().unwrap()),
+            });
+        }
+        Ok(queues)
+    }
+
     pub fn categories(&mut self) -> Result<Vec<CategoryRecord>> {
         if self.version < 7 {
             return Err(IpcError::Unsupported {
@@ -2080,6 +2154,48 @@ mod tests {
         assert_eq!(rows[0].id, 8);
         assert_eq!(rows[0].status, "QUEUED");
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn queue_records_round_trip_over_socketpair() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let handler = thread::spawn(move || {
+            let mut header = [0; 8];
+            server.read_exact(&mut header).unwrap();
+            assert_eq!(
+                decode_header(&header).unwrap().msg_type,
+                MsgType::QueueCreate
+            );
+            let mut row = [0; 688];
+            server.read_exact(&mut row).unwrap();
+            assert_eq!(&row[140..146], b"23:00\0");
+            server.write_all(&[0]).unwrap();
+            server.write_all(&7u32.to_ne_bytes()).unwrap();
+            server.read_exact(&mut header).unwrap();
+            assert_eq!(decode_header(&header).unwrap().msg_type, MsgType::QueueList);
+            row[..4].copy_from_slice(&7u32.to_ne_bytes());
+            server.write_all(&1u32.to_ne_bytes()).unwrap();
+            server.write_all(&row).unwrap();
+        });
+        let mut ipc = IpcClient {
+            stream: Box::new(client),
+            version: 5,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+            stop: None,
+        };
+        let mut queue = crate::model::Queue {
+            name: "Night".into(),
+            schedule_start: "23:00".into(),
+            schedule_stop: "07:00".into(),
+            max_concurrent: 2,
+            priority: 12,
+            ..Default::default()
+        };
+        ipc.save_queue(&queue).unwrap();
+        queue.id = 7;
+        assert_eq!(ipc.queues().unwrap(), vec![queue]);
+        handler.join().unwrap();
     }
 
     #[test]

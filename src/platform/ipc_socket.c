@@ -2432,6 +2432,9 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     uint32_t id = 0;
     IpcResult result = IPC_RESULT_REJECTED;
     if (queue_ipc_valid(&queue) &&
+        (!queue.post_action[0] || !strcmp(queue.post_action, "none") ||
+         config_post_action_enabled(queue.post_action)) &&
+        (queue.id != 1 || !strcmp(queue.name, "Default")) &&
         (hdr->type == MSG_QUEUE_UPDATE || queue.id == 0)) {
       dm_mutex_t *mutex = queue_manager_get_mutex();
       dm_mutex_lock(mutex);
