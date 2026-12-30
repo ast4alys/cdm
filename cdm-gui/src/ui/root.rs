@@ -430,7 +430,7 @@ impl RootView {
                     .iter()
                     .map(|category| SidebarTarget::Category(Some(category.id))),
             )
-            .chain(std::iter::once(SidebarTarget::Settings))
+            .chain([SidebarTarget::ManageQueues, SidebarTarget::Settings])
             .collect()
     }
 
@@ -457,7 +457,9 @@ impl RootView {
             return;
         }
         self.sidebar_target = target;
-        let drawer = self.drawer_open && f32::from(window.viewport_size().width) < DRAWER_AT;
+        let drawer = target != SidebarTarget::ManageQueues
+            && self.drawer_open
+            && f32::from(window.viewport_size().width) < DRAWER_AT;
         if drawer {
             self.toggle_drawer(window, cx);
         }
@@ -476,6 +478,12 @@ impl RootView {
             SidebarTarget::Settings => {
                 self.sidebar_focus.focus(window, cx);
                 self.open_settings(window, cx);
+                return;
+            }
+            SidebarTarget::ManageQueues => {
+                self.sidebar_focus.focus(window, cx);
+                self.open_queue_manager(window, cx);
+                cx.notify();
                 return;
             }
         }

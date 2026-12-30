@@ -12,6 +12,7 @@ use super::{RootView, actions, components, tokens::*};
 pub(crate) enum SidebarTarget {
     Status(StatusFilter),
     Category(Option<u32>),
+    ManageQueues,
     Settings,
 }
 
@@ -136,26 +137,41 @@ pub(super) fn sidebar(
                 }),
         )
         .child(
-            components::button("queue-manager")
-                .label("Manage queues")
-                .on_click(cx.listener(|this, _, window, cx| this.open_queue_manager(window, cx))),
-        )
-        .child(
-            div().p(px(INSET)).child(
-                nav_row(
-                    "Settings".into(),
-                    IconName::Settings,
-                    None,
-                    active_settings,
-                    focused && cursor == SidebarTarget::Settings,
-                    false,
-                    cx,
+            div()
+                .p(px(INSET))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    nav_row(
+                        "Manage queues".into(),
+                        IconName::ListOrdered,
+                        None,
+                        false,
+                        focused && cursor == SidebarTarget::ManageQueues,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.activate_sidebar_target(SidebarTarget::ManageQueues, window, cx);
+                    }))
+                    .test_support(),
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.activate_sidebar_target(SidebarTarget::Settings, window, cx);
-                }))
-                .test_support(),
-            ),
+                .child(
+                    nav_row(
+                        "Settings".into(),
+                        IconName::Settings,
+                        None,
+                        active_settings,
+                        focused && cursor == SidebarTarget::Settings,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.activate_sidebar_target(SidebarTarget::Settings, window, cx);
+                    }))
+                    .test_support(),
+                ),
         )
 }
 

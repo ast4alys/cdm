@@ -9,6 +9,7 @@ mod dialogs;
 mod forms;
 mod menu;
 mod offer;
+mod queues;
 mod refresh;
 mod root;
 mod settings;
