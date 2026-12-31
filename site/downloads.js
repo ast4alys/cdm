@@ -140,6 +140,8 @@ function renderHero(platform, { linux, windows }) {
   linuxLink.classList.toggle('secondary', isWindows);
   windowsLink.classList.toggle('primary', isWindows);
   windowsLink.classList.toggle('secondary', !isWindows);
+  if (isWindows && windows) windowsLabel.textContent = `Download .exe · ${windows.tag}`;
+  if (isLinux && linux && linuxLink.hash !== '#downloads') linuxLabel.textContent += ` · ${linux.tag}`;
 
   if (platform.os === 'Windows') {
     note.textContent = platform.nonX64
@@ -159,7 +161,7 @@ function renderHero(platform, { linux, windows }) {
 function renderRelease(release, linux) {
   const status = document.querySelector('#release-status');
   if (!release) {
-    status.textContent = 'Live release details are unavailable. Open GitHub Releases to find the packages.';
+    status.textContent = 'Choose a package from GitHub Releases.';
     return;
   }
   const version = document.querySelector('#release-version');
