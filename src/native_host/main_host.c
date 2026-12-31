@@ -857,7 +857,18 @@ static bool handle_batch(const cJSON *root) {
   bool valid = true;
   const cJSON *item;
   cJSON_ArrayForEach(item, urls) {
-    if (!cJSON_IsString(item) || !valid_batch_url(item->valuestring, parsed)) {
+    const cJSON *url = item;
+    if (cJSON_IsObject(item)) {
+      url = cJSON_GetObjectItemCaseSensitive(item, "url");
+      const cJSON *field;
+      cJSON_ArrayForEach(field, item) {
+        if (field == url) continue;
+        if (!cJSON_IsString(field) || strlen(field->valuestring) > 480 ||
+            (strcmp(field->string, "label") && strcmp(field->string, "badge") &&
+             strcmp(field->string, "download"))) valid = false;
+      }
+    }
+    if (!valid || !cJSON_IsString(url) || !valid_batch_url(url->valuestring, parsed)) {
       valid = false;
       break;
     }

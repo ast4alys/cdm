@@ -884,7 +884,8 @@ cdmApi.contextMenus.onClicked.addListener(async (info, tab) => {
 // Runs in the top frame's isolated world. Keep it self-contained for scripting.
 function collectPageLinks(expectedPage) {
   if (location.href !== expectedPage) return null;
-  const urls = new Set();
+  const urls = new Map();
+  const compact = value => (value || "").trim().replace(/\s+/g, " ").slice(0, 120);
   const encoder = new TextEncoder();
   let bytes = 128; // JSON envelope and array delimiters.
   let truncated = false;
@@ -901,15 +902,25 @@ function collectPageLinks(expectedPage) {
         truncated = true;
         continue;
       }
-      const size = encoder.encode(JSON.stringify(url.href)).length + 1;
-      if (urls.size === 500 || bytes + size > 512 * 1024) {
-        return {urls: [...urls], truncated: true};
+      let entry = url.href;
+      if (element.localName === "a") {
+        const labels = [element.innerText, element.getAttribute("title"),
+          element.getAttribute("aria-label")].map(compact).filter(Boolean);
+        const label = compact([...new Set(labels)].join(" · "));
+        const download = compact(element.getAttribute("download"));
+        const activity = element.closest?.(".activity, [data-activityname], .activity-item");
+        const badge = compact(activity?.querySelector(".badge, .activitybadge, .resourcelinkdetails")?.textContent);
+        if (label || download || badge) entry = {url: url.href, label, download, badge};
       }
-      urls.add(url.href);
+      const size = encoder.encode(JSON.stringify(entry)).length + 1;
+      if (urls.size === 500 || bytes + size > 512 * 1024) {
+        return {urls: [...urls.values()], truncated: true};
+      }
+      urls.set(url.href, entry);
       bytes += size;
     }
   }
-  return {urls: [...urls], truncated};
+  return {urls: [...urls.values()], truncated};
 }
 
 async function offerPageLinks(tab, pageUrl) {
@@ -922,7 +933,7 @@ async function offerPageLinks(tab, pageUrl) {
     const batch = injected?.[0]?.result;
     if (!batch) return showError("The page changed before CDM could collect links");
     if (!batch.urls.length) return showError("No downloadable links found on this page");
-    // Explicit URL-only handoff, including when browser session sharing is on.
+    // Explicit link-list handoff, including when browser session sharing is on.
     const reply = await cdmApi.runtime.sendNativeMessage(HOST_NAME,
       {type: "batch_add", urls: batch.urls, truncated: batch.truncated});
     if (reply?.type !== "batch_opened") return showError("Could not open CDM Batch Add");

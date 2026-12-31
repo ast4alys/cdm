@@ -78,6 +78,8 @@ def check_batch_handoff(host, env, root):
         return reply
 
     urls = [f"https://example.invalid/{i}/file?token=" + "x" * 1000 for i in range(40)]
+    urls.append({"url": "https://school.invalid/mod/resource/view.php?id=3",
+                 "label": "Announcement", "badge": "PDF"})
     batch = {"type": "batch_add", "urls": urls, "truncated": True, "cookie": "private"}
     for rejected in ([], ["file:///etc/passwd"], ["https://user:password@example.invalid/"],
                      ["https://example.invalid/\r\n"], urls * 13):

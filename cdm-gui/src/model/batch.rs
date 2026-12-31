@@ -2,7 +2,11 @@
 
 use super::{DraftError, is_http_url};
 use crate::ipc::MAX_URL_LEN;
-use std::{collections::HashSet, net::Ipv6Addr, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    net::Ipv6Addr,
+    path::Path,
+};
 
 const MAX_BATCH_URLS: usize = 500;
 const MAX_BATCH_LINES: usize = 5000;
@@ -28,9 +32,9 @@ impl LinkKind {
         (Self::Images, "Images"),
     ];
 
-    fn matches(self, url: &str) -> bool {
-        let extensions = match self {
-            Self::All => return true,
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::All => &[],
             Self::Videos => &[
                 "mp4", "webm", "mkv", "mov", "avi", "m4v", "mpg", "mpeg", "m3u8", "mpd",
             ][..],
@@ -42,27 +46,60 @@ impl LinkKind {
             Self::Images => &[
                 "jpg", "jpeg", "png", "gif", "webp", "svg", "avif", "bmp", "ico", "tiff", "heic",
             ],
-        };
-        let Some((_, path)) = url
+        }
+    }
+
+    fn matches(self, url: &str, hints: Option<&LinkHints>) -> bool {
+        if matches!(self, Self::All) {
+            return true;
+        }
+        let path = url
             .split(['?', '#'])
             .next()
-            .unwrap_or("")
-            .split_once("://")
-            .and_then(|(_, tail)| tail.split_once('/'))
-        else {
-            return false;
-        };
-        path.rsplit('/')
+            .and_then(|url| url.split_once("://"))
+            .and_then(|(_, tail)| tail.find('/').map(|start| &tail[start..]))
+            .unwrap_or("");
+        let path_ext = path
+            .rsplit('/')
             .next()
             .and_then(|name| name.rsplit_once('.'))
-            .is_some_and(|(_, ext)| extensions.iter().any(|item| ext.eq_ignore_ascii_case(item)))
+            .map(|(_, ext)| ext);
+        let empty = LinkHints::default();
+        let hints = hints.unwrap_or(&empty);
+        let download_ext = hints.download.rsplit_once('.').map(|(_, ext)| ext);
+        let tokens = hints
+            .badge
+            .split(|c: char| !c.is_alphanumeric())
+            .chain(hints.label.split(|c: char| !c.is_alphanumeric()));
+        for token in path_ext.into_iter().chain(download_ext).chain(tokens) {
+            if Self::CHOICES.iter().any(|(kind, _)| {
+                kind.extensions()
+                    .iter()
+                    .any(|ext| token.eq_ignore_ascii_case(ext))
+            }) {
+                return self
+                    .extensions()
+                    .iter()
+                    .any(|ext| token.eq_ignore_ascii_case(ext));
+            }
+        }
+        matches!(self, Self::Documents)
+            && (path.ends_with("/mod/resource/view.php") || path.contains("/pluginfile.php/"))
     }
+}
+
+#[derive(Clone, Default)]
+struct LinkHints {
+    label: String,
+    download: String,
+    badge: String,
 }
 
 #[derive(Default)]
 pub(crate) struct BrowserBatch {
     urls: Vec<String>,
     truncated: bool,
+    hints: HashMap<String, LinkHints>,
     kind: LinkKind,
     search: String,
     excluded: HashSet<String>,
@@ -81,8 +118,9 @@ impl BrowserBatch {
         }
         let mut seen = HashSet::new();
         let mut links = Vec::with_capacity(urls.len());
-        for url in urls {
-            let url = url.as_str()?;
+        let mut hints = HashMap::new();
+        for entry in urls {
+            let url = entry.as_str().or_else(|| entry.get("url")?.as_str())?;
             if !is_http_url(url)
                 || url.len() >= MAX_URL_LEN
                 || url
@@ -98,14 +136,45 @@ impl BrowserBatch {
                 return None;
             }
             if seen.insert(url) {
+                if entry.is_object() {
+                    let field = |key: &str| {
+                        entry
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect()
+                    };
+                    hints.insert(
+                        url.to_owned(),
+                        LinkHints {
+                            label: field("label"),
+                            badge: field("badge"),
+                            download: field("download"),
+                        },
+                    );
+                }
                 links.push(url.to_owned());
             }
         }
         Some(Self {
+            hints,
             urls: links,
             truncated,
             ..Default::default()
         })
+    }
+
+    pub(crate) fn label(&self, url: &str) -> String {
+        if let Some(h) = self.hints.get(url)
+            && let Some(label) = [&h.label, &h.download, &h.badge]
+                .into_iter()
+                .find(|s| !s.is_empty())
+        {
+            return format!("{label} · {url}");
+        }
+        url.to_owned()
     }
 
     pub(crate) fn truncated(&self) -> bool {
@@ -119,7 +188,7 @@ impl BrowserBatch {
 
     pub(crate) fn matching(&self) -> impl Iterator<Item = &str> {
         self.urls.iter().map(String::as_str).filter(|url| {
-            self.kind.matches(url)
+            self.kind.matches(url, self.hints.get(*url))
                 && (self.search.is_empty() || url.to_lowercase().contains(&self.search))
         })
     }
@@ -438,5 +507,36 @@ mod tests {
         assert_eq!(preview.urls().len(), MAX_BATCH_URLS);
         assert_eq!(preview.invalid_lines(), 1);
         assert!(preview.notes()[0].contains(EXPANSION_LIMIT));
+    }
+}
+
+#[cfg(test)]
+mod moodle_tests {
+    use super::*;
+    #[test]
+    fn indirect_type_uses_hints_before_resource_fallback() {
+        let hints = LinkHints {
+            badge: "PDF".into(),
+            ..Default::default()
+        };
+        assert!(LinkKind::Documents.matches("https://school/download?id=3", Some(&hints)));
+        let video = LinkHints {
+            download: "lecture.MP4".into(),
+            ..Default::default()
+        };
+        let url = "https://school/pluginfile.php/123";
+        assert!(LinkKind::Videos.matches(url, Some(&video)));
+        assert!(!LinkKind::Documents.matches(url, Some(&video)));
+        assert!(LinkKind::Documents.matches(url, None));
+    }
+
+    #[test]
+    fn document_filter_excludes_navigation() {
+        let mut batch = BrowserBatch::parse(br#"{"urls":[{"url":"https://school/mod/resource/view.php?id=3","badge":"PDF"},"https://school/course/view.php","https://school/my/courses.php"],"truncated":false}"#).unwrap();
+        batch.filter(LinkKind::Documents, "");
+        assert_eq!(
+            batch.matching().collect::<Vec<_>>(),
+            ["https://school/mod/resource/view.php?id=3"]
+        );
     }
 }

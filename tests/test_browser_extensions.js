@@ -256,6 +256,8 @@ async function verify(directory, globalName, expectedBrowser) {
     }
   });
   let pageElements = [
+    {...element("a", "/mod/resource/view.php?id=3"), innerText: " CT 1 Announcement ",
+      closest: () => ({querySelector: () => ({textContent: "PDF"})})},
     element("a", "../file.zip"),
     element("a", "https://example.invalid/file.zip"),
     element("a", "https://example.invalid/file.zip?alternate=1"),
@@ -284,6 +286,7 @@ async function verify(directory, globalName, expectedBrowser) {
   const permissionRequestsBeforeBatch = permissionRequests.length;
   await clickBatch();
   assert.deepEqual(batches[0], {type: "batch_add", truncated: false, urls: [
+    {url: "https://example.invalid/mod/resource/view.php?id=3", label: "CT 1 Announcement", download: "", badge: "PDF"},
     "https://example.invalid/file.zip", "https://example.invalid/file.zip?alternate=1",
     "https://example.invalid/file.zip#section#",
     "https://elsewhere.invalid/doc.pdf", "http://elsewhere.invalid/plain.pdf",

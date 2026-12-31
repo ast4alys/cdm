@@ -594,7 +594,7 @@ impl BrowserReview {
                     .flex()
                     .gap_2()
                     .child(
-                        div().w_32().child(
+                        div().w_40().child(
                             components::select("batch-file-type", "File type", &self.kind, cx)
                                 .disabled(!editable),
                         ),
@@ -632,9 +632,9 @@ impl BrowserReview {
                     .skip((self.page - 1) * PAGE_SIZE)
                     .take(PAGE_SIZE)
                     .map(|url| {
-                        let label = SharedString::from(url.to_owned());
+                        let label = SharedString::from(self.batch.label(url));
                         let checked = self.batch.is_selected(url);
-                        let target = label.clone();
+                        let target = SharedString::from(url.to_owned());
                         Checkbox::new(label.clone())
                             .checked(checked)
                             .disabled(!editable)
