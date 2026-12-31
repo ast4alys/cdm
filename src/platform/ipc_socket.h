@@ -82,7 +82,7 @@ typedef struct {
   char cookie[1024];
   char referrer[2048];
   char extra_headers[4096];
-  char expected_sha256[65];
+  char expected_sha256[129];
   uint64_t speed_limit_bps;
   char auth_user[128];
   bool has_password;

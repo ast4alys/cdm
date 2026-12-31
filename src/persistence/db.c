@@ -736,10 +736,9 @@ static int delete_rows_for_id(const char *sql, uint32_t id) {
 }
 
 static bool delete_download_file(const char *path, uint32_t id) {
-  if (file_remove(path) == 0 || errno == ENOENT)
+  if (file_trash(path))
     return true;
-  LOG_WARN("could not delete file for download %u (%s): %s", id, path,
-           strerror(errno));
+  LOG_WARN("could not trash file for download %u (%s)", id, path);
   return false;
 }
 

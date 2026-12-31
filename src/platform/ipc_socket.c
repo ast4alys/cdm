@@ -1741,9 +1741,15 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
           strncpy(opts.extra_headers, v->valuestring,
                   sizeof(opts.extra_headers) - 1);
         v = cJSON_GetObjectItemCaseSensitive(root, "expected_sha256");
-        if (cJSON_IsString(v) && v->valuestring)
-          strncpy(opts.expected_sha256, v->valuestring,
-                  sizeof(opts.expected_sha256) - 1);
+        if (v) {
+          const char *hex = cJSON_GetStringValue(v);
+          size_t n = hex ? strlen(hex) : 0;
+          if (!hex || (n && n != 32 && n != 40 && n != 64 && n != 128) ||
+              strspn(hex, "0123456789abcdefABCDEF") != n)
+            invalid_options = true;
+          else
+            memcpy(opts.expected_sha256, hex, n + 1);
+        }
         v = cJSON_GetObjectItemCaseSensitive(root, "speed_limit_bps");
         if (cJSON_IsNumber(v) && v->valuedouble > 0 &&
             v->valuedouble < (double)INT64_MAX)

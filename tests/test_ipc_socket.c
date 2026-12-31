@@ -1,3 +1,4 @@
+#include "trash_fixture.h"
 #include "../src/platform/ipc_socket.h"
 #include "../src/core/queue_manager.h"
 #include "../src/core/scheduler.h"
@@ -899,6 +900,7 @@ Test(ipc, duplicate_v2_add_returns_existing_id_without_second_row) {
 Test(ipc, remove_download_only_deletes_files_for_completed_rows) {
   char dir[] = "/tmp/cdm-remove-ipc-XXXXXX";
   cr_assert_not_null(mkdtemp(dir));
+  isolate_trash(dir);
   setenv("DOWNLOADMGR_ROOT", dir, 1);
   cr_assert_eq(db_init(":memory:"), 0);
   cr_assert_eq(ipc_server_start(), 0);
@@ -967,6 +969,8 @@ Test(ipc, remove_download_only_deletes_files_for_completed_rows) {
   ipc_server_stop();
   db_close();
   unlink(keep);
+  check_trashed_file(dir, "remove.bin");
+  clean_trash(dir);
   rmdir(dir);
   unsetenv("DOWNLOADMGR_ROOT");
 }

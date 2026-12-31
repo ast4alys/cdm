@@ -490,7 +490,8 @@ def check_cap_cancel(cdm, root, env, origin, output, config, database):
         time.sleep(0.3)
         command(cdm, env, "pause", str(first))
         wait_for(lambda: job_state(database, first) == "PAUSED", "capped job did not pause")
-        second = add(cdm, env, origin, output, "cap-small.bin", expected=BODY[:1024])
+        second = add(cdm, env, origin, output, "cap-small.bin", checksum=False,
+                     options=("--checksum", hashlib.sha512(BODY[:1024]).hexdigest()))
         wait_for(lambda: job_state(database, second) == "DONE",
                  "cancellation left a stale reservation in the global limiter", timeout=2.5)
 

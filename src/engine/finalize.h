@@ -12,11 +12,13 @@
 extern "C" {
 #endif
 
+bool engine_checksum_stream(FILE *file, const char *expected, uint64_t *bytes);
+
 /**
- * Verify the downloaded file against expected size and/or SHA‑256 hash.
+ * Verify the downloaded file against expected size and/or checksum.
  *
  * If expected_size is non‑zero, the actual file size must match exactly.
- * If expected_sha256_hex is non‑empty, the file’s SHA‑256 digest is
+ * If expected_sha256_hex is non‑empty, the file’s digest (selected by hex length) is
  * computed and compared (case‑insensitive).
  *
  * @param dest_path            Path to the downloaded file.

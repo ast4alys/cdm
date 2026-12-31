@@ -270,10 +270,6 @@ impl DaemonClient {
         self.retry(|client| client.assign_category(category, ids))
     }
 
-    pub fn remove(&mut self, id: u32, delete_file: bool) -> ipc::Result<IpcResult> {
-        self.retry(|client| client.remove_download(id, delete_file))
-    }
-
     /// Fetch the persisted request options for the details dialog.
     pub fn set_speed_limit(&mut self, id: u32, cap: u64) -> ipc::Result<ipc::IpcResult> {
         self.retry(|client| client.set_speed_limit(id, cap))
@@ -785,7 +781,12 @@ mod tests {
 
         // Removing a seeded history row broadcasts `REMOVED` (id != 0), which
         // exercises the subscribed listener and event framing end to end.
-        if daemon.remove(1, false).expect("remove echo").is_ok() {
+        if daemon
+            .command
+            .remove_download(1, false)
+            .expect("remove echo")
+            .is_ok()
+        {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             let mut seen = false;
             while std::time::Instant::now() < deadline && !seen {

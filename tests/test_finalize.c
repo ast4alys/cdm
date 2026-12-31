@@ -86,3 +86,23 @@ Test(finalize, quarantine_preserves_existing_name) {
   cr_assert_geq(n, 0); cr_assert_lt((size_t)n, sizeof(path));
   rmdir(path); rmdir(dir);
 }
+
+Test(finalize, verifies_supported_checksums) {
+  char path[] = "/tmp/cdm-checksum-XXXXXX";
+  int fd = mkstemp(path);
+  cr_assert_geq(fd, 0);
+  cr_assert_eq(write(fd, "abc", 3), 3);
+  close(fd);
+  char hashes[][129] = {
+    "900150983cd24fb0d6963f7d28e17f72",
+    "a9993e364706816aba3e25717850c26c9cd0d89d",
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+  };
+  for (size_t i = 0; i < sizeof(hashes) / sizeof(hashes[0]); ++i) {
+    cr_assert_eq(engine_finalize(path, 3, hashes[i]), 0);
+    hashes[i][0] = hashes[i][0] == '0' ? '1' : '0';
+    cr_assert_neq(engine_finalize(path, 3, hashes[i]), 0);
+  }
+  unlink(path);
+}

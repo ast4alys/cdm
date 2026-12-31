@@ -242,6 +242,20 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn undo_restores_a_list_removal(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        draw(cx);
+        let more = cx.debug_bounds("more-1").unwrap();
+        cx.simulate_click(more.center(), Modifiers::none());
+        draw(cx);
+        click_label(cx, "Remove from list");
+        assert!(cx.debug_bounds("more-1").is_none());
+        click_label(cx, "Undo");
+        assert!(cx.debug_bounds("more-1").is_some());
+        assert!(view.read_with(cx, |view, _| view.model.downloads.row(1).is_some()));
+    }
+
+    #[gpui_kit::test]
     fn row_delete_requires_confirmation(cx: &mut TestAppContext) {
         use crate::model::Dialog;
 
@@ -281,7 +295,7 @@ mod tests {
         cx.simulate_click(more.center(), Modifiers::none());
         draw(cx);
         click_label(cx, "Delete file");
-        click_label(cx, "Delete file");
+        click_label(cx, "Move to Trash");
         assert!(view.read_with(cx, |view, _| view.model.downloads.row(1).is_none()));
     }
 

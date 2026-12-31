@@ -915,6 +915,7 @@ pub enum DraftError {
     MissingFolder,
     InvalidFolder,
     InvalidUrl,
+    InvalidChecksum,
     InvalidSpeedLimit(SpeedLimitError),
     MissingName,
     ReservedCategory,
@@ -932,6 +933,9 @@ impl DraftError {
             DraftError::MissingFolder => "Enter a destination folder.",
             DraftError::InvalidFolder => "Enter a valid destination folder.",
             DraftError::InvalidUrl => "Enter a valid http:// or https:// URL.",
+            DraftError::InvalidChecksum => {
+                "Enter a hexadecimal MD5, SHA-1, SHA-256 or SHA-512 checksum."
+            }
             DraftError::InvalidSpeedLimit(error) => error.message(),
             DraftError::ReservedCategory => "Choose a name outside the built-in categories.",
             DraftError::MissingName => "A name is required.",
@@ -1010,6 +1014,12 @@ impl AddDownloadDraft {
         }
         if crate::platform::validate_download_path(std::path::Path::new(&self.folder)).is_err() {
             return Err(DraftError::InvalidFolder);
+        }
+        if !self.sha256.is_empty()
+            && (!matches!(self.sha256.len(), 32 | 40 | 64 | 128)
+                || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(DraftError::InvalidChecksum);
         }
         self.speed_limit
             .bytes_per_sec()
@@ -1243,6 +1253,9 @@ impl DialogState {
 /// The complete client-side UI model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
+    pending_removals: HashSet<u32>,
+    removing: HashSet<u32>,
+    removal_generation: u64,
     rows: Vec<DownloadRow>,
     queues: Vec<Queue>,
     categories: Vec<Category>,
@@ -1261,6 +1274,8 @@ impl Model {
     /// `gui_model_init()`: clears rows, queues, categories, and selection.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.undo_removals();
+        self.removing.clear();
         self.queues.clear();
         self.categories.clear();
         self.select(None);
@@ -1312,7 +1327,7 @@ impl Model {
         self.selected = self
             .rows
             .iter()
-            .filter(|row| self.filter.matches(row))
+            .filter(|row| self.filter.matches(row) && !self.removal_hidden(row.id))
             .map(|row| row.id)
             .collect();
         if self.anchor.is_none_or(|id| !self.selected.contains(&id)) {
@@ -1361,8 +1376,44 @@ impl Model {
         self.sort = sort;
     }
 
+    pub fn defer_removals(&mut self, ids: &[u32]) -> u64 {
+        self.pending_removals.extend(ids.iter().copied());
+        self.selected
+            .retain(|id| !self.pending_removals.contains(id));
+        self.anchor = self.anchor.filter(|id| !self.pending_removals.contains(id));
+        self.removal_generation += 1;
+        self.removal_generation
+    }
+
+    pub fn pending_removal_count(&self) -> usize {
+        self.pending_removals.len()
+    }
+
+    pub fn undo_removals(&mut self) {
+        self.pending_removals.clear();
+    }
+
+    pub fn take_removals(&mut self, generation: u64) -> Vec<u32> {
+        if self.removal_generation == generation {
+            let ids: Vec<_> = self.pending_removals.drain().collect();
+            self.removing.extend(ids.iter().copied());
+            ids
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn removal_failed(&mut self, id: u32) {
+        self.removing.remove(&id);
+    }
+
+    fn removal_hidden(&self, id: u32) -> bool {
+        self.pending_removals.contains(&id) || self.removing.contains(&id)
+    }
+
     pub fn visible_rows(&self) -> Vec<&DownloadRow> {
         let mut rows = self.filter.visible(&self.rows);
+        rows.retain(|row| !self.removal_hidden(row.id));
         self.sort.sort(&mut rows);
         rows
     }
@@ -1370,14 +1421,18 @@ impl Model {
     pub fn visible_count(&self) -> usize {
         self.rows
             .iter()
-            .filter(|row| self.filter.matches(row))
+            .filter(|row| self.filter.matches(row) && !self.removal_hidden(row.id))
             .count()
     }
 
     pub fn visible_active_count(&self) -> usize {
         self.rows
             .iter()
-            .filter(|row| row.status == Status::Active && self.filter.matches(row))
+            .filter(|row| {
+                row.status == Status::Active
+                    && self.filter.matches(row)
+                    && !self.removal_hidden(row.id)
+            })
             .count()
     }
 
@@ -1390,7 +1445,7 @@ impl Model {
         let visible: HashSet<_> = self
             .rows
             .iter()
-            .filter(|row| self.filter.matches(row))
+            .filter(|row| self.filter.matches(row) && !self.removal_hidden(row.id))
             .map(|row| row.id)
             .collect();
         self.selected.retain(|id| visible.contains(id));
@@ -1501,6 +1556,8 @@ impl Model {
 
     /// Removes the first row with `id` (`gui_model_remove_local_row`).
     pub fn remove_row(&mut self, id: u32) {
+        self.removing.remove(&id);
+        self.pending_removals.remove(&id);
         if let Some(index) = self.rows.iter().position(|row| row.id == id) {
             self.rows.remove(index);
         }
@@ -1904,6 +1961,28 @@ fn mock_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_grace_period_survives_snapshots_and_undo() {
+        let mut model = Model::new();
+        model.set_rows(vec![
+            row(1, Status::Done, "one"),
+            row(2, Status::Done, "two"),
+        ]);
+        let first = model.defer_removals(&[1]);
+        model.apply_snapshot(model.rows().to_vec());
+        assert_eq!(model.visible_rows().len(), 1);
+        let second = model.defer_removals(&[2]);
+        assert!(model.take_removals(first).is_empty());
+        model.undo_removals();
+        assert!(model.take_removals(second).is_empty());
+        assert_eq!(model.visible_rows().len(), 2);
+        let third = model.defer_removals(&[2]);
+        assert_eq!(model.take_removals(third), vec![2]);
+        assert_eq!(model.visible_rows().len(), 1);
+        model.removal_failed(2);
+        assert_eq!(model.visible_rows().len(), 2);
+    }
 
     fn row(id: u32, status: Status, name: &str) -> DownloadRow {
         DownloadRow::new(

@@ -102,8 +102,9 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
     } else if (strcmp(argv[i], "--referrer") == 0) {
       referrer = argv[i + 1];
       has_options = true;
-    } else if (strcmp(argv[i], "--sha256") == 0) {
+    } else if (strcmp(argv[i], "--checksum") == 0 || strcmp(argv[i], "--sha256") == 0) {
       sha256 = argv[i + 1];
+      if (strcmp(argv[i], "--sha256") == 0) valid &= strlen(sha256) == 64;
       has_options = true;
     } else if (strcmp(argv[i], "--queue") == 0) {
       valid &= parse_id(argv[i + 1], &queue_id);
@@ -2074,7 +2075,8 @@ int run_cli(int argc, char **argv) {
     bool has_opts =
         parse_add_options(argc, argv, first_opt_index, headers_buf,
                           sizeof(headers_buf), &opts, &valid_opts);
-    if (!valid_opts || (opts.queue_id && daemon_version < 5)) {
+    if (!valid_opts || (opts.expected_sha256 && strlen(opts.expected_sha256) != 64 && daemon_version < 24) ||
+        (opts.queue_id && daemon_version < 5)) {
       fprintf(stderr, "%s\n", tr("cli.error.add_options"));
       ipc_client_disconnect(sock);
       return 1;

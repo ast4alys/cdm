@@ -205,6 +205,10 @@ cdm log tail -n 50
 
 Replace the `example.invalid` URL with a real file URL. The optional argument to `cdm cli add` is a **directory**. Run `cdm cli` without a subcommand to see all CLI commands and flags. Run `cdm doctor` for the installed version, paths, daemon status, and recent log lines. Use `cdm log path` to find logs and `cdm config` to manage daemon settings.
 
+To verify a download, enter its checksum under **New download → Advanced** or pass `--checksum HEX` to `cdm cli add`. The digest length selects MD5, SHA-1, SHA-256, or SHA-512. Existing `--sha256 HEX` commands still work.
+
+In the desktop list, **Remove from list** offers **Undo** for six seconds. **Delete file** moves completed files to the Linux Trash or Windows Recycle Bin. If the move fails, the desktop asks whether to keep the entry or remove only the entry. Linux uses the `gio trash` command.
+
 For a protected download, enter the username and masked password under **New download → Advanced**, or pass `--user USER --password PASS` to `cdm cli add`. Basic is the default. Select **Use Digest, NTLM, or Kerberos** or pass `--auth negotiated` to use the methods supported by the daemon's libcurl. The dialog keeps passwords out of shell history and process arguments.
 
 Use **Manage queues** in the desktop sidebar or create a queue from the CLI.

@@ -40,8 +40,8 @@ def main() -> int:
         )
         return 1
 
-    assert c_version == 23, f"Update the protocol 23 fixtures for v{c_version}"
-    assert struct.pack("<H", c_version) == b"\x17\x00"
+    assert c_version == 24, f"Update the protocol 24 fixtures for v{c_version}"
+    assert struct.pack("<H", c_version) == b"\x18\x00"
     assert re.search(r"typedef struct\s*\{\s*uint32_t length;\s*MsgType type;\s*\} MsgHeader;", header)
     for c_name, rust_name, wire in (
         ("MSG_REPLACE_ADDRESS_V1", "ReplaceAddressV1", b"\0\0\0\0\x53\0\0\0"),

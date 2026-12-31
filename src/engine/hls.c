@@ -1044,6 +1044,7 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
 #include "../utils/log.h"
 #include "../utils/path.h"
 #include "worker_pool.h"
+#include "finalize.h"
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <stdio.h>
@@ -2543,9 +2544,10 @@ static int run_asset_playlist(Download *d, const char *destination,
       }
     }
     if (all_ok && checksum) {
-      char hash[65];
-      all_ok = digest_asset(stage, finished, hash, &bytes);
-      if (all_ok && strcasecmp(hash, r->expected_sha256) != 0) {
+      FILE *input = read_asset(stage, finished, &bytes);
+      all_ok = engine_checksum_stream(input, r->expected_sha256, &bytes);
+      if (input) fclose(input);
+      if (!all_ok) {
         all_ok = false;
         result = -2;
       }
@@ -2614,8 +2616,10 @@ static int run_asset_playlist(Download *d, const char *destination,
     bool checksum = !provided && r && r->expected_sha256[0];
     char hash[65];
     if (all_ok && checksum) {
-      all_ok = digest_file(finished, hash, &bytes);
-      if (all_ok && strcasecmp(hash, r->expected_sha256) != 0) {
+      FILE *input = read_owned_file(finished, &bytes);
+      all_ok = engine_checksum_stream(input, r->expected_sha256, &bytes);
+      if (input) fclose(input);
+      if (!all_ok) {
         all_ok = false;
         result = -2;
       }
@@ -2627,7 +2631,7 @@ static int run_asset_playlist(Download *d, const char *destination,
     if (all_ok && current.st_size != 0) {
       char published_hash[65];
       uint64_t published_size = 0;
-      all_ok = (checksum || digest_file(finished, hash, &bytes)) &&
+      all_ok = digest_file(finished, hash, &bytes) &&
                digest_file(destination, published_hash, &published_size) &&
                published_size == bytes && strcmp(published_hash, hash) == 0;
       if (!all_ok)

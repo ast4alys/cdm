@@ -62,9 +62,13 @@ bool file_download_partial_path(const char *dest, uint32_t id, char *out,
 #include <libgen.h>
 #include <limits.h>
 #include <string.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern char **environ;
 
 int file_ensure_directory(const char *path) {
   if (!path || path[0] == '\0')
@@ -342,6 +346,24 @@ uint64_t file_get_size(const char *path) {
 }
 
 void file_close(FileHandle fd) { close(fd); }
+
+bool file_trash(const char *path) {
+  struct stat st;
+  if (lstat(path, &st) != 0) return errno == ENOENT;
+  if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) return false;
+  char absolute[PATH_MAX];
+  if (!file_absolute_path(path, absolute, sizeof(absolute))) return false;
+  char *args[] = {"gio", "trash", "--", absolute, NULL};
+  pid_t pid;
+  if (posix_spawnp(&pid, "gio", NULL, NULL, args, environ) != 0) return false;
+  int status;
+  pid_t finished;
+  do {
+    finished = waitpid(pid, &status, 0);
+  } while (finished < 0 && errno == EINTR);
+  return finished == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int file_remove(const char *path) { return unlink(path); }
 FILE *file_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 int file_rename(const char *from, const char *to) { return rename(from, to); }
@@ -473,6 +495,8 @@ int file_write_new_path(const char *path, bool (*writer)(const char *, void *),
 #include <share.h>
 #include <sddl.h>
 #include <windows.h>
+#include <shellapi.h>
+#include <shobjidl.h>
 #include <bcrypt.h>
 #include <wchar.h>
 #include "file_io_windows.h"
@@ -493,6 +517,46 @@ wchar_t *file_wide_path(const char *path) {
     return NULL;
   }
   return wide;
+}
+
+bool file_trash(const char *path) {
+  wchar_t *wide = file_wide_path(path);
+  if (!wide) return false;
+  DWORD attrs = GetFileAttributesW(wide);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    DWORD error = GetLastError();
+    free(wide);
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+  }
+  if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+    free(wide);
+    return false;
+  }
+  HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  IFileOperation *operation = NULL;
+  IShellItem *item = NULL;
+  HRESULT hr = init;
+  if (SUCCEEDED(hr))
+    hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IFileOperation, (void **)&operation);
+  if (SUCCEEDED(hr))
+    hr = operation->lpVtbl->SetOperationFlags(operation,
+        FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING | FOF_NO_CONNECTED_ELEMENTS |
+        FOF_NO_UI | FOFX_EARLYFAILURE);
+  if (SUCCEEDED(hr))
+    hr = SHCreateItemFromParsingName(wide, NULL, &IID_IShellItem, (void **)&item);
+  if (SUCCEEDED(hr))
+    hr = operation->lpVtbl->DeleteItem(operation, item, NULL);
+  if (SUCCEEDED(hr))
+    hr = operation->lpVtbl->PerformOperations(operation);
+  BOOL aborted = TRUE;
+  if (SUCCEEDED(hr))
+    hr = operation->lpVtbl->GetAnyOperationsAborted(operation, &aborted);
+  if (item) item->lpVtbl->Release(item);
+  if (operation) operation->lpVtbl->Release(operation);
+  if (SUCCEEDED(init)) CoUninitialize();
+  free(wide);
+  return SUCCEEDED(hr) && !aborted;
 }
 
 int file_remove(const char *path) {

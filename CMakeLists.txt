@@ -328,7 +328,7 @@ endif()
 
 if(WIN32)
     target_link_libraries(downloadmgr_core PUBLIC
-        ws2_32 comdlg32 ole32 shell32 advapi32 bcrypt)
+        ws2_32 comdlg32 ole32 uuid shell32 advapi32 bcrypt)
 elseif(UNIX)
     target_link_libraries(downloadmgr_core PUBLIC pthread)
 endif()

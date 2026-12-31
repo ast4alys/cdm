@@ -4,7 +4,7 @@
 #include "finalize.h"
 
 #include "../platform/file_io.h"
-#include "../platform/sha256.h"
+#include <openssl/evp.h>
 #include "../utils/log.h"
 
 #include <stdbool.h>
@@ -44,35 +44,34 @@ static bool hex_equals_ci(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
-/**
- * Compute the SHA‑256 hash of a file and return its hex representation.
- *
- * Reads the file in fixed‑size chunks to avoid excessive memory usage.
- *
- * @param fp       Open file to hash.
- * @param out_hex  Output buffer (at least 65 bytes).  Filled with the
- *                 null‑terminated hex digest.
- * @return 0 on success, -1 on read error.
- */
-static int compute_sha256_hex(FILE *fp, char out_hex[65]) {
-  if (!fp)
-    return -1;
-
-  SHA256_CTX ctx;
-  sha256_init(&ctx);
-
-  uint8_t buf[HASH_READ_BUF_SIZE];
+bool engine_checksum_stream(FILE *file, const char *expected, uint64_t *bytes) {
+  if (!file || !expected) return false;
+  const EVP_MD *algorithm;
+  switch (strlen(expected)) {
+  case 32: algorithm = EVP_md5(); break;
+  case 40: algorithm = EVP_sha1(); break;
+  case 64: algorithm = EVP_sha256(); break;
+  case 128: algorithm = EVP_sha512(); break;
+  default: return false;
+  }
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  bool ok = ctx && EVP_DigestInit_ex(ctx, algorithm, NULL) == 1;
+  unsigned char buf[HASH_READ_BUF_SIZE], digest[EVP_MAX_MD_SIZE];
+  uint64_t total = 0;
   size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
-    sha256_update(&ctx, buf, n);
-
-  if (ferror(fp))
-    return -1;
-
-  uint8_t digest[SHA256_BLOCK_SIZE];
-  sha256_final(&ctx, digest);
-  sha256_to_hex(digest, out_hex);
-  return 0;
+  while (ok && (n = fread(buf, 1, sizeof(buf), file)) > 0) {
+    ok = EVP_DigestUpdate(ctx, buf, n) == 1;
+    total += n;
+  }
+  unsigned int size = 0;
+  ok = ok && !ferror(file) && EVP_DigestFinal_ex(ctx, digest, &size) == 1;
+  EVP_MD_CTX_free(ctx);
+  if (!ok) return false;
+  char hex[EVP_MAX_MD_SIZE * 2 + 1];
+  for (unsigned i = 0; i < size; ++i)
+    snprintf(hex + i * 2, 3, "%02x", digest[i]);
+  if (bytes) *bytes = total;
+  return hex_equals_ci(hex, expected);
 }
 
 static int verify_output(const char *dest_path, uint64_t actual_size,
@@ -85,16 +84,8 @@ static int verify_output(const char *dest_path, uint64_t actual_size,
   }
 
   if (expected_sha256_hex && expected_sha256_hex[0] != '\0') {
-    char actual_hex[65];
-    if (compute_sha256_hex(file, actual_hex) != 0) {
-      LOG_ERROR("Could not read %s to verify checksum", dest_path);
-      return -1;
-    }
-    LOG_INFO("Actual SHA256: %s", actual_hex);
-    LOG_INFO("Expected SHA256: %s", expected_sha256_hex);
-    if (!hex_equals_ci(actual_hex, expected_sha256_hex)) {
-      LOG_ERROR("Checksum mismatch for %s: expected %s, got %s", dest_path,
-                expected_sha256_hex, actual_hex);
+    if (!engine_checksum_stream(file, expected_sha256_hex, NULL)) {
+      LOG_ERROR("Checksum verification failed for %s", dest_path);
       return -1;
     }
     LOG_INFO("Checksum verified for %s", dest_path);

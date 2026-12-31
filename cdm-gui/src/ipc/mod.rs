@@ -49,7 +49,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 /// Protocol version advertised by this client's build of the daemon.
-pub const PROTOCOL_VERSION: u16 = 23;
+pub const PROTOCOL_VERSION: u16 = 24;
 
 /// Maximum request payload accepted by the daemon (`IPC_MAX_FRAME_SIZE`).
 pub const MAX_FRAME_SIZE: u32 = 32 * 1024;
@@ -736,6 +736,18 @@ pub fn encode_add_download(
             dest_path.len(),
             MAX_PATH_LEN - 1
         )));
+    }
+    if version < 24
+        && options
+            .expected_sha256
+            .as_ref()
+            .is_some_and(|hex| !hex.is_empty() && hex.len() != 64)
+    {
+        return Err(IpcError::Unsupported {
+            feature: "additional checksums",
+            required: 24,
+            daemon: version,
+        });
     }
     if options.queue_id > 0 && version < 5 {
         return Err(IpcError::Unsupported {
@@ -1608,10 +1620,11 @@ impl IpcClient {
 
     /// `MSG_REMOVE_DOWNLOAD` (protocol v4+).
     pub fn remove_download(&mut self, id: u32, delete_file: bool) -> Result<IpcResult> {
-        if self.version < 4 {
+        let required = if delete_file { 24 } else { 4 };
+        if self.version < required {
             return Err(IpcError::Unsupported {
                 feature: "remove_download",
-                required: 4,
+                required,
                 daemon: self.version,
             });
         }
@@ -1656,7 +1669,7 @@ impl IpcClient {
             cookie: read_string(&mut self.stream, 1024)?,
             referrer: read_string(&mut self.stream, 2048)?,
             extra_headers: read_string(&mut self.stream, 4096)?,
-            expected_sha256: read_string(&mut self.stream, 65)?,
+            expected_sha256: read_string(&mut self.stream, 129)?,
             speed_limit_bps: read_u64(&mut self.stream)?,
             ..DownloadDetails::default()
         };

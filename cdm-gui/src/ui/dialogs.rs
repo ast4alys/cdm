@@ -457,7 +457,7 @@ impl RootView {
                 .title(title.clone())
                 .child(
                     gpui_kit::component::checkbox::Checkbox::new("delete-completed-files")
-                        .label("Also delete completed files from disk")
+                        .label("Also move completed files to Trash or Recycle Bin")
                         .checked(checked)
                         .on_change(move |checked, window, cx| {
                             checkbox_state.update(cx, |state, _| *state = *checked);
@@ -504,6 +504,51 @@ impl RootView {
                     .then_some((id, delete_files && row.status.is_done()))
             })
             .collect();
+        let (files, list): (Vec<_>, Vec<_>) = requests.into_iter().partition(|&(_, file)| file);
+        let ids: Vec<_> = list.into_iter().map(|(id, _)| id).collect();
+        self.defer_list_removals(&ids, window, cx);
+        self.commit_removals(files, window, cx);
+    }
+
+    pub(super) fn defer_list_removals(
+        &mut self,
+        ids: &[u32],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let generation = self.model.downloads.defer_removals(ids);
+        cx.notify();
+        cx.spawn_in(window, async move |root, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(6))
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    let ids = root.model.downloads.take_removals(generation);
+                    root.commit_removals(
+                        ids.into_iter().map(|id| (id, false)).collect(),
+                        window,
+                        cx,
+                    );
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn commit_removals(
+        &mut self,
+        requests: Vec<(u32, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
         if !self.live {
             for (id, _) in requests {
                 self.model.downloads.remove_row(id);
@@ -511,20 +556,35 @@ impl RootView {
             cx.notify();
             return;
         }
-        let count = ids.len();
-        let request =
-            cx.background_spawn(async move { crate::daemon::remove_downloads(&requests) });
+        let request = cx.background_spawn(async move {
+            let removed: std::collections::HashSet<_> = crate::daemon::remove_downloads(&requests)
+                .into_iter()
+                .collect();
+            let failed = requests
+                .into_iter()
+                .filter(|(id, _)| !removed.contains(id))
+                .collect::<Vec<_>>();
+            (removed, failed)
+        });
         cx.spawn_in(window, async move |root, cx| {
-            let removed = request.await;
-            let failed = count.saturating_sub(removed.len());
+            let (removed, failed) = request.await;
             let _ = cx.update(|window, cx| {
                 let _ = root.update(cx, |root, cx| {
                     for id in removed {
                         root.model.downloads.remove_row(id);
                     }
-                    if failed > 0 {
+                    for &(id, _) in &failed {
+                        root.model.downloads.removal_failed(id);
+                    }
+                    if failed.first().is_some_and(|(_, trash)| *trash) {
+                        let ids = failed.into_iter().map(|(id, _)| id).collect();
+                        root.confirm_list_only(ids, window, cx);
+                    } else if !failed.is_empty() {
                         window.push_notification(
-                            Notification::error(format!("Could not remove {failed} downloads.")),
+                            Notification::error(format!(
+                                "Could not remove {} downloads.",
+                                failed.len()
+                            )),
                             cx,
                         );
                     }
@@ -558,7 +618,7 @@ impl RootView {
         self.delete_confirm_id = Some(id);
 
         let filename = path
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .filter(|name| !name.is_empty())
             .unwrap_or(&path)
@@ -572,9 +632,9 @@ impl RootView {
                 .icon(IconName::TriangleAlert)
                 .title(format!("Delete \"{filename}\"?"))
                 .description(
-                    "This removes the download from the list and permanently deletes the file if it’s still on disk.",
+                    "Move the downloaded file to Trash or Recycle Bin and remove it from the list.",
                 )
-                .ok_text("Delete file")
+                .ok_text("Move to Trash")
                 .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
@@ -654,21 +714,31 @@ impl RootView {
         dialogs.delete_confirm_path.clear();
         dialogs.close();
         if let Some(id) = id {
-            let removed = match self.daemon.as_mut() {
-                Some(daemon) => daemon.remove(id, true).is_ok_and(|result| result.is_ok()),
-                None => !self.live,
-            };
-            if removed {
-                self.model.downloads.remove_row(id);
-                self.model.downloads.sync_selection();
-            } else {
-                window.push_notification(
-                    Notification::error("Could not delete the downloaded file."),
-                    cx,
-                );
-            }
+            self.commit_removals(vec![(id, true)], window, cx);
         }
         cx.notify();
+    }
+
+    fn confirm_list_only(&self, ids: Vec<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let title = if ids.len() == 1 {
+            "Remove the list entry only?".to_string()
+        } else {
+            format!("Remove {} list entries only?", ids.len())
+        };
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let weak = weak.clone();
+            let ids = ids.clone();
+            alert.title(title.clone())
+                .description("Moving the files to Trash or Recycle Bin failed. Cancel to keep the entries and retry, or remove them from the list.")
+                .ok_text("Remove from list").show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    if let Some(root) = weak.upgrade() {
+                        root.update(cx, |root, cx| root.defer_list_removals(&ids, window, cx));
+                    }
+                    true
+                })
+        });
     }
 }
 
@@ -697,7 +767,7 @@ impl AddField {
             Self::Username => 127,
             Self::Password => 255,
             Self::Headers => 4096,
-            Self::Sha256 => 65,
+            Self::Sha256 => usize::MAX,
         }
     }
 
@@ -830,7 +900,7 @@ impl AddDownloadDialog {
         let cookie = new_input(window, cx, &draft.cookie, "session=…");
         let referrer = new_input(window, cx, &draft.referrer, "https://example.com/page");
         let headers = new_input(window, cx, &draft.headers, "Authorization: Bearer …");
-        let sha256 = new_input(window, cx, &draft.sha256, "Optional checksum");
+        let sha256 = new_input(window, cx, &draft.sha256, "MD5, SHA-1, SHA-256 or SHA-512");
         let speed = cx.new(|cx| {
             BandwidthControl::new(&root, Scope::Download, &draft.speed_limit, window, cx)
         });
@@ -956,6 +1026,7 @@ impl AddDownloadDialog {
             let target = match error {
                 Some(DraftError::MissingUrl | DraftError::InvalidUrl) => Some(&self.url),
                 Some(DraftError::MissingFolder | DraftError::InvalidFolder) => Some(&self.folder),
+                Some(DraftError::InvalidChecksum) => Some(&self.sha256),
                 _ => None,
             };
             root.update(cx, |root, cx| root.submit_add_download(window, cx));
@@ -1140,7 +1211,7 @@ impl Render for AddDownloadDialog {
                         .child(field("Cookie", "add-cookie", &self.cookie))
                         .child(field("Referrer", "add-referrer", &self.referrer))
                         .child(field("Extra headers", "add-headers", &self.headers))
-                        .child(field("SHA-256", "add-sha256", &self.sha256))
+                        .child(field("Checksum", "add-sha256", &self.sha256))
                         .child(components::field(
                             "Queue",
                             Select::new(&self.queue)
@@ -1402,7 +1473,7 @@ fn details_body(
             ("Cookie", details.cookie.clone()),
             ("Referrer", details.referrer.clone()),
             ("Extra headers", details.extra_headers.clone()),
-            ("Expected SHA-256", details.expected_sha256.clone()),
+            ("Expected checksum", details.expected_sha256.clone()),
             ("Auth user", details.auth_user.clone()),
         ];
         if !details.auth_user.is_empty() || details.has_password {
@@ -1458,7 +1529,7 @@ fn detail_line(label: &'static str, value: &str, cx: &App) -> Div {
 /// with unsafe names replaced by a generic file name.
 pub(crate) fn filename_from_url(url: &str) -> String {
     let trimmed = url.split(['?', '#']).next().unwrap_or("");
-    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let name = if name.is_empty() {
         "download.bin"
     } else {
@@ -1851,7 +1922,7 @@ mod tests {
             view.open_add_download(window, cx);
             view.model.downloads.dialogs.add.advanced = true;
             view.model.downloads.dialogs.add.cookie = "session=1".to_string();
-            view.model.downloads.dialogs.add.sha256 = "abc123".to_string();
+            view.model.downloads.dialogs.add.sha256 = "ab".repeat(64);
             view.model.downloads.dialogs.add.speed_limit =
                 crate::model::bandwidth::BandwidthLimit::from_bytes(1024);
             cx.notify();

@@ -95,7 +95,7 @@ typedef enum {
   MSG_SET_SPEED_LIMIT_V1 = 89, // uint32 download ID followed by uint64 bytes/sec
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 23
+#define IPC_PROTOCOL_VERSION 24
 #define IPC_REFRESH_MISMATCH 4 // replacement requires explicit restart
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u

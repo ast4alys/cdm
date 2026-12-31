@@ -14,7 +14,6 @@ use gpui_kit::{AppContext as _, Context, Window};
 use std::path::Path;
 
 use super::RootView;
-use super::root::command_applies;
 
 /// Actions offered by the row command policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,15 +453,7 @@ impl RootView {
                 self.show_details(row_id, window, cx);
             }
             RowCommand::Remove => {
-                let removed = command_applies(
-                    self.daemon
-                        .as_mut()
-                        .map(|daemon| daemon.remove(row_id, false)),
-                );
-                if removed {
-                    self.model.downloads.remove_row(row_id);
-                    self.model.downloads.sync_selection();
-                }
+                self.defer_list_removals(&[row_id], window, cx);
             }
             RowCommand::DeleteFile => {
                 self.open_delete_confirm(row_id, window, cx);

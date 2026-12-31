@@ -546,7 +546,7 @@ mod tests {
 
                 window.click(("edit-queue", 2u32), cx);
                 assert!(window.try_find("queue-command").is_some());
-                assert_eq!(window.find("queue-start").value().as_deref(), Some("23:00"));
+                assert_eq!(window.find("queue-start").value(), Some("23:00"));
                 window.click("queue-action", cx);
                 window.press("up", cx);
                 window.press("enter", cx);

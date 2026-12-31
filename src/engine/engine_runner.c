@@ -699,7 +699,7 @@ static int engine_run_download_impl(struct Download *d) {
   LOG_INFO("Starting download %u", d->id);
 
   if (request && request->expected_sha256[0])
-    LOG_INFO("Download %u will verify SHA-256: %s", d->id,
+    LOG_INFO("Download %u will verify checksum: %s", d->id,
              request->expected_sha256);
 
   if (!is_valid_url(d->url)) {

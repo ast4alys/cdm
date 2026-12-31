@@ -1,3 +1,4 @@
+#include "trash_fixture.h"
 #include "../src/persistence/db.h"
 #include <sqlite3.h>
 #include <criterion/criterion.h>
@@ -228,6 +229,7 @@ Test(db, insert_download_and_chunks) {
 Test(db, delete_download_removes_chunks_and_optionally_file) {
   char dir[] = "/tmp/cdm-delete-db-XXXXXX";
   cr_assert_not_null(mkdtemp(dir));
+  isolate_trash(dir);
   char keep[256], remove_path[256];
   snprintf(keep, sizeof(keep), "%s/keep.bin", dir);
   snprintf(remove_path, sizeof(remove_path), "%s/remove.bin", dir);
@@ -236,6 +238,7 @@ Test(db, delete_download_removes_chunks_and_optionally_file) {
   fclose(file);
   file = fopen(remove_path, "wb");
   cr_assert_not_null(file);
+  cr_assert_eq(fwrite("payload", 1, 7, file), 7);
   fclose(file);
   cr_assert_eq(db_insert_download(201, "http://127.0.0.1/keep", keep, NULL), 0);
   cr_assert_eq(db_insert_chunk(201, 0, 100), 0);
@@ -252,7 +255,32 @@ Test(db, delete_download_removes_chunks_and_optionally_file) {
   cr_assert_eq(access(remove_path, F_OK), -1);
   cr_assert_eq(db_load_chunks(202, chunks, 2), 0);
   unlink(keep);
+  char trashed[256];
+  snprintf(trashed, sizeof(trashed), "%s/Trash/files/remove.bin", dir);
+  file = fopen(trashed, "rb");
+  cr_assert_not_null(file);
+  char contents[8] = {0};
+  cr_assert_eq(fread(contents, 1, 7, file), 7);
+  cr_assert_str_eq(contents, "payload");
+  fclose(file);
+  check_trashed_file(dir, "remove.bin");
+  clean_trash(dir);
   rmdir(dir);
+}
+
+Test(db, unavailable_trash_preserves_file_and_row_for_list_only_retry) {
+  char path[] = "/tmp/cdm-trash-unavailable-XXXXXX";
+  int fd = mkstemp(path);
+  cr_assert_geq(fd, 0);
+  close(fd);
+  cr_assert_eq(db_insert_download(205, "https://example.invalid/file", path, NULL), 0);
+  cr_assert_eq(db_update_status(205, "DONE"), 0);
+  cr_assert_eq(setenv("PATH", "/nonexistent-cdm-trash-helper", 1), 0);
+  cr_assert_eq(db_delete_download(205, 1), -1);
+  cr_assert_eq(db_count_downloads_total(), 1);
+  cr_assert_eq(db_delete_download(205, 0), 0);
+  cr_assert_eq(access(path, F_OK), 0);
+  unlink(path);
 }
 
 Test(db, delete_download_requires_completion_and_tolerates_a_missing_file) {
@@ -630,6 +658,7 @@ Test(db, version_nineteen_restores_saved_stream_layout) {
 
 Test(db, media_completion_persists_and_deletes_companion) {
  char directory[]="/tmp/cdm-media-db-XXXXXX";cr_assert_not_null(mkdtemp(directory));
+  isolate_trash(directory);
  char video[256],audio[256];int n=snprintf(video,sizeof(video),"%s/video.mp4",directory);cr_assert_gt(n,0);cr_assert_lt((size_t)n,sizeof(video));
  n=snprintf(audio,sizeof(audio),"%s/audio.m4a",directory);cr_assert_gt(n,0);cr_assert_lt((size_t)n,sizeof(audio));
  FILE *f=fopen(video,"wb");cr_assert_not_null(f);fclose(f);f=fopen(audio,"wb");cr_assert_not_null(f);fclose(f);
@@ -638,7 +667,11 @@ Test(db, media_completion_persists_and_deletes_companion) {
  cr_assert_eq(db_complete_media_outputs(404,video,audio,20),0);
  DbDownloadRow row={0};cr_assert_eq(db_list_all_downloads(&row,1),1);cr_assert_str_eq(row.status,"QUEUED");cr_assert_eq(row.total_size,20);
  cr_assert_eq(db_update_status(404,"DONE"),0);
- cr_assert_eq(db_delete_download(404,1),0);cr_assert_eq(access(video,F_OK),-1);cr_assert_eq(access(audio,F_OK),-1);rmdir(directory);
+ cr_assert_eq(db_delete_download(404,1),0);cr_assert_eq(access(video,F_OK),-1);cr_assert_eq(access(audio,F_OK),-1);
+  check_trashed_file(directory, "video.mp4");
+  check_trashed_file(directory, "audio.m4a");
+  clean_trash(directory);
+  rmdir(directory);
 }
 
 Test(db, site_grab_flag_and_sanitized_error_survive_restore) {

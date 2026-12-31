@@ -133,6 +133,8 @@ uint64_t file_get_size(const char *path);
 /** Close a file handle. */
 void file_close(FileHandle fd);
 
+/** Move a downloaded file to the OS trash. A missing file is already handled. */
+bool file_trash(const char *path);
 /** Remove a UTF-8 file path. Returns 0 on success, or -1 and sets errno. */
 int file_remove(const char *path);
 

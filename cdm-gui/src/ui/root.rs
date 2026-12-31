@@ -1382,51 +1382,6 @@ impl RootView {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui_kit::TestAppContext;
-    use gpui_kit::test::TestWindowExt as _;
-
-    #[gpui_kit::test]
-    fn clipboard_review_prefills_add_without_opening_it_automatically(cx: &mut TestAppContext) {
-        let (view, cx) = crate::ui::add_root_window(cx);
-        let executor = cx.executor();
-        cx.write_to_clipboard(ClipboardItem::new_string("https://example.test/old".into()));
-        view.update(cx, |view, cx| view.watch_clipboard(true, cx));
-        cx.run_until_parked();
-        executor.advance_clock(Duration::from_secs(1));
-        assert!(view.read_with(cx, |view, _| view.clipboard_offer.is_none()));
-
-        let url = "https://example.test/download.zip";
-        cx.write_to_clipboard(ClipboardItem::new_string(url.into()));
-        executor.advance_clock(Duration::from_secs(1));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
-        cx.update(|window, cx| window.click("clipboard-review", cx));
-        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-        assert_eq!(
-            view.read_with(cx, |view, _| view.model.downloads.dialogs.add.url.clone()),
-            url
-        );
-
-        view.update(cx, |view, cx| view.watch_clipboard(false, cx));
-        cx.write_to_clipboard(ClipboardItem::new_string("https://example.test/new".into()));
-        executor.advance_clock(Duration::from_secs(1));
-        assert!(view.read_with(cx, |view, _| view.clipboard_offer.is_none()));
-    }
-}
-
-/// A command "applies" when the daemon accepted it, or when there is no daemon
-/// and the optimistic preview should stand in for it.
-pub(super) fn command_applies(result: Option<crate::ipc::Result<crate::ipc::IpcResult>>) -> bool {
-    match result {
-        Some(Ok(result)) => result.is_ok(),
-        Some(Err(_)) => false,
-        None => true,
-    }
-}
-
 /// Build the initial model from the live daemon. When no daemon answers the
 /// model is empty and marked disconnected; the sync loop retries the socket.
 fn connect_live() -> (AppModel, Option<DaemonClient>) {
@@ -1577,6 +1532,26 @@ impl Render for RootView {
                                     cx,
                                 ))
                                 .children(self.clipboard_prompt(cx))
+                                .when(self.model.downloads.pending_removal_count() > 0, |pane| {
+                                    pane.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .px_4()
+                                            .child(format!(
+                                                "Removed from list ({})",
+                                                self.model.downloads.pending_removal_count()
+                                            ))
+                                            .child(
+                                                super::components::button("undo-removal")
+                                                    .ghost()
+                                                    .label("Undo")
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.model.downloads.undo_removals();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                })
                                 .child(table::download_list(
                                     &self.model,
                                     &self.list_focus,
@@ -1613,5 +1588,40 @@ impl Render for RootView {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
+
+    #[gpui_kit::test]
+    fn clipboard_review_prefills_add_without_opening_it_automatically(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        let executor = cx.executor();
+        cx.write_to_clipboard(ClipboardItem::new_string("https://example.test/old".into()));
+        view.update(cx, |view, cx| view.watch_clipboard(true, cx));
+        cx.run_until_parked();
+        executor.advance_clock(Duration::from_secs(1));
+        assert!(view.read_with(cx, |view, _| view.clipboard_offer.is_none()));
+
+        let url = "https://example.test/download.zip";
+        cx.write_to_clipboard(ClipboardItem::new_string(url.into()));
+        executor.advance_clock(Duration::from_secs(1));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.update(|window, cx| window.click("clipboard-review", cx));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.dialogs.add.url.clone()),
+            url
+        );
+
+        view.update(cx, |view, cx| view.watch_clipboard(false, cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("https://example.test/new".into()));
+        executor.advance_clock(Duration::from_secs(1));
+        assert!(view.read_with(cx, |view, _| view.clipboard_offer.is_none()));
     }
 }
