@@ -11,7 +11,7 @@ output=$(cd "$1" && pwd)
 cd "$(dirname "$0")"
 mkdir -p "$output/screens"
 cp screens/cdm-light.png screens/cdm-dark.png "$output/screens/"
-cp index.html styles.css downloads.js "$output/"
+cp index.html styles.css downloads.js interface.js "$output/"
 cp ../resources/cdm.svg ../assets/fonts/Inter-Regular.ttf \
     ../assets/fonts/Inter-SemiBold.ttf ../assets/fonts/JetBrainsMono-Regular.ttf \
     ../assets/fonts/LICENSE-Inter.txt ../assets/fonts/LICENSE-JetBrainsMono.txt \
