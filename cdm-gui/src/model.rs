@@ -34,6 +34,26 @@ pub const MAX_SEARCH_CHARS: usize = 255;
 /// `UINT64_MAX` in `IpcProgressV2` means "no estimate".
 pub const UNKNOWN_ETA: u64 = u64::MAX;
 
+pub(crate) fn estimated_progress_fraction(
+    received: u64,
+    reported: f32,
+    hinted_total: u64,
+    speed: u64,
+    eta: u64,
+) -> Option<f32> {
+    if reported.is_finite() && reported > 0.0 {
+        return Some(reported.min(0.99));
+    }
+    let total = if hinted_total > received {
+        hinted_total as f64
+    } else if received > 0 && speed > 0 && (1..UNKNOWN_ETA).contains(&eta) {
+        received as f64 + speed as f64 * eta as f64
+    } else {
+        return None;
+    };
+    Some((received as f64 / total).min(0.99) as f32)
+}
+
 pub(crate) fn transfer_eta_seconds(
     total: u64,
     received: u64,
@@ -1169,6 +1189,7 @@ pub enum Dialog {
 /// All modal state and in-progress drafts (`UiState` dialog fields).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DialogState {
+    pub(crate) job_speed: BandwidthLimit,
     pub active: Option<Dialog>,
     pub add: AddDownloadDraft,
     pub queue: QueueDraft,

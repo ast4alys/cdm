@@ -40,6 +40,7 @@ pub(crate) enum SpeedLimitError {
     InvalidAmount,
     TooLow,
     TooHigh,
+    JobTooHigh,
 }
 
 impl SpeedLimitError {
@@ -47,6 +48,7 @@ impl SpeedLimitError {
         match self {
             Self::InvalidAmount => "Enter a positive number, such as 1.5.",
             Self::TooLow => "Enter a speed of at least 1 B/s.",
+            Self::JobTooHigh => "Enter a speed of at most 9223372036854775807 B/s.",
             Self::TooHigh => "Enter a speed of at most 1,000,000,000 B/s.",
         }
     }
@@ -77,13 +79,15 @@ impl BandwidthLimit {
 
         // Use the largest unit that represents this rate exactly with up to
         // two decimals, so a settings round trip never changes the limit.
-        let scaled = bytes * 100;
+        let scaled = u128::from(bytes) * 100;
         let unit = SpeedUnit::ALL
             .into_iter()
             .rev()
-            .find(|unit| bytes >= unit.multiplier() && scaled.is_multiple_of(unit.multiplier()))
+            .find(|unit| {
+                bytes >= unit.multiplier() && scaled.is_multiple_of(u128::from(unit.multiplier()))
+            })
             .unwrap_or(SpeedUnit::Bytes);
-        let amount = scaled / unit.multiplier();
+        let amount = scaled / u128::from(unit.multiplier());
         let whole = amount / 100;
         let fraction = amount % 100;
         let amount = match fraction {
@@ -99,18 +103,26 @@ impl BandwidthLimit {
     }
 
     pub(crate) fn bytes_per_sec(&self) -> Result<u64, SpeedLimitError> {
-        if !self.enabled {
+        self.bytes_per_sec_with_max(MAX_SPEED_LIMIT)
+    }
+
+    pub(crate) fn bytes_per_sec_with_max(&self, max: u64) -> Result<u64, SpeedLimitError> {
+        let job = max == i64::MAX as u64;
+        if !job && !self.enabled {
             return Ok(0);
         }
         let amount = self.amount.trim_matches(speed_space);
+        if job && amount.is_empty() {
+            return Ok(0);
+        }
         if !amount
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b'.')
         {
             return Err(SpeedLimitError::InvalidAmount);
         }
-        match parse_speed_limit(&format!("{amount} {}", self.unit.label()))? {
-            0 => Err(SpeedLimitError::TooLow),
+        match parse_speed_limit(&format!("{amount} {}", self.unit.label()), max)? {
+            0 if !job => Err(SpeedLimitError::TooLow),
             bytes => Ok(bytes),
         }
     }
@@ -122,7 +134,7 @@ fn speed_space(ch: char) -> bool {
 
 // Keep the TOML and Rust input implementations in sync through the shared
 // tests/fixtures/speed_limits.txt cases.
-fn parse_speed_limit(input: &str) -> Result<u64, SpeedLimitError> {
+fn parse_speed_limit(input: &str, max: u64) -> Result<u64, SpeedLimitError> {
     let input = input.trim_matches(speed_space);
     if input.eq_ignore_ascii_case("unlimited") {
         return Ok(0);
@@ -153,11 +165,16 @@ fn parse_speed_limit(input: &str) -> Result<u64, SpeedLimitError> {
         None => (amount, ""),
     };
 
-    let mut bytes = 0;
+    let too_high = if max == MAX_SPEED_LIMIT {
+        SpeedLimitError::TooHigh
+    } else {
+        SpeedLimitError::JobTooHigh
+    };
+    let mut bytes = 0u128;
     for digit in whole.bytes() {
-        bytes = bytes * 10 + u64::from(digit - b'0');
-        if bytes > MAX_SPEED_LIMIT {
-            return Err(SpeedLimitError::TooHigh);
+        bytes = bytes * 10 + u128::from(digit - b'0');
+        if bytes > u128::from(max) {
+            return Err(too_high);
         }
     }
 
@@ -170,14 +187,14 @@ fn parse_speed_limit(input: &str) -> Result<u64, SpeedLimitError> {
         remainder |= product % 10 != 0;
         carry = product / 10;
     }
-    let bytes = bytes * multiplier + carry;
-    if bytes > MAX_SPEED_LIMIT || (remainder && bytes == MAX_SPEED_LIMIT) {
-        return Err(SpeedLimitError::TooHigh);
+    let bytes = bytes * u128::from(multiplier) + u128::from(carry);
+    if bytes > u128::from(max) || (remainder && bytes == u128::from(max)) {
+        return Err(too_high);
     }
     if bytes == 0 && remainder {
         return Err(SpeedLimitError::TooLow);
     }
-    Ok(bytes)
+    Ok(bytes as u64)
 }
 
 #[cfg(test)]
@@ -185,17 +202,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn job_caps_round_trip_in_the_largest_exact_unit() {
+        for (bytes, amount, unit) in [
+            (123, "123", SpeedUnit::Bytes),
+            (512000, "500", SpeedUnit::Kilobytes),
+            (2097152, "2", SpeedUnit::Megabytes),
+            (i64::MAX as u64, "9223372036854775807", SpeedUnit::Bytes),
+        ] {
+            let limit = BandwidthLimit::from_bytes(bytes);
+            assert_eq!((&*limit.amount, limit.unit), (amount, unit));
+            assert_eq!(limit.bytes_per_sec_with_max(i64::MAX as u64), Ok(bytes));
+        }
+    }
+
+    #[test]
     fn speed_strings_match_the_toml_contract() {
         for line in include_str!("../../../tests/fixtures/speed_limits.txt").lines() {
             let (input, expected) = line.split_once('|').unwrap();
             let (bytes, canonical) = expected.split_once('|').unwrap();
             if bytes == "-" {
-                assert!(parse_speed_limit(input).is_err(), "{input:?}");
+                assert!(
+                    parse_speed_limit(input, MAX_SPEED_LIMIT).is_err(),
+                    "{input:?}"
+                );
                 continue;
             }
 
             let bytes = bytes.parse::<u64>().unwrap();
-            assert_eq!(parse_speed_limit(input), Ok(bytes), "{input:?}");
+            assert_eq!(
+                parse_speed_limit(input, MAX_SPEED_LIMIT),
+                Ok(bytes),
+                "{input:?}"
+            );
             let state = BandwidthLimit::from_bytes(bytes);
             assert_eq!(state.bytes_per_sec(), Ok(bytes), "{input:?}");
             let formatted = if state.enabled {

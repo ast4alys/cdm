@@ -580,6 +580,15 @@ pub(super) fn percentage(row: &DownloadRow) -> Option<f32> {
         Some(100.)
     } else if row.total_bytes > 0 && row.progress.is_finite() && row.progress >= 0. {
         Some(row.progress.clamp(0., 1.) * 100.)
+    } else if row.total_bytes == 0 && row.status == Status::Active {
+        crate::model::estimated_progress_fraction(
+            row.bytes_received,
+            row.progress,
+            0,
+            row.speed_bps,
+            row.eta_seconds,
+        )
+        .map(|fraction| fraction * 100.)
     } else {
         None
     }
@@ -1095,6 +1104,44 @@ mod tests {
             view.read_with(cx, |view, _| view.model.downloads.dialogs.details_id),
             Some(2)
         );
+    }
+
+    #[test]
+    fn active_streams_use_reported_progress_then_eta() {
+        use crate::ipc::browser::BrowserMediaKind;
+        use crate::offer::OfferModel;
+
+        let mut row = DownloadRow {
+            status: Status::Active,
+            bytes_received: 300,
+            speed_bps: 10,
+            eta_seconds: 10,
+            ..Default::default()
+        };
+        for kind in [
+            BrowserMediaKind::Video,
+            BrowserMediaKind::Hls,
+            BrowserMediaKind::Dash,
+            BrowserMediaKind::None,
+        ] {
+            let mut offer = OfferModel::new(Default::default(), kind, None, String::new());
+            for (reported, expected) in [(0.4, 40.), (-1., 75.), (1., 99.)] {
+                row.progress = reported;
+                offer.rich_progress = Some(crate::ipc::EventProgressV2 {
+                    bytes_received: row.bytes_received,
+                    speed_bps: row.speed_bps,
+                    eta_seconds: row.eta_seconds,
+                    progress: reported,
+                    status: "ACTIVE".into(),
+                    ..Default::default()
+                });
+                assert_eq!(percentage(&row), Some(expected));
+                assert_eq!(
+                    percentage(&row),
+                    offer.progress_fraction().map(|fraction| fraction * 100.)
+                );
+            }
+        }
     }
 
     #[gpui_kit::test]

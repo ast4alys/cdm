@@ -22,12 +22,14 @@ use super::{components, tokens::*};
 pub(super) enum Scope {
     Global,
     Download,
+    Job,
 }
 
 impl Scope {
     fn draft(self, root: &RootView) -> &BandwidthLimit {
         match self {
             Self::Global => &root.settings.max_speed,
+            Self::Job => &root.model.downloads.dialogs.job_speed,
             Self::Download => &root.model.downloads.dialogs.add.speed_limit,
         }
     }
@@ -35,12 +37,21 @@ impl Scope {
     fn draft_mut(self, root: &mut RootView) -> &mut BandwidthLimit {
         match self {
             Self::Global => &mut root.settings.max_speed,
+            Self::Job => &mut root.model.downloads.dialogs.job_speed,
             Self::Download => &mut root.model.downloads.dialogs.add.speed_limit,
+        }
+    }
+
+    fn max_speed(self) -> u64 {
+        match self {
+            Self::Job => i64::MAX as u64,
+            _ => crate::model::bandwidth::MAX_SPEED_LIMIT,
         }
     }
 
     fn hint(self, enabled: bool) -> &'static str {
         match (self, enabled) {
+            (Self::Job, _) => "Set to 0 for unlimited. Caps this download within the global limit.",
             (Self::Global, false) => "Unlimited (uses full available bandwidth)",
             (Self::Global, true) => "Applies across all active downloads.",
             (Self::Download, false) => {
@@ -114,6 +125,10 @@ impl BandwidthControl {
         }
     }
 
+    pub(super) fn amount_input(&self) -> Entity<InputState> {
+        self.amount.clone()
+    }
+
     fn edit(&self, cx: &mut Context<Self>, edit: impl FnOnce(&mut BandwidthLimit)) {
         if let Some(root) = self.root.upgrade() {
             root.update(cx, |root, cx| {
@@ -137,6 +152,7 @@ impl Render for BandwidthControl {
             });
         }
 
+        let job = matches!(self.scope, Scope::Job);
         let global = matches!(self.scope, Scope::Global);
         let toggle_speed = cx.listener(|this, checked: &bool, _, cx| {
             this.edit(cx, |draft| draft.enabled = *checked);
@@ -157,15 +173,17 @@ impl Render for BandwidthControl {
         v_flex()
             .w_full()
             .gap(px(GAP))
-            .child(
-                div()
-                    .when(global, |toggle| {
-                        toggle.self_start().flex().items_center().min_h(px(CONTROL))
-                    })
-                    .debug_selector(|| "bandwidth-toggle".to_string())
-                    .child(toggle),
-            )
-            .when(draft.enabled, |form| {
+            .when(!job, |form| {
+                form.child(
+                    div()
+                        .when(global, |toggle| {
+                            toggle.self_start().flex().items_center().min_h(px(CONTROL))
+                        })
+                        .debug_selector(|| "bandwidth-toggle".to_string())
+                        .child(toggle),
+                )
+            })
+            .when(job || draft.enabled, |form| {
                 form.child(
                     h_flex()
                         .w_full()
@@ -196,17 +214,20 @@ impl Render for BandwidthControl {
                         ),
                 )
             })
-            .when_some(draft.bytes_per_sec().err(), |form, error| {
-                form.child(
-                    div()
-                        .debug_selector(|| "bandwidth-error".to_string())
-                        .child(
-                            Text::Help
-                                .style(Label::new(error.message()))
-                                .text_color(cx.theme().danger),
-                        ),
-                )
-            })
+            .when_some(
+                draft.bytes_per_sec_with_max(self.scope.max_speed()).err(),
+                |form, error| {
+                    form.child(
+                        div()
+                            .debug_selector(|| "bandwidth-error".to_string())
+                            .child(
+                                Text::Help
+                                    .style(Label::new(error.message()))
+                                    .text_color(cx.theme().danger),
+                            ),
+                    )
+                },
+            )
             .child(
                 Text::Help
                     .style(Label::new(self.scope.hint(draft.enabled)))

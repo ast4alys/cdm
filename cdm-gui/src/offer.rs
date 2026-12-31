@@ -322,26 +322,14 @@ impl OfferModel {
         if total > 0 {
             return Some((received as f64 / total as f64).min(1.0) as f32);
         }
-        if let Some(progress) = &self.rich_progress
-            && progress.progress.is_finite()
-            && progress.progress > 0.0
-        {
-            return Some(progress.progress.min(0.99));
-        }
-        let hinted_total = self.hinted_total_bytes();
-        if hinted_total > received {
-            return Some((received as f64 / hinted_total as f64).min(0.99) as f32);
-        }
-        // Some daemons can estimate remaining time without sending a fraction.
-        if let Some(progress) = &self.rich_progress
-            && received > 0
-            && progress.speed_bps > 0
-            && (1..UNKNOWN_ETA).contains(&progress.eta_seconds)
-        {
-            let remaining = progress.speed_bps as f64 * progress.eta_seconds as f64;
-            return Some((received as f64 / (received as f64 + remaining)).min(0.99) as f32);
-        }
-        None
+        let rich = self.rich_progress.as_ref();
+        crate::model::estimated_progress_fraction(
+            received,
+            rich.map_or(0.0, |p| p.progress),
+            self.hinted_total_bytes(),
+            self.speed_bps(),
+            rich.map_or(UNKNOWN_ETA, |p| p.eta_seconds),
+        )
     }
 
     pub fn bytes_received(&self) -> u64 {

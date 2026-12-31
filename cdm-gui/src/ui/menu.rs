@@ -109,6 +109,7 @@ pub(super) fn build_row_menu(
         let root = view.clone();
         menu = menu.item(
             PopupMenuItem::new("Set speed limit…")
+                .icon(gpui_kit::assets::IconName::Gauge)
                 .disabled(pending)
                 .on_click(move |_, window, cx| {
                     let _ = root.update(cx, |this, cx| this.open_speed_limit(row_id, window, cx));

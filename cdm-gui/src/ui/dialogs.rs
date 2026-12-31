@@ -109,24 +109,26 @@ impl RootView {
         self.show_speed_limit(id, details.speed_limit_bps, window, cx);
     }
 
-    fn show_speed_limit(&self, id: u32, cap: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let input = new_input(window, cx, &cap.to_string(), "0");
+    fn show_speed_limit(&mut self, id: u32, cap: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let mut draft = crate::model::bandwidth::BandwidthLimit::from_bytes(cap);
+        if cap == 0 {
+            draft.amount = "0".into();
+        }
+        let root = cx.entity();
+        let control = cx.new(|cx| BandwidthControl::new(&root, Scope::Job, &draft, window, cx));
+        let amount = control.read(cx).amount_input();
+        self.model.downloads.dialogs.job_speed = draft;
         let root = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
             let root = root.clone();
-            let value = input.clone();
+
             dialog
                 .centered()
-                .w(px(360.))
+                .w(px(440.))
                 .px(px(FORM_INSET))
                 .py(px(INSET))
                 .title("Set speed limit")
-                .child(
-                    v_flex()
-                        .gap(px(GAP))
-                        .child("Bytes per second (0 for unlimited)")
-                        .child(input_widget("speed-limit-input", &input)),
-                )
+                .child(control.clone())
                 .footer(forms::download_footer(
                     components::button("speed-limit-cancel")
                         .ghost()
@@ -136,20 +138,13 @@ impl RootView {
                         .primary()
                         .caption("Save")
                         .on_click(move |_, window, cx| {
-                            let Some(cap) = value
-                                .read(cx)
-                                .value()
-                                .trim()
-                                .parse::<u64>()
-                                .ok()
-                                .filter(|cap| *cap <= i64::MAX as u64)
-                            else {
-                                window.push_notification(
-                                    Notification::error(
-                                        "Enter a whole number from 0 to 9223372036854775807.",
-                                    ),
-                                    cx,
-                                );
+                            let Ok(Ok(cap)) = root.read_with(cx, |view, _| {
+                                view.model
+                                    .downloads
+                                    .dialogs
+                                    .job_speed
+                                    .bytes_per_sec_with_max(i64::MAX as u64)
+                            }) else {
                                 return;
                             };
                             let saved = root
@@ -170,6 +165,9 @@ impl RootView {
                             }
                         }),
                 ))
+        });
+        window.on_next_frame(move |window, cx| {
+            amount.update(cx, |input, cx| input.focus(window, cx))
         });
     }
 
@@ -1619,10 +1617,11 @@ mod tests {
             view.show_speed_limit(2, 4096, window, cx)
         });
         draw(cx);
-        assert!(cx.debug_bounds("speed-limit-input").is_some());
+        assert!(cx.debug_bounds("bandwidth-amount").is_some());
+        assert!(cx.debug_bounds("bandwidth-toggle").is_none());
         cx.simulate_keystrokes("escape");
         draw(cx);
-        assert!(cx.debug_bounds("speed-limit-input").is_none());
+        assert!(cx.debug_bounds("bandwidth-amount").is_none());
     }
 
     #[gpui_kit::test]
