@@ -2,10 +2,8 @@
 
 ## Product support window
 
-cdm supports the current minor line and the one immediately before it. For a
-`0.x` product the minor number is the compatibility boundary, so the same
-two-minor-line rule applies to `0.MINOR` releases. In practice the project
-supports two minor lines at any time.
+cdm supports up to two minor lines, the current one and its predecessor within the same major
+version. For `0.x`, each `0.MINOR` release starts a new minor line.
 
 | Running version | Supported line | Update feed reports |
 | --- | --- | --- |
@@ -60,7 +58,7 @@ too old and should be installed manually or through its package manager.
 
 ## End of life
 
-When a line leaves support, announce it in the changelog and release notes at
-least one release ahead. The update manifest keeps serving the last build of
+Announce the end of support in the changelog and release notes at least one
+release before support ends. The update manifest keeps serving the last build of
 that line; `min_supported` moves forward only when the old updater path is
 actually unsafe or incompatible.

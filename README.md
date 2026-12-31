@@ -2,9 +2,13 @@
 
 [Project website](https://ast4alys.github.io/cdm/) · [GitHub Releases](https://github.com/ast4alys/cdm/releases) · [Documentation](docs/README.md)
 
-CDM is a desktop and command-line download manager for Linux and Windows 11 x64, with optional Chromium and Firefox integration. The current release is [`v0.6.2-rc2`](https://github.com/ast4alys/cdm/releases/tag/v0.6.2-rc2). Features below describe the current source tree. See the [changelog](CHANGELOG.md) for release history. macOS is planned.
+CDM manages downloads from the desktop or command line. Linux packages are available, the Windows 11 x64 port is in release qualification, and macOS is planned. Chromium and Firefox integration is optional.
+
+The current release is [`v0.6.2-rc2`](https://github.com/ast4alys/cdm/releases/tag/v0.6.2-rc2). See the [changelog](CHANGELOG.md) for release history.
 
 ## Features
+
+The current source tree supports the following features.
 
 - **HTTP(S) downloads** with segmented transfers and work-stealing, validator-checked resume, retries, checksum verification, and per-download speed limits.
 - **Media downloads** for supported HLS and DASH streams and YouTube adaptive downloads via SABR. Choose available formats from the browser toolbar. [Media support](docs/media.md)
@@ -15,13 +19,18 @@ CDM is a desktop and command-line download manager for Linux and Windows 11 x64,
 
 ## Install
 
-- **Linux:** Download a DEB, AppImage, or portable tarball from [GitHub Releases](https://github.com/ast4alys/cdm/releases). For an AppImage, make the file executable and run it. For the portable tarball, download `install.sh` from the same release and run `sh install.sh --prefix "$HOME/.local"`. Debian 13 and Ubuntu 24.04 or later can also use the APT repository. Use `rc` in place of `stable` for release candidates. The stable suite becomes available with the first stable DEB.
+- **Linux:** Download a DEB, AppImage, or portable tarball from [GitHub Releases](https://github.com/ast4alys/cdm/releases).
+  - Make the AppImage executable and run it.
+  - For the portable tarball, download `install.sh` from the same release and run `sh install.sh --prefix "$HOME/.local"`.
+  - For Debian 13 and Ubuntu 24.04 or later, see APT setup below.
 - **Fedora:** Run `sudo dnf copr enable ast4alys/cdm`, then `sudo dnf install cdm`.
 - **Arch Linux:** See the [Arch package guide](packaging/README.md#arch-linux).
 - **Windows 11 x64:** Run the setup EXE from GitHub Releases, then launch CDM from Start. The current unsigned installer may trigger SmartScreen. Select **Add cdm to my PATH** during setup to enable terminal commands.
 - **Browser extensions:** Follow the [browser integration guide](docs/browser-integration.md) to load an extension and register the native host.
 
 ### APT setup
+
+Use `rc` in place of `stable` for release candidates. The stable suite becomes available with the first stable DEB.
 
 ```sh
 curl -fsSL https://ast4alys.github.io/cdm/apt/cdm-archive-keyring.gpg \
@@ -50,7 +59,7 @@ Replace the example URLs and job ID with your own. The optional destination for 
 Under **New download → Advanced**, enter credentials for protected URLs and enable **Use Digest, NTLM, or Kerberos** to negotiate with the server. The CLI accepts `--user USER --password PASS --auth basic` or `--auth negotiated`. The desktop password field keeps the value out of shell history and process arguments.
 
 Use `cdm queue add` to create a named queue and `cdm cli add --queue ID` to use
-it. The following queue runs up to two downloads on weeknights.
+it. This example runs up to two downloads at a time on weeknights.
 
 ```sh
 cdm queue add Night --limit 2 --start 22:00 --stop 06:00 --weekdays Mon,Tue,Wed,Thu,Fri

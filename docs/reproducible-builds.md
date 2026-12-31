@@ -1,7 +1,5 @@
 # Reproducible builds and provenance
 
-Maintainer guide for building and verifying release artifacts.
-
 ## Compiler settings
 
 Configure with `-DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON` and a fixed
@@ -29,8 +27,7 @@ Run the optional two-pass check:
 
 It builds `cdm` and `cdm_native_host` twice in temporary trees and compares
 their SHA-256 hashes. Set `CDM_REPRO_TARGETS="cdm cdm_native_host ..."` to
-choose different targets. This script compiles the tree twice and is not part
-of the normal CTest suite.
+choose different targets. Run this check separately from the normal CTest suite.
 
 ## What is guaranteed
 
@@ -56,7 +53,7 @@ python3 scripts/gen-sbom.py \
 ```
 
 The CycloneDX JSON lists every uploaded asset, its size, its SHA-256, and the
-source commit. It is attached to the release and included in `SHA256SUMS.txt`.
+source commit. The workflow attaches it to the release and includes it in `SHA256SUMS.txt`.
 
 ## SLSA provenance
 

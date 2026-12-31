@@ -39,14 +39,13 @@ representative.
 ## Enforcement
 
 Report misconduct privately to [sheikhopuhossain@proton.me](mailto:sheikhopuhossain@proton.me).
-Include relevant links and enough context to review the incident. Use the
-same maintainer address for vulnerability reports as described in the
+Include relevant links and enough context to review the incident. For vulnerability reports, use the same address and follow the
 [security policy](SECURITY.md#report-a-vulnerability).
 
 ## Enforcement Guidelines
 
-Maintainers consider the impact and history of the conduct when deciding how
-to respond.
+Maintainers weigh the impact of the incident and any prior conduct when
+deciding how to respond.
 
 ### 1. Correction
 

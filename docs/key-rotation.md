@@ -1,10 +1,7 @@
 # Release signing keys and rotation runbook
 
-Maintainer-only runbook for release keys.
-
-cdm uses separate keys for separate jobs. Rotate one at a time and keep the
-old public material available until every published client and package channel
-has moved.
+Rotate one signing key at a time. Keep the old public key available until
+every published client and package channel has switched to the new key.
 
 | Purpose | Key type | Stored in | Public copy |
 | --- | --- | --- | --- |
@@ -44,8 +41,8 @@ printf '%s %s\n' "$(git config user.email)" \
 git config --global gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers
 ```
 
-The allowed-signers file is what lets `git verify-tag` (and therefore
-`scripts/verify-release-tag.py`) check a local SSH signature.
+Both `git verify-tag` and the script that calls it,
+`scripts/verify-release-tag.py`, use the allowed-signers file to verify local SSH signatures.
 
 Commit the public key or fingerprint in this document when it becomes the
 project key. For CI verification, store the public key as the

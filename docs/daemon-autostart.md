@@ -19,15 +19,13 @@ commands to 260 characters. [Windows Run registry keys](https://learn.microsoft.
 
 `disable` removes the `cdm-daemon` value for future sign-ins. Use
 `cdm.exe daemon stop` to stop a running daemon. `status` shows the Run
-entry state and the serving daemon's PID when reachable. The daemon's
-per-user singleton remains in effect across Windows login sessions.
+entry state and the serving daemon's PID when reachable. Each user runs one daemon across all their Windows login sessions.
 
 ## Linux
 
 The DEB, RPM, Arch, and system-wide source install put
 `cdm-daemon.desktop` in `/etc/xdg/autostart`. A graphical session that
-implements XDG autostart starts `cdm daemon` at the next login. This starts
-the background download service, not the GUI. Package installation does not
+implements XDG autostart starts `cdm daemon` at the next login. Only the background download service starts. Package installation does not
 start a daemon in an existing session or change any user's home directory.
 
 The entry uses the installed binary's absolute path. A package configured
@@ -56,8 +54,7 @@ entry while keeping its other keys. Repeating either command is safe.
 Successful `enable` and `disable` commands print the resulting autostart
 state and the entry they wrote, updated, or removed. If a usable system entry
 already enables autostart, `enable` reports that entry and says no file was
-changed. The file path in this output shows where the current user's setting
-lives.
+changed. Use the reported path to find your active setting.
 
 `cdm daemon` stays in the foreground when started from a terminal. If a daemon
 is already serving, it prints `cdm daemon: already running (pid PID)` to

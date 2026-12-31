@@ -21,9 +21,13 @@ installation instructions. See the [deprecation policy](docs/deprecation-policy.
 
 Email the maintainer privately at [sheikhopuhossain@proton.me](mailto:sheikhopuhossain@proton.me)
 or use **Report a vulnerability** on the [GitHub Security page](https://github.com/ast4alys/cdm/security)
-when the form is available. Include the affected version or commit, operating
-system, installation method, reproduction steps, impact, and any requested
-credit. Keep report details private until coordinated disclosure.
+when the form is available. Include the following details.
+
+- The affected version or commit, operating system, and installation method.
+- Steps to reproduce the issue and its impact.
+- How you would like to be credited.
+
+Keep report details private until coordinated disclosure.
 
 ## Response process
 
@@ -63,7 +67,7 @@ of acknowledgement. Active exploitation may shorten the embargo. Agree with
 the reporter before extending it.
 
 Publish the fixed version before or alongside the GitHub Security Advisory, and
-include the affected and fixed versions, upgrade instructions, release tag,
+list the affected and fixed versions, upgrade instructions, release tag,
 and requested credit. Request a CVE when downstream packagers are affected.
 Announce the fix in the release notes and relevant package channels.
 Use the [release checklist](docs/RELEASE_CHECKLIST.md) to verify publication.

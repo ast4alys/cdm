@@ -13,7 +13,10 @@ Run `cdm doctor` to see the resolved endpoint.
 
 ## Framing and negotiation
 
-Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHeader`: `uint32_t length` (payload bytes, excluding the header), then `MsgType type` (C enum; four bytes on the supported ABI). The current header is eight bytes. Integers, `float`, and raw structs use native byte order, size, alignment, and padding; this is a local, same-ABI protocol, not a portable network format. Strings in length-prefixed fields are byte sequences without a wire NUL: `uint32_t length`, then exactly that many bytes. Fixed `char[]` fields in raw structs are NUL-terminated when populated. Request payloads over `IPC_MAX_FRAME_SIZE = 32768` bytes or with an invalid type/length are rejected by closing the connection (`src/platform/ipc_socket.c:397`). **Command replies have no `MsgHeader`**; their layouts are listed below. Event frames do have a header.
+Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHeader`: `uint32_t length` (payload bytes, excluding the header), then `MsgType type` (C enum; four bytes on the supported ABI). The current header is eight bytes.
+
+Integers, `float`, and raw structs use native byte order, size, alignment, and padding; this is a local, same-ABI protocol, not a portable network format. Strings in length-prefixed fields are byte sequences without a wire NUL: `uint32_t length`, then exactly that many bytes. Fixed `char[]` fields in raw structs are NUL-terminated when populated.
+The daemon closes the connection if a request payload exceeds `IPC_MAX_FRAME_SIZE = 32768` bytes or has an invalid type or length (`src/platform/ipc_socket.c:397`). **Command replies have no `MsgHeader`.** The message registry gives the reply layout for each command. Events use the same header as requests.
 
 `MSG_HELLO` (41) is a v1-framed empty request. Its unframed reply is native `uint16_t IPC_PROTOCOL_VERSION`, currently **25**. `ipc_client_connect_compatible()` uses a bounded HELLO exchange; if an old daemon closes or fails the exchange, the client reconnects and treats it as v1. A version below 2 uses v1 messages. Clients must check for version 5 before sending queue commands or a nondefault `queue_id` in type 42; older daemons may ignore that JSON key. Existing message payloads must remain byte-compatible; add a new type/versioned payload for new fields, never append fields to an existing wire struct.
 
@@ -100,7 +103,7 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 
 ### Update messages (v19)
 
-The daemon owns update policy, the feed fetch, the state file, and notifications; clients never contact the update feed directly. Types 72–76 use the same `uint32_t length` + UTF-8 JSON reply convention as the configuration messages. The status object is:
+The daemon applies update policy, fetches the feed, maintains the state file, and notifies clients. Only the daemon contacts the update feed. Types 72–76 use the same `uint32_t length` + UTF-8 JSON reply convention as the configuration messages. The status object is:
 
 ```json
 {

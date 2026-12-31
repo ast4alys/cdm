@@ -6,8 +6,8 @@ playback, open the extension toolbar popup. Choose a file, stream, or supported
 quality, then confirm the destination in cdm.
 
 On public YouTube watch pages, cdm discovers available MP4 qualities during
-playback. It uses player metadata immediately when available; the fallback
-player request is only needed when adaptive metadata is absent. An open picker
+playback. It uses player metadata as soon as it becomes available. It sends a fallback
+player request only if adaptive metadata is missing. An open picker
 refreshes as browser playback supplies authorization, without a quality switch
 or page reload. Quality choices keep stable IDs during refresh.
 
@@ -19,8 +19,7 @@ fails, it retains video and companion audio separately. Available
 resolutions and sizes depend on the video. Restarting the daemon or browser can
 require a fresh offer. Expired SABR sessions remain unusable, but the picker
 keeps non-secret format metadata and requests fresh playback authorization on
-demand instead of silently dropping adaptive qualities. Paused playback may
-require the user to resume and retry. Live/protected video is unsupported.
+demand instead of silently dropping adaptive qualities. If playback is paused, you may need to resume it and try again. Live/protected video is unsupported.
 
 On Windows, the daemon can run adaptive YouTube jobs from IPC offers. After a
 daemon restart, unfinished transfers that require browser context stay paused until
@@ -39,13 +38,11 @@ are held in memory.
 Stale or reordered selections fail with a refreshable error instead of silently
 choosing another track. The native remuxer exposes matching HLS alternate audio
 and standalone HLS/DASH subtitle renditions for selection. HLS with external
-captions and DASH with a selected standalone subtitle use Matroska output. Unknown size is explicit; the size of a manifest is never presented as
-the size of the video. Detection is bounded and heuristic, and does not
+captions and DASH with a selected standalone subtitle use Matroska output. If the video size is unknown, the popup says so. It never uses the manifest size as the video size. Detection is bounded and heuristic, and does not
 guarantee support for every site or browser-playable stream.
 
-The popup shows **Transfer finished / Finishing file…** during local merging,
-verification or scanning, instead of presenting that interval as a stalled
-network download. Completion is still reported only after that work succeeds.
+The popup shows **Transfer finished / Finishing file…** while cdm merges,
+verifies, or scans the file locally. It reports completion only after that work succeeds.
 
 | Format | Implemented path | Limits |
 |---|---|---|

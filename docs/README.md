@@ -20,8 +20,6 @@
 
 ## Maintainers & Releases
 
-These guides cover release preparation, packaging, and publication.
-
 - [Release checklist](RELEASE_CHECKLIST.md)
 - [Reproducible builds and provenance](reproducible-builds.md)
 - [Signing key rotation](key-rotation.md)

@@ -1,15 +1,12 @@
 # Release checklist: 0.6.2-rc2 draft
 
-This checklist covers the Linux packages and the Windows 11 x64 release gate. Check an item after its verification run passes.
+For Linux packages and Windows 11 x64, check each item only after its verification run passes.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
-
-Maintainer-only checklist for release builds, qualification, and publication.
 
 ## Prepare the version
 
 Use `./scripts/cdm-release bump rc [N]`, `bump rcreset`, `bump stable`, or
-`bump patch|minor|major` to update the release source of truth and synchronized
-metadata. Bumping also creates the changelog section and resets the release
+`bump patch|minor|major` to update the release version and its metadata. Bumping also creates the changelog section and resets the release
 checklist for the next candidate. Browser manifests use `MAJOR.MINOR.PATCH.RC`
 with `0` for stable. The same bump computes the numeric WiX version and checks
 its component ranges. Run `python3 -B scripts/version.py check` and review the

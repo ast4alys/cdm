@@ -1,6 +1,6 @@
 # Contributing to Core Download Manager
 
-cdm releases on Linux. The native Windows 11 x64 port is undergoing release qualification, and macOS is planned. Contributions should include a focused change, a description of its behavior, and the commands used to verify it.
+cdm ships on Linux. The native Windows 11 x64 port is in release qualification. macOS is planned.
 
 ## Windows development
 
@@ -33,7 +33,7 @@ The `dev` preset is `CMAKE_BUILD_TYPE=Debug`, `BUILD_TESTING=ON`, and `DOWNLOADM
 
 The C build produces the daemon, CLI, and native messaging host without Cargo. The desktop and browser offer windows use the Rust client. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` to build and install the Rust/GPUI desktop client as `cdm-gui` next to `cdm`; without it, `cdm gui` reports that `cdm-gui` is missing. The DEB, RPM, and Arch packages enable this option.
 
-The executable is `build/cdm`; the native messaging host is `build/cdm_native_host`; the desktop client, when enabled, is `build/cdm-gui`. To install from source using the configured prefix:
+The build produces `build/cdm`, the native messaging host at `build/cdm_native_host`, and, if enabled, the desktop client at `build/cdm-gui`. To install under the prefix shown below, run
 
 ```sh
 cmake --install build --prefix /usr/local
@@ -91,4 +91,4 @@ daemon still serves downloads without a session bus or with
 
 ## Submit a change
 
-Follow the [Code of Conduct](CODE_OF_CONDUCT.md). Keep commits focused and update documentation when behavior changes. Before opening a pull request, build the affected targets and run relevant tests. Describe what changed, why, and how it was checked. For security reports, use the private route in [SECURITY.md](SECURITY.md) instead of a public issue.
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md). Keep commits focused and update documentation when behavior changes. Before opening a pull request, build the affected targets and run relevant tests. Describe the behavior change, explain why it matters, and list the commands you ran. For security reports, use the private route in [SECURITY.md](SECURITY.md) instead of a public issue.

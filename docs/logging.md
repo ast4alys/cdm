@@ -2,8 +2,10 @@
 
 ## Find logs
 
-Run `cdm log path` to locate logs, `cdm log tail -n 100` to read the daemon
-log without a running daemon, or `cdm log tail -f` to follow new entries.
+- Find the log directory with `cdm log path`.
+- Read the last 100 daemon log lines with `cdm log tail -n 100`, even if the daemon has stopped.
+- Follow new entries with `cdm log tail -f`.
+
 `cdm doctor` reports the installed version, resolved paths, daemon status,
 configuration health, and recent daemon log lines.
 

@@ -1,14 +1,18 @@
 # Browser integration
 
-cdm hands HTTP(S) browser downloads to its daemon through a native messaging
-host. Detected media is listed in the extension toolbar popup. Selecting a
-file or stream opens the Rust GPUI confirmation window.
+The browser extension sends HTTP(S) downloads to the cdm daemon through a native
+messaging host. To download detected media, open the extension toolbar popup
+and select a file or stream. Review the download in the Rust GPUI confirmation
+window.
+
 Chromium uses `downloads.onDeterminingFilename` for early
-interception, with `onCreated` as fallback; Firefox uses `onCreated`. Filters and
-per-site Ask/Always/Never policy are evaluated before cancellation. Cancellation
-starts before cookie/header lookup; an accepted offer is erased from browser
-history, while a rejected/failed offer is restored exactly once. Partial files
-created before cancellation are not guaranteed to be deleted.
+interception and falls back to `onCreated`. Firefox uses `onCreated`. The
+extension checks filters and the site’s Ask/Always/Never setting before it
+cancels a browser download. It starts cancellation before looking up cookies
+and headers. If you accept the offer, the extension removes the download from
+browser history. If you reject it or the offer fails, the extension restores
+the download once. The browser may leave a partial file on disk.
+
 **Download link with cdm** and **Download page with cdm** menu choices never
 cancel browser downloads.
 
@@ -192,8 +196,7 @@ cdm browser install --firefox --id browser@cdm.local
 ```
 
 On Linux, cdm writes the host manifest under
-`~/.mozilla/native-messaging-hosts/`. Temporary add-ons are removed on Firefox
-restart, so reload the extension after restarting. Persistent Firefox
+`~/.mozilla/native-messaging-hosts/`. Firefox removes temporary add-ons on restart. Reload the extension to use it again. Persistent Firefox
 installation requires a signed extension package; `cdm-firefox.zip` is an
 unsigned build artifact for signing and testing.
 
@@ -254,8 +257,8 @@ unverified for the four added flags in this environment.
 
 ## Toolbar, handshake, and progress
 
-The action opens a toolbar popup with current-tab media, supported track
-choices and per-site automation and Authorization controls. Use Options for
+Open the toolbar popup to see media and supported tracks for the current tab,
+change automatic capture for the site, or control Authorization sharing. Use Options for
 global interception filters. **Ask** applies those filters and opens a desktop
 Offer for matching downloads. **Always** bypasses size, extension, and MIME
 filters for the origin while retaining the Offer. **Never** and site
@@ -324,7 +327,7 @@ independent of the daemon IPC protocol.
 ## Download all links on a page
 
 Right-click a permitted HTTP(S) page and choose **Download all links with CDM**.
-The extension collects deduplicated links and media URLs from the top-level
+The extension collects unique links and media URLs from the top-level
 document, up to 500 entries and a 512 KiB payload. Batch Add shows a notice
 when the selection is truncated. Filter by file type or search, check the links
 you want, select the folder, queue, and category, then submit.
