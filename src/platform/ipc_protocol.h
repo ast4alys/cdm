@@ -42,7 +42,7 @@ typedef enum {
   MSG_HELLO = 41, // v1 header, empty request; uint16_t version response.
   MSG_ADD_DOWNLOAD_V2 = 42,
   MSG_BROWSER_CONFIRM_V2 = 43,
-  MSG_REMOVE_DOWNLOAD = 44, // 34 is already MSG_SUBSCRIBE_V2.
+  MSG_REMOVE_DOWNLOAD = 44,
   MSG_QUEUE_LIST = 45,
   MSG_QUEUE_CREATE = 46,
   MSG_QUEUE_UPDATE = 47,

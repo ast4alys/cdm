@@ -14,7 +14,11 @@ directory. A portable install uses its portable state directory. The CLI
 uses stderr, and extension diagnostics appear in the browser console.
 
 On Linux, the config file defaults to `~/.config/cdm/config.toml`, and the
-database defaults to `~/.local/share/cdm/downloads.db`. A `cdm.portable` marker
+database defaults to `~/.local/share/cdm/downloads.db`. On Windows, logs and
+configuration default to `%APPDATA%\cdm` and the database defaults to
+`%LOCALAPPDATA%\cdm\downloads.db`.
+
+A `cdm.portable` marker
 beside the executable puts the config, data, cache, and state directories under
 `cdm-portable/`. Use `CDM_CONFIG_HOME`, `CDM_DATA_HOME`, `CDM_CACHE_HOME`, and
 `CDM_STATE_HOME` to override those directories individually.

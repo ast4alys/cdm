@@ -4,13 +4,15 @@ cdm releases on Linux. The native Windows 11 x64 port is undergoing release qual
 
 ## Windows development
 
-Use the [Windows contributor guide](packaging/windows/README.md) to set up the x64 toolchain, build and test from a clean CMake directory, and generate an unsigned setup EXE. Use the [Windows VM test guide](packaging/windows/README.md#vm-smoke-tests) for install, upgrade, uninstall, and real-browser checks.
+The current release version is `0.6.2-rc2`.
+
+Use the [Windows contributor guide](packaging/windows/README.md#build-prerequisites) to set up the x64 toolchain, build and test from a clean CMake directory. Use the [Windows VM test guide](packaging/windows/README.md#vm-smoke-tests) for install, upgrade, uninstall, and real-browser checks.
 
 ## Linux development dependencies
 
 - A C11 compiler (GCC or Clang), CMake 3.20+, Python 3, and pkg-config.
 - Development files for libcurl 7.60+, SQLite 3.24+, libnotify, GLib/GIO, OpenSSL Crypto, libxml2 2.9+, libavformat, libavcodec, and libavutil.
-- Rust 1.85+ with Cargo to build the `cdm-gui` desktop client. The DEB, RPM, and Arch packages include `cdm-gui`. A current toolchain from [rustup](https://rustup.rs/) is the simplest way to get one. The desktop client also needs the X11/Wayland development headers for xkbcommon, xcb, Wayland, fontconfig, and FreeType.
+- Rust 1.85+ with Cargo to build the `cdm-gui` desktop client. The DEB, RPM, and Arch packages include `cdm-gui`. A current toolchain from [rustup](https://rustup.rs/) is the simplest way to get one. The desktop client also needs the X11/Wayland development headers for xkbcommon, xcb, Wayland, fontconfig, and FreeType. Node.js enables the browser JavaScript tests.
 - Optional: libsecret 0.18+ to store the proxy password in the desktop keyring. Without it, cdm uses `CDM_PROXY_PASSWORD` or the plaintext `0600` config fallback.
 - Criterion when configuring with `-DBUILD_TESTING=ON`.
 - Git and the `file` utility (CPack uses `file` to discover package dependencies).
@@ -27,7 +29,7 @@ cmake --build --preset dev
 ctest --preset dev
 ```
 
-The `dev` preset is `CMAKE_BUILD_TYPE=Debug`, `BUILD_TESTING=ON`, and `DOWNLOADMGR_BUILD_RUST_GUI=ON`. `cmake --preset core` builds the C core without a Rust toolchain; `cmake --preset package` matches release packaging. Project warnings are on by default and can be disabled with `-DDOWNLOADMGR_ENABLE_WARNINGS=OFF`. GCC and Clang builds accept `-DDOWNLOADMGR_SANITIZER=address`, `undefined`, or `thread`.
+The `dev` preset is `CMAKE_BUILD_TYPE=Debug`, `BUILD_TESTING=ON`, and `DOWNLOADMGR_BUILD_RUST_GUI=ON`. `cmake --preset core` builds the C core without a Rust toolchain. Project warnings are on by default and can be disabled with `-DDOWNLOADMGR_ENABLE_WARNINGS=OFF`. GCC and Clang builds accept `-DDOWNLOADMGR_SANITIZER=address`, `undefined`, or `thread`.
 
 The C build produces the daemon, CLI, and native messaging host without Cargo. The desktop and browser offer windows use the Rust client. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` to build and install the Rust/GPUI desktop client as `cdm-gui` next to `cdm`; without it, `cdm gui` reports that `cdm-gui` is missing. The DEB, RPM, and Arch packages enable this option.
 
@@ -51,50 +53,28 @@ cargo test --locked
 
 Keep socket I/O, framing, filtering, and config parsing in the pure Rust modules with unit tests; keep GPUI views thin. CI runs these checks on every pull request and push to `main` or `dev`.
 
-## Build Linux packages
+## Browser and IPC checks
 
-Configure with `-DCMAKE_INSTALL_PREFIX=/usr` before making distro packages. `CMakeLists.txt` defines the DEB and RPM generators; the Arch PKGBUILD uses `makepkg`. Add `-DDOWNLOADMGR_BUILD_RUST_GUI=ON` (and install a current Rust toolchain) so the DEB/RPM/Arch packages include the desktop client. Package output names follow `.release.toml`, currently `0.6.2-rc2`. Build DEB/RPM packages on the target distro so their automatic library dependencies match that distro; see the [release checklist](docs/RELEASE_CHECKLIST.md). For the automated Linux release path, see the [packaging overview](packaging/README.md).
+Install Node.js to enable the browser JavaScript tests. Run the focused
+browser and protocol tests from the repository root after building.
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF -DDOWNLOADMGR_BUILD_RUST_GUI=ON
-cmake --build build
-cpack --config build/CPackConfig.cmake -G DEB
-cpack --config build/CPackConfig.cmake -G RPM
+ctest --test-dir build --output-on-failure -R 'test_browser_|test_youtube_sabr_capture|test_ipc'
+python3 -B tests/test_ipc_protocol_sync.py build/cdm-gui
 ```
 
-Build the Arch package from the local checkout with `./scripts/cdm-release arch` on an Arch system with the tools in `packaging/deps/arch.sh`. The public source PKGBUILD fetches a tagged source archive and requires that tag to exist; `packaging/aur/cdm-bin` repackages the published AppImage. Do not publish a source PKGBUILD with `sha256sums=('SKIP')` without generating and reviewing a checksum. `./scripts/cdm-release bundle` and `./scripts/cdm-release appimage` build the portable tarball and AppImage into `dist/`; the AppImage needs `linuxdeploy` on `PATH` or `CDM_APPIMAGE_DOWNLOAD_TOOLS=1`.
+Use the [extension development guide](docs/browser-integration.md#build-the-extensions-for-development)
+to load the bundled extensions and test real browser handoffs.
 
-Use `./scripts/cdm-release bump rc [N]`, `bump rcreset`, `bump stable`, or
-`bump patch|minor|major` to change release versions. The command updates
-`.release.toml`, the Arch and AUR PKGBUILDs, the Fedora spec,
-`install.sh`, browser manifest versions, the Cargo metadata, current
-version references in the README, contribution guide, and checklist, and the
-supported-versions table in [SECURITY.md](SECURITY.md). It adds a section to
-[CHANGELOG.md](CHANGELOG.md) for the new version. Older
-changelog sections are preserved. GitHub release notes list the commits since
-the previous release tag on the first-parent history, including release
-candidates. Preview them with `python3 -B scripts/release-commits.py <tag>`
-from a full checkout. Browser
-manifests use four numeric components (`MAJOR.MINOR.PATCH.RC`, with `0` for
-stable); package metadata and tags carry the SemVer RC form. A version change
-resets release checklist boxes so each candidate is verified separately. Run
-`python3 -B scripts/version.py check` and review the diff before tagging.
+## Repository layout
 
-Distribution packages update through their package manager. On a self-managed
-portable bundle or AppImage, run `cdm update check`, `cdm update download`, and
-`cdm update apply`. Run `cdm update rollback` to restore the retained version,
-or `cdm update status` to see the installation source and feed status.
+- [`src/`](src/) contains the C entry point, CLI, daemon, download engines, platform adapters, and SQLite persistence.
+- [`cdm-gui/src/`](cdm-gui/src/) contains the Rust/GPUI desktop client and browser Offer window, with IPC, model, and view modules.
+- [`browser/shared/`](browser/shared/) contains common extension code. The Chromium and Firefox directories provide browser-specific overlays.
+- [`tests/`](tests/) contains C, Python, and JavaScript tests. Rust tests live in the desktop crate.
+- [`docs/`](docs/README.md) indexes user, developer, and maintainer guides. Release packaging lives under [`packaging/`](packaging/README.md).
 
-The same bump supplies the Windows CLI and GUI version, the setup EXE name,
-and the numeric WiX Bundle and MSI versions. The bump prints the Windows
-encoding and rejects version components above 255 or RC numbers above 254.
-
-`./scripts/cdm-release tag` creates a signed tag when `user.signingkey` or
-`tag.gpgSign` is configured and refuses to create an unsigned stable tag; see
-[key rotation](docs/key-rotation.md). CI verifies the tag with
-`scripts/verify-release-tag.py`. Release builds can be made reproducible with
-`-DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON` and a fixed `SOURCE_DATE_EPOCH`; see
-[reproducible builds](docs/reproducible-builds.md).
+Release and packaging procedures are in the [maintainer guides](docs/README.md#maintainers--releases).
 
 ## Desktop platform boundaries
 

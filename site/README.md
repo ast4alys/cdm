@@ -24,6 +24,8 @@ and points to the release checksums.
 
 ## Publish on GitHub Pages
 
+Maintainer-only deployment procedure.
+
 Select **GitHub Actions** under **Settings → Pages → Build and deployment → Source**. The workflow deploys site changes pushed to `main` and refreshes the release snapshot after successful Release workflows. It can also run manually from **Actions → Deploy CDM landing page**. [GitHub Pages publishing documentation](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages)
 
 Every Pages deployment copies the published `apt/` tree from the `gh-pages` branch alongside the current site files. The release workflows update that tree.

@@ -1,10 +1,7 @@
 # Fedora COPR
 
-Enable the project's COPR repository and install on Fedora:
-
-```sh
-sudo dnf copr enable ast4alys/cdm && sudo dnf install cdm
-```
+Maintainer-only guide for building and publishing Fedora packages. For
+installation, see the [project README](../../README.md#install).
 
 COPR Auto-rebuild uses the GitHub webhook to build the tagged source from
 `packaging/fedora/cdm.spec`. For the SCM package, set the subdirectory to

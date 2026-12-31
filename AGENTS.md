@@ -40,7 +40,7 @@ ctest --test-dir build --output-on-failure
 
 ## Tests
 
-- Full suite is 68 tests and about 110 seconds locally; all C/Python/JS tests use loopback or mocks, no external network.
+- The full Linux desktop build registers 80 CTest targets with Python, Node.js, and Criterion installed. C/Python/JS tests use loopback or mocks and require no external network.
 - Integration tests isolate state with temp `HOME`, `XDG_RUNTIME_DIR`, and `DOWNLOADMGR_ROOT`, and start the daemon with a pty. This matters: `cdm daemon` double-forks and detaches when stdin is not a TTY, so a plain background launch from a script will lose the process.
 - New C tests go in `tests/CMakeLists.txt` `TEST_SOURCES`; Python/Node tests are registered there too and skipped when the interpreter is absent. Some tests compile extra source files or use linker wrapping (`test_scheduler`), so follow the existing per-test branches.
 
@@ -48,15 +48,15 @@ ctest --test-dir build --output-on-failure
 
 - Daemon owns the in-memory queue, SQLite DB, IPC socket, scheduler threads, and curl workers. CLI, the Rust GUI, the browser popup, and the native host are IPC clients; do not bypass IPC to mutate daemon state.
 - OS-specific code belongs behind `src/platform/*`. Linux assumptions (`fork`, `flock`, Unix sockets, XDG paths, libnotify) are pervasive; don't claim portability without an adapter.
-- IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. `docs/ipc.md` can lag; check `IPC_PROTOCOL_VERSION` in the header. Never append fields to an existing wire struct—add a new message type or versioned payload.
+- IPC wire format is defined in `src/platform/ipc_protocol.h` and `src/platform/ipc_socket.c`. The C and Rust clients currently use v25. Keep [the IPC reference](docs/ipc.md) aligned with `IPC_PROTOCOL_VERSION` in the header. Never append fields to an existing wire struct—add a new message type or versioned payload.
 - Schema changes live in `src/persistence/db.c` migrations; bump `PRAGMA user_version` and handle existing installs.
 - Shared extension code lives in `browser/shared/`. CMake validates the browser overlays and assembles loadable directories and ZIPs under the build tree's `browser/` directory via `browser_extension_bundle`.
 - Vendored libraries are in `src/vendor/` (cJSON and tomlc17). Avoid adding new third-party dependencies.
 
 ## Runtime state
 
-- Config and DB: `~/.local/share/cdm/config.toml` and `~/.local/share/cdm/downloads.db`.
-- Linux IPC socket: `$XDG_RUNTIME_DIR/cdm.sock`, falling back to `~/.local/share/cdm/ipc.sock`. Windows uses a same-user named pipe. Use `cdm doctor` to report the resolved endpoint and state paths.
+- Linux defaults are `~/.config/cdm/config.toml` and `~/.local/share/cdm/downloads.db`. XDG and `CDM_*_HOME` overrides and portable installs can change these paths.
+- Linux IPC socket: `cdm.sock` in `CDM_RUNTIME_DIR` or `XDG_RUNTIME_DIR`, with `$HOME/.local/share/cdm/ipc.sock` and per-user `/tmp` fallbacks. Windows uses a same-user named pipe. Use `cdm doctor` to report the resolved endpoint and state paths.
 - `DOWNLOADMGR_ROOT` is a safety boundary for allowed download/import paths (defaults to `$HOME`), not the config/DB location; tests set it alongside `HOME`. Missing or malformed config silently falls back to defaults.
 
 ## Release and CI
@@ -104,7 +104,7 @@ and Claude Code.
 
 ## Docs
 
-- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform guides: [documentation index](docs/README.md#packaging--platform-guides); release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `SECURITY.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
+- Protocol: `docs/ipc.md`; media engines: `docs/media.md`; browser setup/limits: `docs/browser-integration.md`; platform guides: [documentation index](docs/README.md); release gates: `docs/RELEASE_CHECKLIST.md`; curated release history: `CHANGELOG.md`. Hardening: `docs/key-rotation.md`, `SECURITY.md`, `docs/deprecation-policy.md`, `docs/reproducible-builds.md`.
 - Distribution: `install.sh` (checksum-verified portable install), `packaging/tarball/` (self-update bundle), `packaging/appimage/`, `packaging/aur/cdm-bin/`, `packaging/apt/` (signed static repo), `packaging/fedora/` (COPR spec).
 - `.release.toml` is parsed only by `scripts/version.py`; update manifests come from `scripts/gen-update-manifest.py` and `packaging/update-manifest.schema.json`.
 - `PROJECT_CONTEXT.md` is a gitignored local audit snapshot and is stale in places (test counts, protocol version). Treat code and config as the source of truth.
@@ -115,6 +115,8 @@ and Claude Code.
   - IPC wire format & socket protocol: `docs/ipc.md`, `src/platform/ipc_protocol.h`, `src/platform/ipc_socket.c`.
   - Browser popup behavior: `cdm-gui/src/offer.rs` and `cdm-gui/src/ui/offer.rs`.
   - Fonts: Use the bundled Inter and JetBrains Mono faces in `assets/fonts/`; do not add host font discovery.
+- **Feature locations:** `ui/queues.rs` manages named queues, schedules, quotas, and completion actions. `ui/batch.rs` and `model/batch.rs` handle URL ranges, text-file import, and browser **Download all links with CDM** review, including Moodle/LMS hints. `model/clipboard.rs` validates URLs for optional clipboard review. `ui/bandwidth.rs` contains desktop bandwidth controls, and `ui/refresh.rs` supplies the shared address-recovery dialog for the desktop list and Offer window.
+- **Download options:** The daemon persists failure details and per-job limits. CLI and GUI add requests support Basic and negotiated origin authentication. Browser-captured session values use a separate in-memory path.
 - **Verification Loop:** After every change in `cdm-gui/`, run `cargo fmt --check`, `cargo clippy`, and `cargo test` inside `cdm-gui/`. Fix all compiler warnings before finishing a turn.
 - **Blind-UI Rules:**
   - Keep all IPC framing, state management, filtering/search, and config parsing in pure Rust modules (`cdm-gui/src/ipc/`, `cdm-gui/src/model/`) with unit tests.

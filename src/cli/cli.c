@@ -44,12 +44,6 @@
 
 /* Helpers */
 
-/**
- * Parse --cookie, --referrer, --sha256, --limit, --header from
- * argv[i..argc-1] and fill *opts_out.
- *
- * @return true if any option was present (so opts_out is meaningful)
- */
 static bool parse_u64(const char *text, uint64_t *out) {
   if (!text || text[0] == '\0' || text[0] == '-')
     return false;

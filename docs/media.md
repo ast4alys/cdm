@@ -64,7 +64,9 @@ a private NTFS stage tied to the job and reservation. DASH shares the HLS asset
 downloader across platforms and keeps separate resume state for each track.
 The resume journal tracks manifest layout, validators and SHA-256 digests.
 Missing or changed validators and damaged assets trigger another download.
-Browser context lives in memory and is lost on daemon restart.
+Browser context lives in memory and is lost on daemon restart. Per-download
+speed limits apply to HTTP, HLS, DASH, and YouTube SABR transfers alongside any
+configured global throttle.
 
 After a complete HLS transfer, CDM tries to remux the staged output
 in process. Plain HLS downloads can retain their original container if remuxing

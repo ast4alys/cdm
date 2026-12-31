@@ -1,26 +1,29 @@
 # Documentation
 
-## Architecture & Specs
+## Users & Configuration
 
-- [Daemon IPC protocol](ipc.md)
 - [Configuration reference](config.md)
-- [Media downloads and supported formats](media.md)
-
-## Operations & Release
-
-- [Browser integration](browser-integration.md)
-- [Daemon startup at login](daemon-autostart.md)
 - [Diagnostic logging](logging.md)
-- [Release checklist](RELEASE_CHECKLIST.md)
+- [Daemon startup at login](daemon-autostart.md)
+- [Browser setup and use](browser-integration.md)
+- [Supported media formats](media.md)
+
+## Developers & Contributors
+
+- [Build, test, and contribute](../CONTRIBUTING.md)
+- [Daemon IPC protocol](ipc.md)
+- [Browser integration](browser-integration.md)
+- [Media engine and format support](media.md)
 - [Deprecation and compatibility policy](deprecation-policy.md)
-- [Signing key rotation](key-rotation.md)
-- [Reproducible builds and provenance](reproducible-builds.md)
 - [Security policy and private reporting](../SECURITY.md)
+- [Project website development](../site/README.md)
 
-## Packaging & Platform Guides
+## Maintainers & Releases
 
+These guides cover release preparation, packaging, and publication.
+
+- [Release checklist](RELEASE_CHECKLIST.md)
+- [Reproducible builds and provenance](reproducible-builds.md)
+- [Signing key rotation](key-rotation.md)
 - [Packaging overview](../packaging/README.md)
-- [Windows build, packaging, and qualification](../packaging/windows/README.md)
-- [Chromium extension](../browser/chromium/README.md)
-- [Firefox extension](../browser/firefox/README.md)
-- [Project website](../site/README.md)
+- [Windows installer and release qualification](../packaging/windows/README.md#build-and-inspect-the-unsigned-setup)

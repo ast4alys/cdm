@@ -100,9 +100,6 @@ The systemd backend manages only its user unit. Do not combine it with the
 system-wide `/etc/xdg/autostart` entry unless you accept that both login paths
 can attempt to start the singleton daemon.
 
-The macOS adapter uses a per-user LaunchAgent
-(`~/Library/LaunchAgents/com.cdm.daemon.plist`).
-
 ## Other sessions
 
 Headless logins and minimal window managers without XDG autostart do not

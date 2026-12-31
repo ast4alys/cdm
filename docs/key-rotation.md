@@ -1,5 +1,7 @@
 # Release signing keys and rotation runbook
 
+Maintainer-only runbook for release keys.
+
 cdm uses separate keys for separate jobs. Rotate one at a time and keep the
 old public material available until every published client and package channel
 has moved.

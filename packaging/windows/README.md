@@ -105,6 +105,8 @@ directory. If the CMake-driven Rust build fails, inspect `cargo-gui.log` and
 
 ## Build and inspect the unsigned setup
 
+Maintainer and installer qualification procedure.
+
 Install WiX and the matching Burn and registry-search extensions on each
 packaging machine. Open a new shell and reinitialize the x64 toolchain if the
 .NET global tool directory is missing from PATH.
@@ -232,6 +234,8 @@ feed needs a manual upgrade for installs built before the verification key was
 embedded; see [key rotation](../../docs/key-rotation.md).
 
 ## Release signing and publication
+
+Maintainer-only procedure for signed releases.
 
 Use a dedicated x64 Windows runner with the labels `self-hosted`, `windows`,
 `x64`, and `cdm-windows-signing`. Match the Visual Studio and Windows SDK

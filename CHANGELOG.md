@@ -9,6 +9,21 @@ list the commits between release tags.
 
 ## [Unreleased]
 
+### Added
+
+- Named queue controls in the desktop and CLI, with weekdays, overnight windows, date restrictions, sleep inhibition, and hourly or daily transfer quotas.
+- Desktop Batch Add with text import and URL ranges. Browser **Download all links with CDM** opens a filterable review with file-type hints for indirect Moodle/LMS links.
+- Custom categories, category routing and bulk assignment, live per-download speed limits, and negotiated origin authentication.
+- Refresh Download Address for paused and failed HTTP transfers, with replacement capture from the browser and explicit restart when validators differ.
+- MD5, SHA-1, and SHA-512 verification alongside SHA-256, and desktop Undo for removing history entries.
+
+### Changed
+
+- IPC v25 adds extended queue records. Earlier queue messages remain available.
+- Desktop history loads all pages, and CLI lists show persisted failure reasons.
+- Clipboard review and scheduled update modes honor desktop settings.
+- Deleting a completed download file uses the OS Trash or Recycle Bin.
+
 ## [0.6.2-rc2] - 2026-12-28
 
 _No changes recorded._

@@ -1,5 +1,7 @@
 # Signed APT repository
 
+Maintainer-only publication guide. For installation, see the [project README](../../README.md#install).
+
 `publish-apt-repo.sh` turns one or more published `.deb` assets into a static,
 signed APT repository. It needs `dpkg-deb`, `apt-ftparchive` (apt-utils), `gpg`,
 and `gzip`. The release workflow publishes the result on the `gh-pages` branch
@@ -7,19 +9,8 @@ when the `APT_GPG_PRIVATE_KEY` secret is configured. The Pages workflow stages
 the whole `apt/` tree alongside the landing page on each deploy. Website updates
 reuse the published repository from `gh-pages`. The same amd64 DEB targets
 Debian 13 and Ubuntu 24.04 or later, with a private runtime shared with the
-AppImage. Install and upgrade with `apt`:
-
-```sh
-curl -fsSL https://ast4alys.github.io/cdm/apt/cdm-archive-keyring.gpg \
-  | sudo tee /usr/share/keyrings/cdm-archive-keyring.gpg >/dev/null
-echo 'deb [signed-by=/usr/share/keyrings/cdm-archive-keyring.gpg] https://ast4alys.github.io/cdm/apt stable main' \
-  | sudo tee /etc/apt/sources.list.d/cdm.list
-sudo apt update
-sudo apt install cdm
-```
-
-Use the `rc` suite in place of `stable` to opt into release candidates.
-Until the first stable package is published, only the RC suite may be available.
+AppImage. Publish candidates to the `rc` suite and stable releases to
+`stable`.
 
 ## Maintainer key
 

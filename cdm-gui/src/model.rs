@@ -392,13 +392,6 @@ impl FileTypeFilter {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::PackagesArchives => "Packages",
-            _ => self.label(),
-        }
-    }
-
     fn matches(self, row: &DownloadRow) -> bool {
         match self {
             Self::AllTypes => true,
@@ -1768,14 +1761,6 @@ impl StorageUsage {
     pub(crate) fn available(self) -> u64 {
         self.available
     }
-
-    pub(crate) fn used_percent(self) -> f32 {
-        if self.total == 0 {
-            0.0
-        } else {
-            100.0 * (self.used as f64 / self.total as f64) as f32
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1803,16 +1788,6 @@ impl StorageVolume {
     pub(crate) fn usage(&self) -> StorageUsage {
         self.usage
     }
-}
-
-pub(crate) fn total_storage(volumes: &[StorageVolume]) -> StorageUsage {
-    volumes
-        .iter()
-        .fold(StorageUsage::default(), |total, volume| StorageUsage {
-            total: total.total.saturating_add(volume.usage.total),
-            used: total.used.saturating_add(volume.usage.used),
-            available: total.available.saturating_add(volume.usage.available),
-        })
 }
 
 /// The root client-side state used by the GPUI window.

@@ -12,42 +12,39 @@ created before cancellation are not guaranteed to be deleted.
 **Download link with cdm** and **Download page with cdm** menu choices never
 cancel browser downloads.
 
-CDM automatically includes the browser session when it has all-sites permission.
-The extension declares all-sites access at installation. If the browser withholds access,
-use **Allow CDM to access download session** in the toolbar popup or grant site access
-in the browser’s extension settings.
-Revoke access in the browser’s extension settings. Cookie, User-Agent, Referer,
-Origin, and Accept capture is bounded and best effort.
-Authorization requires a separate per-origin opt-in. Ambiguous
-correlation, incognito, or unavailable permissions omit context. POST bodies,
-Blob/data URLs, and browser-internal URLs are unsupported.
+## Browser session permissions
+
+Both extensions declare `<all_urls>` host access and the `downloads`,
+`nativeMessaging`, `activeTab`, `contextMenus`, `storage`, `scripting`,
+`webRequest`, `webNavigation`, and `cookies` permissions. Session sharing is
+enabled when the browser reports the all-sites grant. If access is withheld,
+use **Allow CDM to access download session** in the toolbar or grant it in the
+browser's extension settings. Revoke host access there to stop sharing.
+
+For non-private single-file or media offers with the grant, CDM attempts to
+correlate observed User-Agent, Referer, Origin, and Accept headers. Ambiguous
+header samples are discarded. User-Agent and Referer can fall back to the
+browser user agent and the offer's referrer. Authorization requires a separate
+toolbar opt-in for the exact request origin (scheme, host, and port) and a
+matching observed header. Cookie lookup uses the target URL and, when known,
+the Firefox cookie store. Chromium also attempts a partitioned lookup when it
+knows the top-level site. Cookie lookup failure can still leave other fields
+available. Private browsing and a missing all-sites grant omit captured session
+context. POST bodies and Blob, data, and browser-internal URLs are unsupported
+as download targets.
 
 Captured values stay in memory and are excluded from SQLite, logs, and sync
-settings. Only non-secret settings persist in the extension. A presence
-marker makes affected downloads require a fresh confirmed browser offer after
-daemon restart. HTTP downloads keep captured headers on same-origin redirects.
-Once a redirect leaves that origin, the rest of the chain uses public requests.
-The GPUI offer window shows the source URL, destination folder, filename,
-and media selection. Google Drive offers keep the filename read-only and
-resolve it automatically. The native host requires a matching `cdm-gui` for
-browser offer windows. See the
+settings. Only non-secret settings persist in the extension. HTTP downloads
+send the captured headers within the offered origin. Once a redirect leaves
+that origin, the rest of the chain uses public requests. A download that needs
+browser context after a daemon restart needs a fresh confirmed offer or a
+replacement captured through **Refresh Download Address**. See the
 [browser context IPC contract](ipc.md#browser-context-extension-protocol-v8)
-for field validation and ownership.
+for field limits and ownership.
 
-For a paused or failed HTTP download, choose **Refresh Download Address…**
-and select **Refresh via Browser**. CDM opens the source page, or the download
-origin when the source page is unavailable. Trigger the download in that tab
-within two minutes. CDM checks the replacement before attaching it to the same
-download ID. Use **Cancel** to end the wait. Capture uses the extension's
-existing download and session-sharing settings. Captured Referer values stay
-in memory, so after daemon restart CDM falls back to the download origin
-when it has no saved source page.
-
-You can also paste a replacement URL and request headers, or run
-`cdm refresh ID URL --header 'Name: value'`. CDM resumes saved ranges when the
-server confirms the expected size and a strong validator. If verification finds
-a different representation, the dialog offers **Restart Download from Scratch**.
-The CLI equivalent is `--force`.
+The GPUI Offer shows the source URL, destination folder, filename, and media
+selection. Google Drive offers keep the filename read-only and resolve it
+automatically. The native host requires a matching `cdm-gui` to open the Offer.
 
 The extension prefers the response's Content-Disposition filename, then the
 browser's suggested filename. A generic URL basename appears as **Resolving
@@ -259,8 +256,11 @@ unverified for the four added flags in this environment.
 
 The action opens a toolbar popup with current-tab media, supported track
 choices and per-site automation and Authorization controls. Use Options for
-global interception filters. Manage the queue and download
-history in cdm. The toolbar badge updates from daemon events.
+global interception filters. **Ask** applies those filters and opens a desktop
+Offer for matching downloads. **Always** bypasses size, extension, and MIME
+filters for the origin while retaining the Offer. **Never** and site
+exclusions leave automatic downloads in the browser. The toolbar badge updates
+from daemon events.
 
 On connection the extension sends native `{type:"hello",protocol:1,...}`.
 The host responds with host and daemon versions and capability names.
@@ -272,9 +272,7 @@ On Windows and stacking Linux desktops such as GNOME, KDE Plasma, and XFCE,
 the download offer opens as a compact, content-fitting dialog with client-side
 resizing disabled. In tiling sessions such as Hyprland, Sway, i3, and bspwm,
 the offer opens as a normal window and the form fills the space assigned by the
-window manager. On Linux, GPUI Fast 0.1.20 does not advertise fixed-size hints
-on Wayland or X11, so the compositor or window manager controls the outer
-window bounds.
+window manager. On Linux, the compositor or window manager controls the outer window bounds.
 
 ## Detect and download media
 
@@ -291,8 +289,8 @@ authorization, keep the video playing and refresh the media list. Supported
 layouts and remuxing are described in [Media downloads](media.md).
 
 Chromium and Firefox require HTTP(S) host access to observe playback requests,
-including requests to a separate CDN. Cookie and Authorization sharing
-require their existing opt-ins. Recent candidate URLs and metadata can be held
+including requests to a separate CDN. Session context follows the
+[browser session permission rules](#browser-session-permissions). Recent candidate URLs and metadata can be held
 in extension-only session memory across background suspension.
 
 ## Automatic interception settings
@@ -323,14 +321,37 @@ choices (missing mode defaults to automatic). Excluded automatic offers return
 `offer_skipped` with the request ID before daemon/popup startup. This policy is
 independent of the daemon IPC protocol.
 
+## Download all links on a page
+
+Right-click a permitted HTTP(S) page and choose **Download all links with CDM**.
+The extension collects deduplicated links and media URLs from the top-level
+document, up to 500 entries and a 512 KiB payload. Batch Add shows a notice
+when the selection is truncated. Filter by file type or search, check the links
+you want, select the folder, queue, and category, then submit.
+
+The desktop first checks the URL suffix, then the HTML download filename,
+activity badge, and link label for type hints. Moodle `mod/resource/view.php`
+and `pluginfile.php` paths fall under Documents when no recognized extension
+hint is available. These hints classify links without fetching them. Batch
+handoff sends URLs and bounded hints only, so authenticated LMS links may
+require the normal single-download handoff to carry session context.
+
 ## Refresh a download URL
 
-Choose **Refresh Download Address…** in the desktop row menu or the failed
-Offer window. Paste a fresh URL and select **Verify and Resume**, or use
-**Refresh via Browser** to capture a replacement. If verification finds a
-different representation, **Restart Download from Scratch** discards saved
-segments and downloads the replacement. Cancel to keep the partial download.
+For a paused or failed HTTP download, choose **Refresh Download Address…** from
+the desktop row menu or the failed Offer window. Paste a replacement URL and
+any required request headers, then choose **Verify and Resume**. You can also
+run `cdm refresh ID URL --header 'Name: value'` from a terminal.
 
+With **Refresh via Browser**, CDM opens the source page or falls back to the
+download origin. Trigger the replacement in that tab within two minutes.
+Capture follows the extension's interception and session-sharing settings.
+**Cancel** ends the wait.
+
+CDM keeps the same download ID and saved ranges when the replacement passes
+the size and validator checks. If the representation differs, choose
+**Restart Download from Scratch** to discard those ranges, or cancel to keep
+them. The CLI equivalent is `cdm refresh ID URL --force`.
 
 ## Remove browser integration on Linux
 
@@ -371,8 +392,3 @@ installation never edits a browser profile automatically.
   for that file, or use cdm's normal GUI/CLI for a transferable URL.
 - **Firefox extension disappears:** temporary add-ons expire when Firefox
   restarts. Reload it through `about:debugging` or install a signed package.
-
-Required permissions are `downloads`, `nativeMessaging`, `activeTab`,
-`contextMenus`, `storage`, `scripting`, `webRequest`, `webNavigation`, `cookies`,
-and `<all_urls>` host access. The browser manages the grant. The extension keeps
-correlated headers in worker memory.

@@ -3,6 +3,18 @@
 This checklist covers the Linux packages and the Windows 11 x64 release gate. Check an item after its verification run passes.
 After `scripts/cdm-release bump` changes the version, all checkboxes reset. Dated observations then describe earlier candidates until the checks are repeated.
 
+Maintainer-only checklist for release builds, qualification, and publication.
+
+## Prepare the version
+
+Use `./scripts/cdm-release bump rc [N]`, `bump rcreset`, `bump stable`, or
+`bump patch|minor|major` to update the release source of truth and synchronized
+metadata. Bumping also creates the changelog section and resets the release
+checklist for the next candidate. Browser manifests use `MAJOR.MINOR.PATCH.RC`
+with `0` for stable. The same bump computes the numeric WiX version and checks
+its component ranges. Run `python3 -B scripts/version.py check` and review the
+diff before creating a release tag. See the [tag signing runbook](key-rotation.md#git-tag-signing).
+
 ## Release workflows
 
 Preview the GitHub release notes with `python3 -B scripts/release-commits.py <tag>` from a full checkout. Confirm the commit range starts after the previous release tag, including RC tags, and ends at the new tag.
@@ -28,10 +40,10 @@ The default **Release** workflow publishes an unsigned Windows installer in one 
 - [ ] Start `cdm daemon` twice and verify one serving PID; restart after `SIGKILL` to check stale socket recovery.
 - [ ] Upgrade a direct CMake install while its daemon is running. Confirm it exits before replacement and that the next launch uses the new binary.
 - [ ] Verify the installed Rust GUI (`cdm-gui`), `cdm cli` commands, and native browser host from a clean prefix. The Rust GUI unit/interaction suite passes headlessly and `cdm-gui` has built in Fedora and Ubuntu package containers; visual interaction is still unchecked.
-- [ ] On a release desktop, inspect queue schedules/actions, category editing, tray controls, clipboard review, and both GUI themes. Confirm dialogs before destructive actions.
-- [ ] In installed Chromium and Firefox, load each extension and register its native host. Verify confirmation/progress, context consent, filters/exclusions, context menus, and URL refresh against a local HTTP server.
+- [ ] On a release desktop, inspect queue schedules, quotas and actions, category editing, per-job speed limits, tray controls, clipboard review, and both GUI themes. Confirm dialogs before destructive actions.
+- [ ] In installed Chromium and Firefox, load each extension and register its native host. Verify confirmation/progress, context consent, filters/exclusions, context menus, Batch Add with indirect Moodle-style link hints, and the desktop and Offer address recovery dialog against a local HTTP server.
 - [ ] Download ffmpeg-generated HLS and DASH VOD over `127.0.0.1` and verify both published outputs contain playable video and audio with ffprobe (2026-09-28).
-- [ ] Confirm direct video/HLS/DASH offers through the in-frame picker in both installed browsers; verify in-process remuxing and confirm that unsupported YouTube site streams are not offered.
+- [ ] Confirm direct video/HLS/DASH offers through the toolbar popup in both installed browsers. Verify in-process remuxing and exercise YouTube SABR with a public video and an active playback session.
 - [ ] Confirm staged `/etc/xdg/autostart/cdm-daemon.desktop`, desktop launcher, browser extension files, `cdm-gui` (DEB/RPM), and native-host binary are present (`DESTDIR` install and DEB/RPM file-list inspection, 2026-12-03).
 
 ## Linux package checks

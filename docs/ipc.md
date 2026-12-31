@@ -1,4 +1,4 @@
-# cdm daemon IPC (protocol v22)
+# cdm daemon IPC (protocol v25)
 
 The [protocol header](../src/platform/ipc_protocol.h) defines version and
 message types. The [socket implementation](../src/platform/ipc_socket.c)
@@ -38,20 +38,20 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 | 15 | `MSG_BROWSER_DISMISS` | `uint32_t offer_id` → `uint8_t IpcResult`. |
 | 16 | `MSG_BROWSER_SUBSCRIBE_PROGRESS` | `uint32_t download_id` → initial raw `IpcBrowserProgress` snapshot; later type 17 events for that ID. Unknown ID yields `status="NOT_FOUND"`. |
 | 17 | `MSG_BROWSER_PROGRESS_EVENT` | Event: raw `IpcBrowserProgress`. |
-| 32 | `MSG_ADD_DOWNLOAD_AUTO` | Same layout/reply as type 1; daemon may rename an automatically derived destination after probing headers. |
+| 32 | `MSG_ADD_DOWNLOAD_AUTO` | Same layout and reply as type 1. The daemon may rename an automatically derived destination after probing headers. |
 | 33 | `MSG_STATUS_EVENT_V2` | Event: raw `IpcProgressV2`. Sent only to v2 subscribers. |
 | 34 | `MSG_SUBSCRIBE_V2` | Empty → no reply; opts this socket into type 33 events. |
 | 35 | `MSG_LIST_PAGE` | `uint32_t offset`, `uint32_t limit` → `uint32_t total`, `uint32_t returned`, then `returned` rows in the type 9 row layout. `limit` is capped at 500; `total` is the full database count before paging. |
-| 36 | `MSG_LIST_PAGE_WITH_SIZE` | Same request and page header as type 35; each row adds native `uint64_t total_size` (bytes; `0` means unknown) after `float progress`. Used by `cdm cli list`. |
+| 36 | `MSG_LIST_PAGE_WITH_SIZE` | Same request and page header as type 35; each row adds native `uint64_t total_size` (bytes; `0` means unknown) after `float progress`. Used by `cdm cli list` with older paginated daemons. |
 | 37 | `MSG_GET_DETAILS_V2` | Type 10 details plus length-prefixed auth user and `uint8_t has_password`; password is never returned. |
 | 40 | `MSG_REFRESH_URL` | `uint32_t download_id` → `uint8_t IpcResult`. Available since v9; probe the current URL and persist final URL, size (bytes), ETag, and Last-Modified atomically. |
 | 41 | `MSG_HELLO` | Empty → raw `uint16_t` daemon protocol version. |
-| 42 | `MSG_ADD_DOWNLOAD_V2` | Type 1 strings, with optional `auto_filename` boolean and `queue_id` JSON integer → raw `IpcAddResponse` (`uint32_t result`, `uint32_t id`). Queue 0/absent means default. |
+| 42 | `MSG_ADD_DOWNLOAD_V2` | Type 1 strings, with optional `auto_filename` boolean and `queue_id` JSON integer → raw `IpcAddResponse` (`uint32_t result`, `uint32_t id`). Omit `queue_id` for Default (ID 1). An explicit ID must be positive. |
 | 43 | `MSG_BROWSER_CONFIRM_V2` | Type 14 request → raw `IpcAddResponse`. |
 | 44 | `MSG_REMOVE_DOWNLOAD` | `uint32_t id`, `uint8_t delete_file` → `uint8_t IpcResult`. As of v24, file deletion moves completed files to the OS Trash or Recycle Bin. A filesystem failure retains the record for retry. Clients requesting Trash must require v24. If the file is already missing, the daemon removes the download record. |
-| 45 | `MSG_QUEUE_LIST` | Empty → `uint32_t count`, then `count` raw `Queue` records. `UINT32_MAX` count means database error. |
-| 46 | `MSG_QUEUE_CREATE` | Raw `Queue` (ID 0) → `uint8_t IpcResult`, `uint32_t new_id` (0 on failure). |
-| 47 | `MSG_QUEUE_UPDATE` | Raw `Queue` with existing ID → `uint8_t IpcResult`. |
+| 45 | `MSG_QUEUE_LIST` | Empty → `uint32_t count`, then `count` 688-byte legacy queue records. `UINT32_MAX` count means database error. |
+| 46 | `MSG_QUEUE_CREATE` | Legacy queue record (ID 0) → `uint8_t IpcResult`, `uint32_t new_id` (0 on failure). |
+| 47 | `MSG_QUEUE_UPDATE` | Legacy queue record with existing ID → `uint8_t IpcResult`. |
 | 48 | `MSG_QUEUE_DELETE` | `uint32_t id` → `uint8_t IpcResult`. Queue 1 is protected. |
 | 49 | `MSG_QUEUE_REORDER` | `uint32_t id`, `int32_t priority` → `uint8_t IpcResult`. |
 | 50 | `MSG_ADD_DOWNLOAD_V3` | Type 42's three strings and response; options JSON additionally accepts `auto_directory` for category routing. |
@@ -71,7 +71,7 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 | 64 | `MSG_BROWSER_FORMAT_INFO_V1` | Retired; `uint32_t offer_id` gets a zero-filled `IpcBrowserSiteFormatV1`. |
 | 65 | `MSG_BROWSER_OFFER_PUBLIC_FORMAT_V1` | Retired; framed JSON request gets an empty `IpcBrowserOffer` reply. |
 | 66 | `MSG_BROWSER_OFFER_YOUTUBE_V1` | JSON YouTube offer with a selected adaptive itag → legacy raw `IpcBrowserOffer`. |
-| 67 | `MSG_BROWSER_OFFER_YOUTUBE_V2` | JSON YouTube SABR session offer; held in memory only. |
+| 67 | `MSG_BROWSER_OFFER_YOUTUBE_V2` | JSON YouTube SABR session offer → legacy raw `IpcBrowserOffer`. Session data stays in memory. |
 | 68 | `MSG_CONFIG_GET_V1` | Empty → `uint32_t length` then `length` bytes of UTF-8 JSON (`{"ok":true,"version":N,"config":{...}}`). |
 | 69 | `MSG_CONFIG_SET_V1` | UTF-8 JSON body `{"base_version":N,"config":{...}}` → same length-prefixed JSON envelope. |
 | 70 | `MSG_CONFIG_SCHEMA_V1` | Reserved for schema-driven clients; not handled yet. |
@@ -94,6 +94,9 @@ Every **request** and asynchronous **event** begins with the unchanged v1 `MsgHe
 | 87 | `MSG_ASSIGN_CATEGORY_V1` | Native `uint32_t category_id` followed by one or more native `uint32_t download_id` values → `uint8_t IpcResult`. Assigns the entire set in one transaction. |
 | 88 | `MSG_LIST_PAGE_WITH_CATEGORY_V2` | Type 55's request and reply with a length-prefixed failure reason following each row's category ID. |
 | 89 | `MSG_SET_SPEED_LIMIT_V1` | Native-endian download ID (uint32) and bytes per second (uint64). Zero clears the job cap. Returns a one-byte command result after persistence. |
+| 90 | `MSG_QUEUE_LIST_V2` | Type 45 with 720-byte queue records. |
+| 91 | `MSG_QUEUE_CREATE_V2` | Type 46 with a 720-byte queue record. |
+| 92 | `MSG_QUEUE_UPDATE_V2` | Type 47 with a 720-byte queue record. |
 
 ### Update messages (v19)
 
@@ -139,22 +142,57 @@ The daemon is the only writer of `config.toml`. Clients read with `MSG_CONFIG_GE
 
 `base_version` must equal the daemon's current `version`; a mismatch returns `code="version_conflict"` so two clients cannot overwrite each other silently. Missing groups or fields keep their current values. Successful sets are written through a same-directory temporary file, fsynced, renamed, and then published to daemon threads under one lock. `MSG_RELOAD_CONFIG` re-reads the file and also emits `MSG_CONFIG_CHANGED_V1` to subscribed sockets.
 
-`Queue` is defined in `src/core/download_record.h`: `uint32_t id`, NUL-terminated `name[128]`, `int priority` (IPC accepts 0–1000), `int max_concurrent` (0 = unlimited, otherwise 1–64), `schedule_start[6]` and `schedule_stop[6]` (`HH:MM` or empty), `post_action[16]`, `post_action_arg[512]`, and `int64_t created_at` (Unix seconds). These commands require protocol v5. List order is priority descending, then creation time and ID ascending. Each successful mutation emits type 6 (or paired type 33/type 6 for v2 subscribers) with download ID 0 and status `QUEUES_CHANGED`. A named queue deletion reassigns live downloads to default queue 1; persisted references become NULL and restore maps them to 1. `queue_id` is a JSON option in types 42 and 50; an invalid/nonexistent queue returns `REJECTED` without adding a download. The raw Queue payload follows the existing local native ABI convention.
+### Named queues
+
+The legacy queue record is the prefix of `Queue` before `rules`. `Queue` is defined in `src/core/download_record.h`: `uint32_t id`, NUL-terminated `name[128]`, `int priority` (IPC accepts 0–1000), `int max_concurrent` (0 = unlimited, otherwise 1–64), `schedule_start[6]` and `schedule_stop[6]` (`HH:MM` or empty), `post_action[16]`, `post_action_arg[512]`, and `int64_t created_at` (Unix seconds). Types 45–49 require protocol v5. List order is priority descending, then creation time and ID ascending. Each successful mutation emits type 6 (or paired type 33/type 6 for v2 subscribers) with download ID 0 and status `QUEUES_CHANGED`. A named queue deletion reassigns live downloads to default queue 1; persisted references become NULL and restore maps them to 1. `queue_id` is a JSON option in types 42, 50, and 85; an invalid/nonexistent queue returns `REJECTED` without adding a download.
 
 Protocol 25 adds queue list (90), create (91), and update (92). They use the
 same request and response framing as 45–47. Their 720-byte queue record holds
 the original 688-byte row followed by a one-byte Mon–Sun bitmask (zero means
 every day), a one-byte keep-awake flag, an 11-byte NUL-terminated local date,
-three reserved bytes, and two native int64 hourly and daily byte caps. Zero
-disables a cap. Updating through type 47 preserves the extended rules.
+three reserved bytes, and two native `int64_t` hourly and daily byte caps. Zero
+disables a cap. Updating through type 47 preserves the extended rules. Types 48
+and 49 are shared by both versions.
 
-`IpcCategoryV1` in `src/platform/ipc_protocol.h` has native `uint32_t id`, NUL-terminated `name[128]`, `extensions[512]`, `default_dir[1024]`, and `int64_t created_at` (Unix seconds). Category and export messages are available only after negotiating their protocol versions; the current daemon advertises v25. JSON import is daemon-owned and writes the local SQLite history transactionally; ordinary JSON export is performed by the client using type 62 pages plus local settings.
+Schedules use local time, and an overnight window belongs to its start day.
+The scheduler can inhibit sleep while the queue is transferring and pauses work
+when a rolling hourly or daily cap is reached. The daemon checks
+`post_actions.allow_*` before accepting `sleep`, `shutdown`, or `command`;
+`command` takes its argument from `post_action_arg`. Empty or `none` disables
+the completion action.
 
-`IpcResult`: `OK=0`, `NOT_FOUND=1`, `REJECTED=2`, `ERROR=3` (`src/platform/ipc_protocol.h`). `MSG_LIST_ALL` and `MSG_LIST_PAGE` rows are **field-by-field**, not raw `DownloadListRecord`: `uint32_t id`, length-prefixed `url`, `dest_path`, `status`, and `float progress` (0–1). Type 36 uses that row layout plus `uint64_t total_size` at the end. `IPC_LIST_ALL_MAX=200` and `IPC_LIST_PAGE_MAX=500` are defined in `src/platform/ipc_socket.h`; listing uses database order, currently newest first (`src/platform/ipc_socket.c`, `src/persistence/db.c`). Old v2 daemons do not know types 35/36 and close the socket when sent one; reconnect and use type 9 when talking to such a daemon. The CLI requires type 36 to report daemon-recorded size and reports an unsupported-daemon error if it is unavailable. `MSG_GET_DETAILS` success data is length-prefixed `cookie`, `referrer`, `extra_headers`, `expected_sha256` strings, followed by `uint64_t speed_limit_bps` (bytes/second). The historical `expected_sha256` key accepts 32, 40, 64, or 128 hexadecimal digits in v24 (MD5, SHA-1, SHA-256, or SHA-512 respectively). Add options JSON accepts those same keys; `extra_headers` is newline-delimited. Malformed JSON is ignored rather than rejecting the download (`src/platform/ipc_socket.c`). URL capacity is 2048 bytes including NUL, destination 1024 including NUL (`src/platform/ipc_protocol.h`).
+### Categories and history
+
+`IpcCategoryV1` in `src/platform/ipc_protocol.h` has native `uint32_t id`, NUL-terminated `name[128]`, `extensions[512]`, `default_dir[1024]`, and `int64_t created_at` (Unix seconds). Use v23 for explicit category assignment on add/confirm (85–86), bulk assignment (87), and the extended history rows (88). JSON import is daemon-owned and writes the local SQLite history transactionally; ordinary JSON export is performed by the client using type 62 pages plus local settings.
+
+`IpcResult`: `OK=0`, `NOT_FOUND=1`, `REJECTED=2`, `ERROR=3` (`src/platform/ipc_protocol.h`). `MSG_LIST_ALL` and `MSG_LIST_PAGE` rows are **field-by-field**, not raw `DownloadListRecord`: `uint32_t id`, length-prefixed `url`, `dest_path`, `status`, and `float progress` (0–1). Type 36 uses that row layout plus `uint64_t total_size` at the end. `IPC_LIST_ALL_MAX=200` and `IPC_LIST_PAGE_MAX=500` are defined in `src/platform/ipc_socket.h`; listing uses database order, currently newest first (`src/platform/ipc_socket.c`, `src/persistence/db.c`). Old v2 daemons do not know types 35/36 and close the socket when sent one; reconnect and use type 9 when talking to such a daemon. The CLI uses type 88 from v23 to report persisted failure details and falls back to type 36 on earlier supported daemons. Type 88 adds the SQLite `last_error` string after `category_id`. An empty string means the row has no stored reason. Type 33 can also report the current error in a progress event. Types 55 and 88 can report `Address expired` as the status of a live job that needs a replacement URL.
+
+### Download options and batch add
+
+`MSG_GET_DETAILS` success data is length-prefixed `cookie`, `referrer`, `extra_headers`, `expected_sha256` strings, followed by `uint64_t speed_limit_bps` (bytes/second). The historical `expected_sha256` key accepts 32, 40, 64, or 128 hexadecimal digits in v24 (MD5, SHA-1, SHA-256, or SHA-512 respectively). Add options JSON accepts those same keys; `extra_headers` is newline-delimited. Malformed JSON is ignored rather than rejecting the download (`src/platform/ipc_socket.c`). URL capacity is 2048 bytes including NUL, and destination capacity is 1024
+including NUL. Add requests accept up to 8191 bytes of options JSON. Type 89 uses a 12-byte payload with no padding. It persists the
+cap and applies it to the job's transfers. The per-job cap and global throttle
+are both enforced when enabled. The daemon accepts caps up to `INT64_MAX` for type 89.
+
+Basic origin authentication uses top-level `auth_user` and `auth_password`
+strings (up to 127 and 255 bytes respectively). For challenge-based origin
+authentication, use the same keys inside a `negotiated_auth` object. An empty
+object enables the platform's default credentials where supported. Negotiated
+methods include Digest and, when supported by libcurl, NTLM and Negotiate.
+Older daemons ignore the object. For origin credentials, type 37 returns the username and a
+password-presence byte. Browser-captured Authorization
+uses the separate ephemeral offer context.
+
+Batch Add is client-side. The desktop expands and validates URLs before issuing
+one normal add request per selected item (type 50 by default or type 85 with an explicit category).
+The CLI reads one URL per line with `cdm cli add --file`. Individual replies
+report each job's outcome, and earlier successful adds survive a later failure.
+The browser sends `batch_add` to the native host to open desktop review.
+This native messaging command carries URLs and optional display hints.
 
 ## Event structs and subscriptions
 
-`IpcProgressV2` (`src/platform/ipc_protocol.h:51`; raw payload of type 33):
+`IpcProgressV2` (raw payload of type 33, defined in the protocol header):
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -201,24 +239,31 @@ deletion, and terminal errors clear the download's in-memory context.
 
 Type 12 JSON accepts `request_id` (required string, max 127 bytes), `url` (required HTTP(S) string, max 2047), `filename` (optional string, max 511), `mime` (optional string, max 127), `referrer` (optional string, max 2047), and `total_bytes` (optional nonnegative JSON number up to 2^53−1, bytes). The raw `IpcBrowserOffer` reply (`src/platform/ipc_socket.h:28`) has `uint32_t offer_id` (`0` means absent/failure), `uint32_t download_id` (`0` until confirmed), `uint64_t total_bytes` (bytes; `0` unknown), `IpcBrowserOfferState state` (`WAITING=0`, `CONFIRMED=1`, `DISMISSED=2`), and NUL-terminated arrays `request_id[128]`, `url[2048]`, `filename[512]`, `mime[128]`, `referrer[2048]`. Offers are held in 64 in-memory slots for 600 seconds; the same `request_id`/URL retrieves the same offer. Confirming a waiting offer queues once; repeat confirm returns its download ID. Dismiss is idempotent for a dismissed offer (`src/platform/ipc_socket.c:34`, `src/platform/ipc_socket.c:242`, `src/platform/ipc_socket.c:571`).
 
-Add options JSON accepts `auth_user` and `auth_password` for Basic authentication. For challenge-based origin authentication, place the same keys inside a `negotiated_auth` object. An empty object enables the platform's default credentials where supported. Older daemons ignore the object. Download details expose the username and password-presence bit.
-
 The socket carries sensitive options and `MSG_GET_DETAILS` can return plaintext cookies and headers. Only connect trusted same-user processes; the protocol has no additional peer authentication or encryption. Raw structs and enum widths must match between client and daemon builds.
 
 The native host accepts `suggested_filename` from the extension and carries it
 in the existing offer filename field. The first transfer response resolves an
 automatic destination and the browser progress event includes its path.
 
-## Link refresh (v9)
+## Download address recovery
 
-Type 40 uses stored request options, without holding the queue mutex during
+The desktop and failed Offer window use type 83 to verify a replacement URL
+and queue the same HTTP download ID for resume. A mismatch returns 4. A second
+request with `force:true` explicitly discards previous progress and restarts
+the download from the replacement.
+
+Type 84 arms a single browser capture for up to two minutes. A successful
+`start` returns a source page and a request-ID prefix as `token`. The native
+offer uses that prefix to associate the captured URL and session with the
+existing download. Clients poll `status` for `waiting`, `resumed`, `mismatch`,
+`failed`, or `expired`. `cancel` ends an active capture with state `canceled`.
+`restart` uses the held replacement after a mismatch.
+
+The legacy v9 type 40 uses stored request options, without holding the queue mutex during
 HTTP probing. Only an unchanged, non-ACTIVE snapshot may commit. A missing
-in-memory entry yields NOT_FOUND; missing browser context, concurrent changes,
-or size/validator changes with existing resume chunks yield REJECTED. Probe or
+in-memory entry yields `NOT_FOUND`. Missing browser context, concurrent changes,
+or size/validator changes with existing resume chunks yield `REJECTED`. Probe or
 persistence failure yields ERROR and leaves the record unchanged. Partial
 resources with changed validators must be re-downloaded. Refresh leaves status,
 chunks, destination, and file contents unchanged; resume remains explicit.
-Link refresh probes with browser context stop at redirects. The row menu dispatches
-through the GUI controller worker; stopped browser popups expose the same action.
-Probing is synchronous in the daemon IPC handler and bounded by curl timeouts;
-other IPC commands wait for the probe. Existing messages remain compatible.
+Legacy probes with browser context stop at redirects. The IPC handler runs those probes synchronously with curl timeouts.

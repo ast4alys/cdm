@@ -1,5 +1,7 @@
 # Reproducible builds and provenance
 
+Maintainer guide for building and verifying release artifacts.
+
 ## Compiler settings
 
 Configure with `-DDOWNLOADMGR_REPRODUCIBLE_BUILD=ON` and a fixed
