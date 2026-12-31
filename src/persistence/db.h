@@ -190,6 +190,9 @@ int db_set_speed_limit(uint32_t id, uint64_t cap);
 int db_set_schedule_paused(uint32_t id, bool paused);
 int db_resume_scheduled_download(uint32_t id);
 /* 1 once after a five-second all-DONE interval, 0 otherwise, -1 on error. */
+int db_record_queue_usage(uint32_t id, int64_t now, uint64_t bytes);
+bool db_queue_quota_available(const Queue *q, int64_t now);
+void db_prune_queue_usage(int64_t now);
 int db_queue_post_action_due(uint32_t queue_id, int64_t now_seconds);
 
 #ifdef __cplusplus

@@ -49,7 +49,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 /// Protocol version advertised by this client's build of the daemon.
-pub const PROTOCOL_VERSION: u16 = 24;
+pub const PROTOCOL_VERSION: u16 = 25;
 
 /// Maximum request payload accepted by the daemon (`IPC_MAX_FRAME_SIZE`).
 pub const MAX_FRAME_SIZE: u32 = 32 * 1024;
@@ -170,6 +170,9 @@ pub enum MsgType {
     AssignCategoryV1 = 87,
     ListPageWithCategoryV2 = 88,
     SetSpeedLimitV1 = 89,
+    QueueListV2 = 90,
+    QueueCreateV2 = 91,
+    QueueUpdateV2 = 92,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -251,6 +254,9 @@ impl TryFrom<u32> for MsgType {
             87 => AssignCategoryV1,
             88 => ListPageWithCategoryV2,
             89 => SetSpeedLimitV1,
+            90 => QueueListV2,
+            91 => QueueCreateV2,
+            92 => QueueUpdateV2,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }
@@ -1325,7 +1331,29 @@ impl IpcClient {
 
     pub fn save_queue(&mut self, q: &crate::model::Queue) -> Result<()> {
         self.require_queue_protocol()?;
-        let mut row = vec![0; 688];
+        let v2 = self.version >= 25;
+        if !v2
+            && (q.weekdays != 0
+                || q.keep_awake
+                || !q.date.is_empty()
+                || q.hourly_bytes != 0
+                || q.daily_bytes != 0)
+        {
+            return Err(IpcError::Protocol(
+                "Queue rules require daemon protocol 25".into(),
+            ));
+        }
+        let mut row = vec![0; if v2 { 720 } else { 688 }];
+        if v2 {
+            row[688] = q.weekdays;
+            row[689] = u8::from(q.keep_awake);
+            if q.date.len() > 10 || q.date.contains('\0') {
+                return Err(IpcError::Protocol("Invalid queue date".into()));
+            }
+            row[690..690 + q.date.len()].copy_from_slice(q.date.as_bytes());
+            row[704..712].copy_from_slice(&q.hourly_bytes.to_ne_bytes());
+            row[712..720].copy_from_slice(&q.daily_bytes.to_ne_bytes());
+        }
         row[..4].copy_from_slice(&q.id.to_ne_bytes());
         row[132..136].copy_from_slice(&q.priority.to_ne_bytes());
         row[136..140].copy_from_slice(&q.max_concurrent.to_ne_bytes());
@@ -1344,7 +1372,13 @@ impl IpcClient {
             row[range.start..range.start + value.len()].copy_from_slice(value.as_bytes());
         }
         let kind = if q.id == 0 {
-            MsgType::QueueCreate
+            if v2 {
+                MsgType::QueueCreateV2
+            } else {
+                MsgType::QueueCreate
+            }
+        } else if v2 {
+            MsgType::QueueUpdateV2
         } else {
             MsgType::QueueUpdate
         };
@@ -1361,7 +1395,12 @@ impl IpcClient {
 
     pub fn queues(&mut self) -> Result<Vec<crate::model::Queue>> {
         self.require_queue_protocol()?;
-        self.send(&encode_queue_list())?;
+        let v2 = self.version >= 25;
+        self.send(&if v2 {
+            frame(MsgType::QueueListV2, Vec::new())?
+        } else {
+            encode_queue_list()
+        })?;
         let count = read_u32(&mut self.stream)?;
         if count == u32::MAX {
             return Err(IpcError::Protocol(format!(
@@ -1370,8 +1409,9 @@ impl IpcClient {
         }
         let mut queues = Vec::new();
         for _ in 0..count {
-            let mut row = [0; 688];
-            self.stream.read_exact(&mut row)?;
+            let mut row = [0; 720];
+            self.stream
+                .read_exact(&mut row[..if v2 { 720 } else { 688 }])?;
             queues.push(crate::model::Queue {
                 id: u32::from_ne_bytes(row[..4].try_into().unwrap()),
                 name: c_string(&row[4..132]),
@@ -1381,7 +1421,12 @@ impl IpcClient {
                 schedule_stop: c_string(&row[146..152]),
                 post_action: c_string(&row[152..168]),
                 post_action_arg: c_string(&row[168..680]),
-                created_at: i64::from_ne_bytes(row[680..].try_into().unwrap()),
+                created_at: i64::from_ne_bytes(row[680..688].try_into().unwrap()),
+                weekdays: row[688],
+                keep_awake: row[689] != 0,
+                date: c_string(&row[690..701]),
+                hourly_bytes: i64::from_ne_bytes(row[704..712].try_into().unwrap()),
+                daily_bytes: i64::from_ne_bytes(row[712..720].try_into().unwrap()),
             });
         }
         Ok(queues)
@@ -2351,44 +2396,65 @@ mod tests {
 
     #[test]
     fn queue_records_round_trip_over_socketpair() {
-        let (client, mut server) = UnixStream::pair().unwrap();
-        let handler = thread::spawn(move || {
-            let mut header = [0; 8];
-            server.read_exact(&mut header).unwrap();
-            assert_eq!(
-                decode_header(&header).unwrap().msg_type,
-                MsgType::QueueCreate
-            );
-            let mut row = [0; 688];
-            server.read_exact(&mut row).unwrap();
-            assert_eq!(&row[140..146], b"23:00\0");
-            server.write_all(&[0]).unwrap();
-            server.write_all(&7u32.to_ne_bytes()).unwrap();
-            server.read_exact(&mut header).unwrap();
-            assert_eq!(decode_header(&header).unwrap().msg_type, MsgType::QueueList);
-            row[..4].copy_from_slice(&7u32.to_ne_bytes());
-            server.write_all(&1u32.to_ne_bytes()).unwrap();
-            server.write_all(&row).unwrap();
-        });
-        let mut ipc = IpcClient {
-            stream: Box::new(client),
-            version: 5,
-            path: PathBuf::new(),
-            timeout: Duration::from_secs(2),
-            stop: None,
-        };
-        let mut queue = crate::model::Queue {
-            name: "Night".into(),
-            schedule_start: "23:00".into(),
-            schedule_stop: "07:00".into(),
-            max_concurrent: 2,
-            priority: 12,
-            ..Default::default()
-        };
-        ipc.save_queue(&queue).unwrap();
-        queue.id = 7;
-        assert_eq!(ipc.queues().unwrap(), vec![queue]);
-        handler.join().unwrap();
+        for version in [5, 25] {
+            let v2 = version >= 25;
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let handler = thread::spawn(move || {
+                let mut header = [0; 8];
+                server.read_exact(&mut header).unwrap();
+                assert_eq!(
+                    decode_header(&header).unwrap().msg_type,
+                    if v2 {
+                        MsgType::QueueCreateV2
+                    } else {
+                        MsgType::QueueCreate
+                    }
+                );
+                let mut row = vec![0; if v2 { 720 } else { 688 }];
+                server.read_exact(&mut row).unwrap();
+                assert_eq!(&row[140..146], b"23:00\0");
+                server.write_all(&[0]).unwrap();
+                server.write_all(&7u32.to_ne_bytes()).unwrap();
+                server.read_exact(&mut header).unwrap();
+                assert_eq!(
+                    decode_header(&header).unwrap().msg_type,
+                    if v2 {
+                        MsgType::QueueListV2
+                    } else {
+                        MsgType::QueueList
+                    }
+                );
+                row[..4].copy_from_slice(&7u32.to_ne_bytes());
+                server.write_all(&1u32.to_ne_bytes()).unwrap();
+                server.write_all(&row).unwrap();
+            });
+            let mut ipc = IpcClient {
+                stream: Box::new(client),
+                version,
+                path: PathBuf::new(),
+                timeout: Duration::from_secs(2),
+                stop: None,
+            };
+            let mut queue = crate::model::Queue {
+                name: "Night".into(),
+                schedule_start: "23:00".into(),
+                schedule_stop: "07:00".into(),
+                max_concurrent: 2,
+                priority: 12,
+                ..Default::default()
+            };
+            if v2 {
+                queue.weekdays = 33;
+                queue.date = "2028-01-01".into();
+                queue.keep_awake = true;
+                queue.hourly_bytes = 1_500_000;
+                queue.daily_bytes = 4_000_000_000;
+            }
+            ipc.save_queue(&queue).unwrap();
+            queue.id = 7;
+            assert_eq!(ipc.queues().unwrap(), vec![queue]);
+            handler.join().unwrap();
+        }
     }
 
     #[test]

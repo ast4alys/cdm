@@ -47,6 +47,8 @@ bool bandwidth_acquire_for_job(BandwidthLimiter *job, const _Atomic uint64_t *ca
                                const _Atomic uint64_t *soft_cap, uint64_t bytes,
                                const _Atomic bool *cancel, const _Atomic bool *pause,
                                const _Atomic bool *interrupted) {
+  if (job)
+    atomic_fetch_add(&job->received, bytes);
   uint64_t global_remaining = bytes;
   uint64_t job_remaining = job ? bytes : 0;
   for (;;) {

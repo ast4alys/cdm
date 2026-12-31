@@ -2,12 +2,13 @@
 #include "../src/core/scheduler.h"
 #include "../src/engine/engine_runner.h"
 #include "../src/persistence/db.h"
+#include "../src/platform/sleep_inhibitor.h"
 #include "../src/platform/thread.h"
 #include "../src/utils/config.h"
 #include <criterion/criterion.h>
+#include <stdatomic.h>
 #include <stdio.h>  // for sprintf
 #include <stdlib.h> // for setenv
-#include <stdatomic.h>
 #include <unistd.h>
 
 /* Mock engine_run_download (overrides the real one) */
@@ -25,6 +26,18 @@ static _Atomic uint64_t tray_total;
 void tray_set_progress(uint64_t received, uint64_t total) {
   atomic_store(&tray_received, received);
   atomic_store(&tray_total, total);
+}
+
+static _Atomic int inhibitors;
+
+#ifdef __linux__
+void __wrap_sleep_inhibitor_set(SleepInhibitor *state, bool active) {
+#else
+void sleep_inhibitor_set(SleepInhibitor *state, bool active) {
+#endif
+  if ((state->handle != 0) != active)
+    atomic_fetch_add(&inhibitors, active ? 1 : -1);
+  state->handle = active;
 }
 
 #ifdef __linux__
@@ -205,6 +218,54 @@ Test(scheduler, schedule_states_include_boundaries_and_overnight) {
                SCHEDULED_IDLE);
 }
 
+Test(scheduler, sunday_overnight_uses_start_weekday_and_date) {
+  Queue queue = {.schedule_start = "23:00",
+                 .schedule_stop = "06:00",
+                 .rules = {.weekdays = 1u << 6, .date = "2026-01-04"}};
+  cr_assert_eq(scheduler_queue_state(&queue, fixed_utc(4, 23, 0)),
+               SCHEDULED_ACTIVE);
+  cr_assert_eq(scheduler_queue_state(&queue, fixed_utc(5, 5, 59)),
+               SCHEDULED_ACTIVE);
+  cr_assert_eq(scheduler_queue_state(&queue, fixed_utc(5, 6, 0)),
+               SCHEDULED_IDLE);
+  cr_assert_eq(scheduler_queue_state(&queue, fixed_utc(11, 23, 0)),
+               SCHEDULED_IDLE);
+  queue.rules.date[0] = 0;
+  cr_assert_eq(scheduler_queue_state(&queue, fixed_utc(11, 23, 0)),
+               SCHEDULED_ACTIVE);
+  cr_assert_eq(scheduler_queue_state(&queue, fixed_utc(6, 2, 0)),
+               SCHEDULED_IDLE);
+}
+
+Test(scheduler, quotas_defer_until_both_rolling_windows_have_capacity) {
+  Queue q = {.name = "Metered",
+             .rules = {.hourly_bytes = 100, .daily_bytes = 150}};
+  cr_assert_eq(queue_create(&q, &q.id), 0);
+  time_t start = fixed_utc(1, 12, 0);
+  cr_assert_eq(db_record_queue_usage(q.id, start, 100), 0);
+  cr_assert_not(db_queue_quota_available(&q, start + 3599));
+  cr_assert(db_queue_quota_available(&q, start + 3600));
+  cr_assert_eq(db_record_queue_usage(q.id, start + 3600, 50), 0);
+  cr_assert_not(db_queue_quota_available(&q, start + 7200));
+  cr_assert(db_queue_quota_available(&q, start + 86400));
+
+  RequestOptions opts = {.queue_id = q.id};
+  uint32_t id =
+      queue_manager_add("http://localhost/quota", "/tmp/quota", &opts);
+  cr_assert_eq(
+      db_insert_download(id, "http://localhost/quota", "/tmp/quota", &opts), 0);
+  queue_manager_update_status(id, DOWNLOAD_ACTIVE);
+  scheduler_schedule_tick_at(start + 7200);
+  Download *dl = queue_manager_find_by_id(id);
+  cr_assert(dl->schedule_paused && atomic_load(&dl->pause_requested));
+  queue_manager_update_status(id, DOWNLOAD_PAUSED);
+  cr_assert_eq(db_update_status(id, "PAUSED"), 0);
+  scheduler_schedule_tick_at(start + 86400);
+  cr_assert_eq(dl->status, DOWNLOAD_QUEUED);
+  cr_assert_not(dl->schedule_paused);
+  queue_manager_remove(id);
+}
+
 Test(scheduler, schedule_pauses_active_and_resumes_only_its_own_download) {
   Queue queue = {.max_concurrent = 2};
   strcpy(queue.name, "Workday");
@@ -285,7 +346,7 @@ Test(scheduler, scheduled_pause_survives_restart_and_resumes_at_start) {
 }
 
 Test(scheduler, schedule_boundary_pauses_running_worker) {
-  Queue queue = {0};
+  Queue queue = {.rules = {.keep_awake = 1}};
   strcpy(queue.name, "Worker schedule");
   uint32_t queue_id = 0;
   cr_assert_eq(queue_create(&queue, &queue_id), 0);
@@ -300,6 +361,7 @@ Test(scheduler, schedule_boundary_pauses_running_worker) {
   for (int i = 0; i < 1000 && atomic_load(&active_workers) == 0; ++i)
     dm_thread_sleep_ms(1);
   cr_assert_eq(atomic_load(&active_workers), 1);
+  cr_assert_eq(atomic_load(&inhibitors), 1);
   queue.id = queue_id;
   strcpy(queue.schedule_start, "09:00");
   strcpy(queue.schedule_stop, "17:00");
@@ -312,6 +374,9 @@ Test(scheduler, schedule_boundary_pauses_running_worker) {
     dm_thread_sleep_ms(1);
   }
   cr_assert_eq(status, DOWNLOAD_PAUSED);
+  for (int i = 0; i < 1000 && atomic_load(&inhibitors); ++i)
+    dm_thread_sleep_ms(1);
+  cr_assert_eq(atomic_load(&inhibitors), 0);
   scheduler_schedule_tick_at(fixed_utc(2, 9, 0));
   cr_assert(queue_manager_get_status(id, &status));
   cr_assert_eq(status, DOWNLOAD_QUEUED);

@@ -165,10 +165,11 @@ int ipc_send_remove_download(IpcConnection sock, uint32_t id, bool delete_file,
                              IpcResult *out);
 /* Queue commands require IPC protocol v5. List returns rows copied or -1.
  * Queue records use the native ABI, consistent with existing raw IPC structs. */
-int ipc_send_queue_list(IpcConnection sock, Queue *out, int max);
-int ipc_send_queue_create(IpcConnection sock, const Queue *queue, uint32_t *out_id);
+int ipc_send_queue_list(IpcConnection sock, bool v2, Queue *out, int max);
+int ipc_send_queue_create(IpcConnection sock, bool v2, const Queue *queue,
+                          uint32_t *out_id);
 int ipc_send_speed_limit(IpcConnection sock, uint32_t id, uint64_t cap);
-int ipc_send_queue_update(IpcConnection sock, const Queue *queue);
+int ipc_send_queue_update(IpcConnection sock, bool v2, const Queue *queue);
 int ipc_send_queue_delete(IpcConnection sock, uint32_t id);
 int ipc_send_queue_reorder(IpcConnection sock, uint32_t id, int priority);
 int ipc_send_category_list_v1(IpcConnection sock, IpcCategoryV1 *out, int max);

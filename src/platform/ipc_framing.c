@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Opu Hossain
 
-#include "ipc_protocol.h"
 #include "../core/download_record.h"
+#include "ipc_protocol.h"
+#include <stddef.h>
+
+_Static_assert(offsetof(Queue, rules) == 688, "legacy queue row");
+_Static_assert(sizeof(Queue) == 720, "v2 queue row");
 
 bool ipc_request_header_valid(const MsgHeader *header) {
   if (header->length > IPC_MAX_FRAME_SIZE)
@@ -54,6 +58,9 @@ bool ipc_request_header_valid(const MsgHeader *header) {
     return header->length == sizeof(uint32_t) + sizeof(uint8_t);
   case MSG_QUEUE_CREATE:
   case MSG_QUEUE_UPDATE:
+    return header->length == offsetof(Queue, rules);
+  case MSG_QUEUE_CREATE_V2:
+  case MSG_QUEUE_UPDATE_V2:
     return header->length == sizeof(Queue);
   case MSG_CATEGORY_CREATE_V1:
   case MSG_CATEGORY_UPDATE_V1:
@@ -81,6 +88,7 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_SUBSCRIBE_V2:
   case MSG_RELOAD_CONFIG:
   case MSG_HELLO:
+  case MSG_QUEUE_LIST_V2:
   case MSG_QUEUE_LIST:
   case MSG_CATEGORY_LIST_V1:
   case MSG_CONFIG_GET_V1:

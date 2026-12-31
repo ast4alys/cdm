@@ -44,6 +44,7 @@ if(WIN32)
         src/engine/youtube_transfer.c
         src/persistence/db.c
         src/persistence/export.c
+        src/platform/sleep_inhibitor.c
         src/platform/bandwidth.c
         src/platform/curl_client.c
         src/platform/curl_stream.c

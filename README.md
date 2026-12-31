@@ -222,7 +222,19 @@ cdm queue set "$queue_id" --priority 10
 cdm queue list
 ```
 
-Clear the schedule with `--start '' --stop ''`. Use `--action sleep`,
+Use `--weekdays Mon,Wed,Fri` to select start days or `--weekdays all` for every day.
+An overnight window belongs to its start day. To restrict it to one local date,
+add `--date YYYY-MM-DD`. Clear the date with `--date ''`. Enable sleep inhibition
+during transfers with `--keep-awake on` and disable it with `--keep-awake off`.
+
+Set per-queue transfer caps with `--hourly-quota 500MB` or `--daily-quota 2GB`.
+MB and GB are decimal units. Usage is checkpointed in SQLite and expires in
+one-minute buckets after an hour or a day. The scheduler pauses active work
+on its next check, so in-flight transfers can exceed a cap. It resumes
+schedule-paused downloads when both the quota and the schedule allow them.
+Use `0` to remove a cap.
+
+Clear the time window with `--start '' --stop ''`. Use `--action sleep`,
 `--action shutdown`, or `--action command --command '...'` after enabling the
 corresponding `post_actions.allow_*` permission. Choose `--action none` to
 disable the action. Deleting a queue with `cdm queue delete ID` moves its jobs

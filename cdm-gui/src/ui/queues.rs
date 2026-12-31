@@ -3,6 +3,7 @@
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     dialog::Dialog,
     h_flex,
     input::InputState,
@@ -21,6 +22,7 @@ use super::components::{self, ButtonLabel as _};
 use super::forms::{self, new_input};
 use super::{RootView, tokens::Text};
 
+const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const DEFAULT_QUEUE_ID: u32 = 1;
 const POST_ACTIONS: [(&str, &str); 4] = [
     ("none", "None"),
@@ -81,7 +83,7 @@ impl QueueManager {
                         .pt_2()
                         .child(title),
                 )
-                .child(editor.form(narrow, cx))
+                .child(editor.form(narrow, manager, cx))
                 .footer(
                     forms::download_footer(
                         components::button("cancel-queue")
@@ -314,8 +316,27 @@ fn queue_summary(queue: &Queue) -> String {
     } else {
         summary.push_str(&format!(" · Max {} concurrent", queue.max_concurrent));
     }
+    if !queue.date.is_empty() {
+        summary.push_str(&format!(" · {}", queue.date));
+    }
+    if queue.weekdays != 0 && queue.weekdays != 127 {
+        summary.push_str(" · ");
+        summary.push_str(
+            &DAYS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| queue.weekdays & (1 << i) != 0)
+                .map(|(_, day)| *day)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
     if queue.schedule_start.is_empty() && queue.schedule_stop.is_empty() {
-        summary.push_str(" · Always active");
+        summary.push_str(if queue.date.is_empty() && queue.weekdays == 0 {
+            " · Always active"
+        } else {
+            " · All day"
+        });
     } else {
         summary.push_str(&format!(
             " · {}–{} local",
@@ -332,6 +353,11 @@ fn queue_summary(queue: &Queue) -> String {
 }
 
 struct QueueEditor {
+    weekdays: u8,
+    keep_awake: bool,
+    date: Entity<InputState>,
+    hourly_quota: Entity<InputState>,
+    daily_quota: Entity<InputState>,
     id: u32,
     name: Entity<InputState>,
     priority: Entity<InputState>,
@@ -360,6 +386,11 @@ impl QueueEditor {
         });
         Self {
             id: draft.id,
+            weekdays: draft.weekdays,
+            keep_awake: draft.keep_awake,
+            date: new_input(window, cx, &draft.date, "YYYY-MM-DD"),
+            hourly_quota: new_input(window, cx, &draft.hourly_quota, "Unlimited"),
+            daily_quota: new_input(window, cx, &draft.daily_quota, "Unlimited"),
             name: new_input(window, cx, &draft.name, "Overnight downloads"),
             priority: new_input(window, cx, &draft.priority_text, ""),
             concurrent: new_input(window, cx, &draft.max_concurrent_text, ""),
@@ -388,6 +419,11 @@ impl QueueEditor {
         let value = |field: &Entity<InputState>| field.read(cx).value().to_string();
         QueueDraft {
             id: self.id,
+            weekdays: self.weekdays,
+            keep_awake: self.keep_awake,
+            date: value(&self.date),
+            hourly_quota: value(&self.hourly_quota),
+            daily_quota: value(&self.daily_quota),
             name: value(&self.name),
             priority_text: value(&self.priority),
             max_concurrent_text: value(&self.concurrent),
@@ -398,7 +434,8 @@ impl QueueEditor {
         }
     }
 
-    fn form(&self, narrow: bool, cx: &App) -> Div {
+    fn form(&self, narrow: bool, manager: &Entity<QueueManager>, cx: &App) -> Div {
+        let awake_manager = manager.clone();
         let muted = cx.theme().muted_foreground;
         let field = |id: &'static str, label: &'static str, state: &Entity<InputState>| {
             components::field(
@@ -446,6 +483,37 @@ impl QueueEditor {
                     .gap_2()
                     .child(heading("Schedule"))
                     .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(DAYS.iter().enumerate().map(|(i, &day)| {
+                                let manager = manager.clone();
+                                let bit = 1 << i;
+                                Checkbox::new(day)
+                                    .small()
+                                    .label(day)
+                                    .checked(self.weekdays & bit != 0)
+                                    .disabled(self.weekdays == bit)
+                                    .on_change(move |checked, _, cx| {
+                                        manager.update(cx, |this, cx| {
+                                            if let Some(editor) = &mut this.editor {
+                                                if *checked {
+                                                    editor.weekdays |= bit;
+                                                } else {
+                                                    editor.weekdays &= !bit;
+                                                }
+                                                cx.notify();
+                                            }
+                                        })
+                                    })
+                            })),
+                    )
+                    .child(field(
+                        "queue-date",
+                        "One-off start date (optional)",
+                        &self.date,
+                    ))
+                    .child(
                         columns()
                             .child(field("queue-start", "Local start (HH:MM)", &self.start))
                             .child(field("queue-stop", "Local stop (HH:MM)", &self.stop)),
@@ -455,6 +523,37 @@ impl QueueEditor {
                             .style(div())
                             .text_color(muted)
                             .child("Leave both times blank to keep the queue active all day."),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(heading("Transfer limits"))
+                    .child(
+                        columns()
+                            .child(field(
+                                "queue-hourly",
+                                "Hourly quota (MB or GB)",
+                                &self.hourly_quota,
+                            ))
+                            .child(field(
+                                "queue-daily",
+                                "Daily quota (MB or GB)",
+                                &self.daily_quota,
+                            )),
+                    )
+                    .child(
+                        Checkbox::new("queue-awake")
+                            .label("Keep computer awake while downloading")
+                            .checked(self.keep_awake)
+                            .on_change(move |checked, _, cx| {
+                                awake_manager.update(cx, |this, cx| {
+                                    if let Some(editor) = &mut this.editor {
+                                        editor.keep_awake = *checked;
+                                        cx.notify();
+                                    }
+                                })
+                            }),
                     ),
             )
             .child(
@@ -547,6 +646,18 @@ mod tests {
                 window.click(("edit-queue", 2u32), cx);
                 assert!(window.try_find("queue-command").is_some());
                 assert_eq!(window.find("queue-start").value(), Some("23:00"));
+                assert_eq!(window.find("Mon").checked(), Some(true));
+                window.click("Mon", cx);
+                assert_eq!(window.find("Mon").checked(), Some(false));
+                if !window.find("queue-action").visible() {
+                    window.scroll(
+                        "Mon",
+                        gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -28.)),
+                        cx,
+                    );
+                }
+                window.click("queue-awake", cx);
+                assert_eq!(window.find("queue-awake").checked(), Some(true));
                 window.click("queue-action", cx);
                 window.press("up", cx);
                 window.press("enter", cx);

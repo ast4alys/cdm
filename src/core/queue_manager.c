@@ -334,6 +334,7 @@ static uint32_t add_download(const char *url, const char *dest_path,
   d->status = DOWNLOAD_QUEUED;
   atomic_init(&d->speed_limit, opts ? opts->speed_limit_bps : 0);
   atomic_init(&d->bandwidth.next_us, 0);
+  atomic_init(&d->bandwidth.received, 0);
   d->priority = 0;
   d->queue_id = opts && opts->queue_id ? opts->queue_id : 1;
   d->created_at = time(NULL);
@@ -549,46 +550,36 @@ Download *queue_manager_find_next_queued(void) {
   if (queue_list(&queues, &queue_count) != 0)
     return NULL;
   int best_queue_priority = 0;
-
-  for (Download *cur = g_head; cur != NULL; cur = cur->next) {
-    if (cur->status != DOWNLOAD_QUEUED || cur->worker_owned)
+  for (size_t i = 0; i < queue_count; ++i) {
+    const Queue *queue = &queues[i];
+    /* queue_list is ordered by descending priority. Equal-priority queues
+     * still compete by job age, priority and ID. Check rolling usage once
+     * per queue, even if thousands of its jobs are waiting. */
+    if (best && queue->priority < best_queue_priority)
+      break;
+    if (scheduler_queue_state(queue, now) == SCHEDULED_IDLE ||
+        !db_queue_quota_available(queue, now))
       continue;
-    if (cur->next_retry_at != 0 && cur->next_retry_at > now)
-      continue; // backoff period still active
-    uint32_t queue_id = cur->queue_id ? cur->queue_id : 1;
-    int queue_priority = 0;
-    int max_concurrent = 0;
-    for (size_t i = 0; i < queue_count; i++) {
-      if (queues[i].id == queue_id) {
-        if (scheduler_queue_state(&queues[i], now) == SCHEDULED_IDLE) {
-          queue_id = 0;
-          break;
-        }
-        queue_priority = queues[i].priority;
-        max_concurrent = queues[i].max_concurrent;
-        break;
-      }
-    }
-    if (queue_id == 0)
-      continue;
-    if (max_concurrent > 0) {
-      int active_in_queue = 0;
-      for (Download *other = g_head; other; other = other->next) {
-        uint32_t other_queue = other->queue_id ? other->queue_id : 1;
-        if (other_queue == queue_id && other->status == DOWNLOAD_ACTIVE)
-          active_in_queue++;
-      }
-      if (active_in_queue >= max_concurrent)
+    int active = 0;
+    Download *candidate = best;
+    for (Download *cur = g_head; cur; cur = cur->next) {
+      if ((cur->queue_id ? cur->queue_id : 1) != queue->id)
         continue;
+      if (cur->status == DOWNLOAD_ACTIVE)
+        ++active;
+      if (cur->status != DOWNLOAD_QUEUED || cur->worker_owned ||
+          cur->next_retry_at > now)
+        continue;
+      if (!candidate || cur->created_at < candidate->created_at ||
+          (cur->created_at == candidate->created_at &&
+           (cur->priority > candidate->priority ||
+            (cur->priority == candidate->priority && cur->id < candidate->id))))
+        candidate = cur;
     }
-    if (best == NULL || queue_priority > best_queue_priority ||
-        (queue_priority == best_queue_priority &&
-         (cur->created_at < best->created_at ||
-          (cur->created_at == best->created_at &&
-           (cur->priority > best->priority ||
-            (cur->priority == best->priority && cur->id < best->id)))))) {
-      best = cur;
-      best_queue_priority = queue_priority;
+    if (candidate &&
+        (!queue->max_concurrent || active < queue->max_concurrent)) {
+      best = candidate;
+      best_queue_priority = queue->priority;
     }
   }
   free(queues);
@@ -605,8 +596,9 @@ int queue_manager_apply_schedule(uint32_t queue_id, bool active,
   for (Download *cur = g_head; cur; cur = cur->next) {
     if ((cur->queue_id ? cur->queue_id : 1) != queue_id)
       continue;
-    if (!active && cur->status == DOWNLOAD_ACTIVE &&
-        !cur->schedule_paused && !atomic_load(&cur->pause_requested)) {
+    if (!active && cur->status == DOWNLOAD_ACTIVE && !cur->schedule_paused &&
+        !atomic_load(&cur->finishing) && !atomic_load(&cur->cancel_requested) &&
+        !atomic_load(&cur->pause_requested)) {
       if (db_set_schedule_paused(cur->id, true) == 0) {
         cur->schedule_paused = true;
         atomic_store(&cur->pause_requested, true);

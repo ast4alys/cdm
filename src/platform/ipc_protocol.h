@@ -93,9 +93,12 @@ typedef enum {
   MSG_ASSIGN_CATEGORY_V1 = 87, // uint32_t category followed by download IDs
   MSG_LIST_PAGE_WITH_CATEGORY_V2 = 88, // v1 category records plus length-prefixed failure details
   MSG_SET_SPEED_LIMIT_V1 = 89, // uint32 download ID followed by uint64 bytes/sec
+  MSG_QUEUE_LIST_V2 = 90,
+  MSG_QUEUE_CREATE_V2 = 91,
+  MSG_QUEUE_UPDATE_V2 = 92,
 } MsgType;
 
-#define IPC_PROTOCOL_VERSION 24
+#define IPC_PROTOCOL_VERSION 25
 #define IPC_REFRESH_MISMATCH 4 // replacement requires explicit restart
 #define IPC_BROWSER_HAS_COOKIE 1u
 #define IPC_BROWSER_HAS_USER_AGENT 2u

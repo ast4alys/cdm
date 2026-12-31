@@ -1872,7 +1872,84 @@ static bool queue_text(char *dest, size_t size, const char *value) {
   return true;
 }
 
-static int run_queue(IpcConnection sock, int argc, char **argv) {
+static const char *const queue_days[] = {"Mon", "Tue", "Wed", "Thu",
+                                         "Fri", "Sat", "Sun"};
+
+static bool parse_weekdays(const char *value, uint8_t *mask) {
+  *mask = 0;
+  if (!strcmp(value, "all"))
+    return true;
+  for (;;) {
+    unsigned i = 0;
+    while (i < 7 && strncmp(value, queue_days[i], 3))
+      i++;
+    if (i == 7)
+      return false;
+    *mask |= 1u << i;
+    value += 3;
+    if (!*value)
+      return true;
+    if (*value++ != ',')
+      return false;
+  }
+}
+
+static bool parse_quota(const char *value, int64_t *bytes) {
+  if (!strcmp(value, "0")) {
+    *bytes = 0;
+    return true;
+  }
+  if (!isdigit((unsigned char)*value))
+    return false;
+  errno = 0;
+  char *end;
+  unsigned long long n = strtoull(value, &end, 10);
+  if (errno)
+    return false;
+  const char *fraction = NULL;
+  size_t digits = 0;
+  if (*end == '.') {
+    fraction = ++end;
+    while (isdigit((unsigned char)*end))
+      end++;
+    digits = (size_t)(end - fraction);
+    if (!digits)
+      return false;
+  }
+  while (*end == ' ')
+    end++;
+  uint64_t unit = !strcmp(end, "MB")   ? 1000000
+                  : !strcmp(end, "GB") ? 1000000000
+                                       : 0;
+  if (!unit || n > INT64_MAX / unit)
+    return false;
+  uint64_t total = n * unit;
+  for (size_t i = 0; i < digits; ++i) {
+    unit /= 10;
+    if (!unit)
+      return false;
+    total += (unsigned)(fraction[i] - '0') * unit;
+  }
+  if (total > INT64_MAX)
+    return false;
+  *bytes = (int64_t)total;
+  return true;
+}
+
+static void print_quota_mb(int64_t bytes) {
+  printf("%lld", (long long)(bytes / 1000000));
+  if (bytes % 1000000) {
+    char fraction[8];
+    snprintf(fraction, sizeof(fraction), "%06u", (unsigned)(bytes % 1000000));
+    size_t end = strlen(fraction);
+    while (end && fraction[end - 1] == '0')
+      fraction[--end] = 0;
+    printf(".%s", fraction);
+  }
+  printf("MB");
+}
+
+static int run_queue(IpcConnection sock, bool v2, int argc, char **argv) {
   Queue queue = {0};
   uint32_t id = 0;
   if (argc < 3)
@@ -1893,17 +1970,37 @@ static int run_queue(IpcConnection sock, int argc, char **argv) {
       rows = calloc((size_t)capacity, sizeof(*rows));
       if (!rows)
         return 1;
-      count = ipc_send_queue_list(sock, rows, capacity);
+      count = ipc_send_queue_list(sock, v2, rows, capacity);
       if (count <= capacity)
         break;
       capacity = count;
     } while (true);
     for (int i = 0; i < count; i++) {
-      if (list)
-        printf("%u\t%s\tpriority=%d\tlimit=%d\t%s-%s\t%s\t%s\n", rows[i].id,
+      if (list) {
+        printf("%u\t%s\tpriority=%d\tlimit=%d\t%s-%s\t%s\t%s", rows[i].id,
                rows[i].name, rows[i].priority, rows[i].max_concurrent,
                rows[i].schedule_start, rows[i].schedule_stop,
                rows[i].post_action, rows[i].post_action_arg);
+        if (v2) {
+          const QueueRules *rules = &rows[i].rules;
+          printf("\tweekdays=");
+          if (!rules->weekdays)
+            printf("all");
+          bool first = true;
+          for (unsigned d = 0; d < 7; ++d) {
+            if (!(rules->weekdays & (1u << d)))
+              continue;
+            printf("%s%s", first ? "" : ",", queue_days[d]);
+            first = false;
+          }
+          printf("\tdate=%s\tkeep-awake=%s\thourly-quota=", rules->date,
+                 rules->keep_awake ? "on" : "off");
+          print_quota_mb(rules->hourly_bytes);
+          printf("\tdaily-quota=");
+          print_quota_mb(rules->daily_bytes);
+        }
+        putchar('\n');
+      }
       if (rows[i].id == id)
         queue = rows[i];
     }
@@ -1936,6 +2033,22 @@ static int run_queue(IpcConnection sock, int argc, char **argv) {
     } else if (!strcmp(flag, "--stop")) {
       if (!queue_text(queue.schedule_stop, sizeof(queue.schedule_stop), value))
         goto usage;
+    } else if (v2 && !strcmp(flag, "--weekdays")) {
+      if (!parse_weekdays(value, &queue.rules.weekdays))
+        goto usage;
+    } else if (v2 && !strcmp(flag, "--date")) {
+      if (!queue_text(queue.rules.date, sizeof(queue.rules.date), value))
+        goto usage;
+    } else if (v2 && !strcmp(flag, "--keep-awake")) {
+      if (strcmp(value, "on") && strcmp(value, "off"))
+        goto usage;
+      queue.rules.keep_awake = !strcmp(value, "on");
+    } else if (v2 && !strcmp(flag, "--hourly-quota")) {
+      if (!parse_quota(value, &queue.rules.hourly_bytes))
+        goto usage;
+    } else if (v2 && !strcmp(flag, "--daily-quota")) {
+      if (!parse_quota(value, &queue.rules.daily_bytes))
+        goto usage;
     } else if (!strcmp(flag, "--action")) {
       if (!queue_text(queue.post_action, sizeof(queue.post_action), value))
         goto usage;
@@ -1947,8 +2060,8 @@ static int run_queue(IpcConnection sock, int argc, char **argv) {
       goto usage;
   }
   if (set)
-    return ipc_send_queue_update(sock, &queue) != IPC_RESULT_OK;
-  if (ipc_send_queue_create(sock, &queue, &id) != 0)
+    return ipc_send_queue_update(sock, v2, &queue) != IPC_RESULT_OK;
+  if (ipc_send_queue_create(sock, v2, &queue, &id) != 0)
     return 1;
   printf("%u\n", id);
   return 0;
@@ -1956,6 +2069,8 @@ usage:
   fputs(
       "Usage: cdm queue list | add NAME | set ID | delete ID\n"
       "Options: --name NAME --priority N --limit N --start HH:MM --stop HH:MM "
+      "--weekdays all|Mon,Tue,... --date YYYY-MM-DD --keep-awake on|off "
+      "--hourly-quota NMB|NGB|0 --daily-quota NMB|NGB|0 "
       "--action none|sleep|shutdown|command --command COMMAND\n",
       stderr);
   return 2;
@@ -2037,7 +2152,9 @@ int run_cli(int argc, char **argv) {
 
   /* ---------- dispatch ---------- */
   if (strcmp(cmd, "queue") == 0) {
-    ret = daemon_version >= 5 ? run_queue(sock, argc, argv) : 1;
+    ret = daemon_version >= 5
+              ? run_queue(sock, daemon_version >= 25, argc, argv)
+              : 1;
     if (ret == 1) fputs("Queue operation failed.\n", stderr);
   } else if (strcmp(cmd, "list") == 0) {
     ret = run_list(sock, daemon_version, argc, argv);

@@ -37,6 +37,15 @@ typedef struct {
 } DownloadTransferMetrics;
 
 typedef struct {
+  uint8_t weekdays; /* Monday is bit zero. Zero means every day. */
+  uint8_t keep_awake;
+  char date[11]; /* optional local YYYY-MM-DD start date */
+  uint8_t reserved[3];
+  int64_t hourly_bytes;
+  int64_t daily_bytes;
+} QueueRules;
+
+typedef struct {
   uint32_t id;
   char name[128];
   int priority;
@@ -46,6 +55,8 @@ typedef struct {
   char post_action[16];
   char post_action_arg[512];
   int64_t created_at; // Unix seconds
+  /* Version 2 queue record. The original IPC prefix ends before rules. */
+  QueueRules rules;
 } Queue;
 
 #ifdef __cplusplus

@@ -14,6 +14,8 @@ extern "C" {
 
 typedef struct {
   _Atomic uint64_t next_us;
+  _Atomic uint64_t
+      received; /* newly transferred bytes awaiting a quota checkpoint */
 } BandwidthLimiter;
 
 /* Pace useful bytes against the current global cap and optional job cap.

@@ -40,8 +40,8 @@ def main() -> int:
         )
         return 1
 
-    assert c_version == 24, f"Update the protocol 24 fixtures for v{c_version}"
-    assert struct.pack("<H", c_version) == b"\x18\x00"
+    assert c_version == 25, f"Update the protocol 25 fixtures for v{c_version}"
+    assert struct.pack("<H", c_version) == b"\x19\x00"
     assert re.search(r"typedef struct\s*\{\s*uint32_t length;\s*MsgType type;\s*\} MsgHeader;", header)
     for c_name, rust_name, wire in (
         ("MSG_REPLACE_ADDRESS_V1", "ReplaceAddressV1", b"\0\0\0\0\x53\0\0\0"),
@@ -51,6 +51,9 @@ def main() -> int:
         ("MSG_ASSIGN_CATEGORY_V1", "AssignCategoryV1", b"\0\0\0\0\x57\0\0\0"),
         ("MSG_LIST_PAGE_WITH_CATEGORY_V2", "ListPageWithCategoryV2", b"\0\0\0\0\x58\0\0\0"),
         ("MSG_SET_SPEED_LIMIT_V1", "SetSpeedLimitV1", b"\0\0\0\0\x59\0\0\0"),
+        ("MSG_QUEUE_LIST_V2", "QueueListV2", struct.pack("<II", 0, 90)),
+        ("MSG_QUEUE_CREATE_V2", "QueueCreateV2", struct.pack("<II", 0, 91)),
+        ("MSG_QUEUE_UPDATE_V2", "QueueUpdateV2", struct.pack("<II", 0, 92)),
         ("MSG_HELLO", "Hello", b"\0\0\0\0\x29\0\0\0"),
         ("MSG_SUBSCRIBE_V2", "SubscribeV2", b"\0\0\0\0\x22\0\0\0"),
         ("MSG_BROWSER_CONFIRM_MEDIA_V1", "BrowserConfirmMediaV1", b"\0\0\0\0\x51\0\0\0"),

@@ -7,6 +7,7 @@
 #include "../engine/engine_runner.h"
 #include "../persistence/db.h"
 #include "../platform/ipc_socket.h"
+#include "../platform/sleep_inhibitor.h"
 #include "../platform/spawn.h"
 #include "../platform/thread.h"
 #include "../platform/tray.h"
@@ -26,6 +27,7 @@
 
 typedef struct {
   dm_thread_t thread;
+  SleepInhibitor inhibitor;
   Download *download;
   uint32_t download_id;
   _Atomic bool done;
@@ -33,7 +35,18 @@ typedef struct {
 } SchedulerWorker;
 
 static SchedulerWorker g_workers[SCHEDULER_MAX_WORKERS];
-static _Atomic time_t g_next_schedule_check;
+static time_t last_usage_prune;
+
+/* Queue ownership can change when a queue is deleted. Hold the queue lock
+ * while attributing the checkpoint so the FK and in-memory ID agree. */
+static void checkpoint_usage_locked(Download *dl, time_t now) {
+  uint64_t bytes = atomic_exchange(&dl->bandwidth.received, 0);
+  if (bytes &&
+      db_record_queue_usage(dl->queue_id ? dl->queue_id : 1, now, bytes) != 0) {
+    atomic_fetch_add(&dl->bandwidth.received, bytes);
+    LOG_WARN("Could not checkpoint transfer usage for download %u", dl->id);
+  }
+}
 
 /* Helpers */
 
@@ -221,10 +234,28 @@ static int download_thread_fn(void *arg) {
   return rc;
 }
 
+static void update_inhibitor_locked(SchedulerWorker *worker) {
+  Download *dl = worker->download;
+  Queue queue;
+  bool active = dl->status == DOWNLOAD_ACTIVE &&
+                !atomic_load(&dl->pause_requested) &&
+                !atomic_load(&dl->cancel_requested) &&
+                queue_get(dl->queue_id ? dl->queue_id : 1, &queue) == 0 &&
+                queue.rules.keep_awake;
+  sleep_inhibitor_set(&worker->inhibitor, active);
+}
+
 static int scheduler_worker_fn(void *arg) {
   SchedulerWorker *worker = (SchedulerWorker *)arg;
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  update_inhibitor_locked(worker);
+  dm_mutex_unlock(mutex);
   int result = download_thread_fn(worker->download);
+  dm_mutex_lock(mutex);
+  sleep_inhibitor_set(&worker->inhibitor, false);
   atomic_store(&worker->done, true);
+  dm_mutex_unlock(mutex);
   return result;
 }
 
@@ -236,6 +267,7 @@ static void reap_finished_workers(void) {
     dm_thread_join(&worker->thread, NULL);
     dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
     dm_mutex_lock(mutex);
+    checkpoint_usage_locked(worker->download, time(NULL));
     worker->download->worker_owned = false;
     worker->download = NULL;
     dm_mutex_unlock(mutex);
@@ -261,16 +293,36 @@ static int parse_schedule_time(const char value[6]) {
 SchedulerQueueState scheduler_queue_state(const Queue *queue, time_t now) {
   if (!queue)
     return SCHEDULED_IDLE;
-  if (!queue->schedule_start[0] && !queue->schedule_stop[0])
+  bool all_day = !queue->schedule_start[0] && !queue->schedule_stop[0];
+  if (all_day && !queue->rules.weekdays && !queue->rules.date[0])
     return SCHEDULE_ALWAYS;
   int start = parse_schedule_time(queue->schedule_start);
   int stop = parse_schedule_time(queue->schedule_stop);
-  if (start < 0 || stop < 0 || start == stop)
+  if (!all_day && (start < 0 || stop < 0 || start == stop))
     return SCHEDULED_IDLE;
   struct tm local;
   if (!dm_local_time(now, &local))
     return SCHEDULED_IDLE;
   int minute = local.tm_hour * 60 + local.tm_min;
+  /* An overnight window belongs to its local start date, even across DST. */
+  if (!all_day && start > stop && minute < stop) {
+    local.tm_mday--;
+    local.tm_hour = 12;
+    local.tm_isdst = -1;
+    if (mktime(&local) == (time_t)-1)
+      return SCHEDULED_IDLE;
+  }
+  if (queue->rules.weekdays &&
+      !(queue->rules.weekdays & (1u << ((local.tm_wday + 6) % 7))))
+    return SCHEDULED_IDLE;
+  if (queue->rules.date[0]) {
+    char date[16];
+    if (!strftime(date, sizeof(date), "%Y-%m-%d", &local) ||
+        strcmp(date, queue->rules.date))
+      return SCHEDULED_IDLE;
+  }
+  if (all_day)
+    return SCHEDULED_ACTIVE;
   bool active = start < stop ? minute >= start && minute < stop
                              : minute >= start || minute < stop;
   return active ? SCHEDULED_ACTIVE : SCHEDULED_IDLE;
@@ -286,9 +338,10 @@ void scheduler_schedule_tick_at(time_t now) {
   for (size_t i = 0; i < count; ++i) {
     SchedulerQueueState state = scheduler_queue_state(&queues[i], now);
     uint32_t resumed_ids[SCHEDULER_MAX_WORKERS];
-    int resumed = queue_manager_apply_schedule(queues[i].id,
-                         state != SCHEDULED_IDLE, resumed_ids,
-                         SCHEDULER_MAX_WORKERS);
+    int resumed = queue_manager_apply_schedule(
+        queues[i].id,
+        state != SCHEDULED_IDLE && db_queue_quota_available(&queues[i], now),
+        resumed_ids, SCHEDULER_MAX_WORKERS);
     for (int j = 0; j < resumed; ++j)
       ipc_broadcast_status(resumed_ids[j], "QUEUED", 0.0f);
   }
@@ -327,17 +380,24 @@ void scheduler_post_actions_tick_at(time_t now) {
 void scheduler_tick(void) {
   time_t now = time(NULL);
   scheduler_post_actions_tick_at(now);
-  time_t next = atomic_load(&g_next_schedule_check);
-  if (now != (time_t)-1 && (next == 0 || now >= next || now < next - 60)) {
-    scheduler_schedule_tick_at(now);
-    atomic_store(&g_next_schedule_check, now + 60);
-  }
   reap_finished_workers();
-
-  dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
-
+  dm_mutex_t *mutex = queue_manager_get_mutex();
   dm_mutex_lock(mutex);
-
+  for (int i = 0; i < SCHEDULER_MAX_WORKERS; ++i) {
+    if (!g_workers[i].in_use)
+      continue;
+    Download *dl = g_workers[i].download;
+    checkpoint_usage_locked(dl, now);
+    if (!atomic_load(&g_workers[i].done))
+      update_inhibitor_locked(&g_workers[i]);
+  }
+  dm_mutex_unlock(mutex);
+  if (last_usage_prune / 60 != now / 60) {
+    db_prune_queue_usage(now);
+    last_usage_prune = now;
+  }
+  scheduler_schedule_tick_at(now);
+  dm_mutex_lock(mutex);
   int active_count = queue_manager_count_by_status_locked(DOWNLOAD_ACTIVE);
   int max_active = config_get_max_concurrent_downloads();
   Download *next_dl = NULL;
@@ -394,7 +454,6 @@ void scheduler_tick(void) {
 }
 
 void scheduler_shutdown(void) {
-  atomic_store(&g_next_schedule_check, 0);
   for (int i = 0; i < SCHEDULER_MAX_WORKERS; i++) {
     SchedulerWorker *worker = &g_workers[i];
     if (worker->in_use)
@@ -408,6 +467,7 @@ void scheduler_shutdown(void) {
     dm_thread_join(&worker->thread, NULL);
     dm_mutex_t *mutex = (dm_mutex_t *)queue_manager_get_mutex();
     dm_mutex_lock(mutex);
+    checkpoint_usage_locked(worker->download, time(NULL));
     worker->download->worker_owned = false;
     worker->download = NULL;
     dm_mutex_unlock(mutex);

@@ -335,6 +335,27 @@ int db_init(const char *db_path) {
     sqlite3_free(migration_error);
   }
 
+  const char *rule_columns[] = {"weekdays", "keep_awake", "schedule_date",
+                                "hourly_bytes", "daily_bytes"};
+  for (size_t i = 0; i < sizeof(rule_columns) / sizeof(rule_columns[0]); ++i) {
+    if (db_column_exists("queues", rule_columns[i]))
+      continue;
+    char sql[128];
+    snprintf(sql, sizeof(sql), "ALTER TABLE queues ADD COLUMN %s %s",
+             rule_columns[i],
+             i == 2 ? "TEXT NOT NULL DEFAULT ''"
+                    : "INTEGER NOT NULL DEFAULT 0");
+    if (sqlite3_exec(g_db, sql, NULL, NULL, &migration_error) != SQLITE_OK)
+      goto action_migration_failed;
+  }
+  if (sqlite3_exec(g_db,
+                   "CREATE TABLE IF NOT EXISTS queue_usage("
+                   "queue_id INTEGER REFERENCES queues(id) ON DELETE CASCADE,"
+                   "minute INTEGER NOT NULL, bytes INTEGER NOT NULL,"
+                   "PRIMARY KEY(queue_id,minute)) WITHOUT ROWID",
+                   NULL, NULL, &migration_error) != SQLITE_OK)
+    goto action_migration_failed;
+
   if (!db_column_exists("queues", "post_action_pending_since") &&
       sqlite3_exec(g_db,
           "ALTER TABLE queues ADD COLUMN post_action_pending_since "
@@ -401,7 +422,7 @@ int db_init(const char *db_path) {
     goto action_migration_failed;
 
   migration_error = NULL;
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 23; COMMIT;", NULL, NULL,
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 24; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -821,6 +842,12 @@ static void read_queue_row(sqlite3_stmt *stmt, Queue *out) {
   const char *action = (const char *)sqlite3_column_text(stmt, 6);
   const char *arg = (const char *)sqlite3_column_text(stmt, 7);
   out->created_at = sqlite3_column_int64(stmt, 8);
+  out->rules.weekdays = sqlite3_column_int(stmt, 9);
+  out->rules.keep_awake = sqlite3_column_int(stmt, 10);
+  snprintf(out->rules.date, sizeof(out->rules.date), "%s",
+           sqlite3_column_text(stmt, 11));
+  out->rules.hourly_bytes = sqlite3_column_int64(stmt, 12);
+  out->rules.daily_bytes = sqlite3_column_int64(stmt, 13);
   snprintf(out->name, sizeof(out->name), "%s", name ? name : "");
   snprintf(out->schedule_start, sizeof(out->schedule_start), "%s",
            start ? start : "");
@@ -849,9 +876,11 @@ int queue_list(Queue **out, size_t *count) {
   Queue *rows = calloc((size_t)total ? (size_t)total : 1, sizeof(Queue));
   if (!rows)
     return -1;
-  const char *sql = "SELECT id,name,priority,max_concurrent,schedule_start,"
-                    "schedule_stop,post_action,post_action_arg,created_at "
-                    "FROM queues ORDER BY priority DESC,created_at ASC,id ASC";
+  const char *sql =
+      "SELECT id,name,priority,max_concurrent,schedule_start,"
+      "schedule_stop,post_action,post_action_arg,created_at,"
+      "weekdays,keep_awake,schedule_date,hourly_bytes,daily_bytes "
+      "FROM queues ORDER BY priority DESC,created_at ASC,id ASC";
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
     free(rows);
     return -1;
@@ -872,9 +901,11 @@ int queue_list(Queue **out, size_t *count) {
 int queue_get(uint32_t id, Queue *out) {
   if (!db_ready() || !id || !out)
     return -1;
-  const char *sql = "SELECT id,name,priority,max_concurrent,schedule_start,"
-                    "schedule_stop,post_action,post_action_arg,created_at "
-                    "FROM queues WHERE id=?";
+  const char *sql =
+      "SELECT id,name,priority,max_concurrent,schedule_start,"
+      "schedule_stop,post_action,post_action_arg,created_at,"
+      "weekdays,keep_awake,schedule_date,hourly_bytes,daily_bytes "
+      "FROM queues WHERE id=?";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
     return -1;
@@ -897,6 +928,24 @@ static int schedule_minutes(const char *value) {
   return hour < 24 && minute < 60 ? hour * 60 + minute : -1;
 }
 
+static bool valid_queue_date(const char date[11]) {
+  if (!date[0])
+    return true;
+  if (strnlen(date, 11) != 10 || date[4] != '-' || date[7] != '-')
+    return false;
+  for (int i = 0; i < 10; i++)
+    if (i != 4 && i != 7 && (date[i] < '0' || date[i] > '9'))
+      return false;
+  int y = atoi(date), m = atoi(date + 5), d = atoi(date + 8);
+  const int days[] = {31, 28 + (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)),
+                      31, 30,
+                      31, 30,
+                      31, 31,
+                      30, 31,
+                      30, 31};
+  return y > 0 && m >= 1 && m <= 12 && d >= 1 && d <= days[m - 1];
+}
+
 static bool queue_fields_valid(const Queue *q) {
   if (!q || !memchr(q->schedule_start, 0, sizeof(q->schedule_start)) ||
       !memchr(q->schedule_stop, 0, sizeof(q->schedule_stop)) ||
@@ -916,7 +965,9 @@ static bool queue_fields_valid(const Queue *q) {
          (always || (start >= 0 && stop >= 0 && start != stop)) &&
          memchr(q->post_action, '\0', sizeof(q->post_action)) &&
          memchr(q->post_action_arg, '\0', sizeof(q->post_action_arg)) &&
-         action_valid &&
+         action_valid && valid_queue_date(q->rules.date) &&
+         q->rules.weekdays <= 127 && q->rules.keep_awake <= 1 &&
+         q->rules.hourly_bytes >= 0 && q->rules.daily_bytes >= 0 &&
          q->max_concurrent >= 0 && q->max_concurrent <= 64;
 }
 
@@ -929,6 +980,11 @@ static void bind_queue_fields(sqlite3_stmt *stmt, const Queue *q) {
   sqlite3_bind_text(stmt, 6, q->post_action[0] ? q->post_action : "none", -1,
                     SQLITE_STATIC);
   sqlite3_bind_text(stmt, 7, q->post_action_arg, -1, SQLITE_STATIC);
+  sqlite3_bind_int(stmt, 8, q->rules.weekdays);
+  sqlite3_bind_int(stmt, 9, q->rules.keep_awake);
+  sqlite3_bind_text(stmt, 10, q->rules.date, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(stmt, 11, q->rules.hourly_bytes);
+  sqlite3_bind_int64(stmt, 12, q->rules.daily_bytes);
 }
 
 int queue_create(const Queue *q, uint32_t *out_id) {
@@ -937,12 +993,14 @@ int queue_create(const Queue *q, uint32_t *out_id) {
   *out_id = 0;
   const char *sql = "INSERT INTO queues(name,priority,max_concurrent,"
                     "schedule_start,schedule_stop,post_action,"
-                    "post_action_arg,created_at) VALUES(?,?,?,?,?,?,?,?)";
+                    "post_action_arg,weekdays,keep_awake,schedule_date,hourly_"
+                    "bytes,daily_bytes,"
+                    "created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
     return -1;
   bind_queue_fields(stmt, q);
-  sqlite3_bind_int64(stmt, 8, (sqlite3_int64)time(NULL));
+  sqlite3_bind_int64(stmt, 13, (sqlite3_int64)time(NULL));
   int step = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   if (step != SQLITE_DONE)
@@ -956,16 +1014,65 @@ int queue_update(const Queue *q) {
     return -1;
   const char *sql = "UPDATE queues SET name=?,priority=?,max_concurrent=?,"
                     "schedule_start=?,schedule_stop=?,post_action=?,"
-                    "post_action_arg=? WHERE id=?";
+                    "post_action_arg=?,weekdays=?,keep_awake=?,schedule_date=?,"
+                    "hourly_bytes=?,daily_bytes=? WHERE id=?";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
     return -1;
   bind_queue_fields(stmt, q);
-  sqlite3_bind_int64(stmt, 8, (sqlite3_int64)q->id);
+  sqlite3_bind_int64(stmt, 13, (sqlite3_int64)q->id);
   int step = sqlite3_step(stmt);
   int changed = sqlite3_changes(g_db);
   sqlite3_finalize(stmt);
   return step == SQLITE_DONE && changed == 1 ? 0 : -1;
+}
+
+int db_record_queue_usage(uint32_t id, int64_t now, uint64_t bytes) {
+  sqlite3_stmt *stmt = NULL;
+  const char *sql =
+      "INSERT INTO queue_usage(queue_id,minute,bytes) VALUES(?,?,?) "
+      "ON CONFLICT(queue_id,minute) DO UPDATE SET bytes=bytes+excluded.bytes";
+  if (!db_ready() ||
+      sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  sqlite3_bind_int64(stmt, 2, now / 60);
+  sqlite3_bind_int64(stmt, 3, (int64_t)bytes);
+  int result = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return result == SQLITE_DONE ? 0 : -1;
+}
+
+bool db_queue_quota_available(const Queue *q, int64_t now) {
+  if (!q->rules.hourly_bytes && !q->rules.daily_bytes)
+    return true;
+  sqlite3_stmt *stmt = NULL;
+  const char *sql =
+      "SELECT SUM(CASE WHEN minute>?2-60 THEN bytes ELSE 0 END),SUM(bytes) "
+      "FROM queue_usage WHERE queue_id=?1 AND minute>?2-1440 AND minute<=?2";
+  if (!db_ready() ||
+      sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
+    return false;
+  sqlite3_bind_int64(stmt, 1, q->id);
+  sqlite3_bind_int64(stmt, 2, now / 60);
+  bool available = sqlite3_step(stmt) == SQLITE_ROW &&
+                   (!q->rules.hourly_bytes ||
+                    sqlite3_column_int64(stmt, 0) < q->rules.hourly_bytes) &&
+                   (!q->rules.daily_bytes ||
+                    sqlite3_column_int64(stmt, 1) < q->rules.daily_bytes);
+  sqlite3_finalize(stmt);
+  return available;
+}
+
+void db_prune_queue_usage(int64_t now) {
+  sqlite3_stmt *stmt = NULL;
+  if (db_ready() &&
+      sqlite3_prepare_v2(g_db, "DELETE FROM queue_usage WHERE minute<=?", -1,
+                         &stmt, NULL) == SQLITE_OK) {
+    sqlite3_bind_int64(stmt, 1, now / 60 - 1440);
+    sqlite3_step(stmt);
+  }
+  sqlite3_finalize(stmt);
 }
 
 int queue_delete(uint32_t id) {
@@ -2154,6 +2261,7 @@ int db_restore_queue(void) {
             sizeof(options.expected_sha256) - 1);
     atomic_init(&d->speed_limit, speed_limit);
     atomic_init(&d->bandwidth.next_us, 0);
+    atomic_init(&d->bandwidth.received, 0);
     options.negotiated_auth = sqlite3_column_int(stmt, 34) != 0;
     options.speed_limit_bps = speed_limit;
     strncpy(options.auth_user, auth_user ? auth_user : "",

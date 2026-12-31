@@ -8,6 +8,7 @@ import pty
 import queue
 import re
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -104,6 +105,41 @@ def main(cdm: str) -> None:
                 wait_status(b"Canceled", start + 1)
                 print(f"Cancel confirmed in {(time.monotonic() - start) * 1000:.0f} ms", flush=True)
                 assert not (Path(root) / "stall.bin").exists()
+
+                # A second job consumes its quota on the first 8192 bytes.
+                metered = subprocess.check_output(
+                    [cdm, "queue", "add", "Metered", "--hourly-quota", "0.008192MB"],
+                    env=env, text=True).strip()
+                added = subprocess.check_output(
+                    [cdm, "cli", "add", url.replace("stall.bin", "metered.bin"),
+                     root, "--queue", metered], env=env, text=True)
+                download = int(re.search(r"Download added \(ID: (\d+)", added).group(1))
+                assert ranges.get(timeout=5) == 0
+                wait_status(b"Paused", time.monotonic() + 5)
+
+            daemon.terminate()
+            daemon.wait(timeout=5)
+            db_path = Path(root) / ".local/share/cdm/downloads.db"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT SUM(bytes) FROM queue_usage WHERE queue_id=?",
+                                  (metered,)).fetchone() == (8192,)
+                assert db.execute("SELECT status,schedule_paused FROM downloads WHERE id=?",
+                                  (download,)).fetchone() == ("PAUSED", 1)
+            os.close(master)
+            master, slave = pty.openpty()
+            daemon = subprocess.Popen([cdm, "daemon"], stdin=slave, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, env=env)
+            os.close(slave)
+            wait_for_socket(socket_path, daemon)
+            try:
+                unexpected = ranges.get(timeout=0.6)
+            except queue.Empty:
+                pass
+            else:
+                raise AssertionError(f"metered download resumed early at {unexpected}")
+            subprocess.run([cdm, "queue", "set", metered, "--hourly-quota", "0"],
+                           env=env, check=True, timeout=5)
+            assert ranges.get(timeout=5) == 8192, "quota release should resume saved range"
         finally:
             release.set()
             daemon.terminate()

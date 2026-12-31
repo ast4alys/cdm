@@ -2420,7 +2420,8 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
       ipc_broadcast_status(0, "CATS_CHANGED", 0.0f);
     break;
   }
-  case MSG_QUEUE_LIST: {
+  case MSG_QUEUE_LIST:
+  case MSG_QUEUE_LIST_V2: {
     Queue *rows = NULL;
     size_t count = 0;
     if (queue_list(&rows, &count) != 0 || count > UINT32_MAX) {
@@ -2429,15 +2430,24 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     } else {
       uint32_t wire_count = (uint32_t)count;
       if (ipc_write_exact(client_fd, &wire_count, sizeof(wire_count)) == 0)
-        ipc_write_exact(client_fd, rows, count * sizeof(*rows));
+        for (size_t i = 0; i < count; ++i)
+          if (ipc_write_exact(client_fd, &rows[i],
+                              hdr->type == MSG_QUEUE_LIST
+                                  ? offsetof(Queue, rules)
+                                  : sizeof(Queue)) != 0)
+            break;
     }
     free(rows);
     break;
   }
   case MSG_QUEUE_CREATE:
+  case MSG_QUEUE_CREATE_V2:
+  case MSG_QUEUE_UPDATE_V2:
   case MSG_QUEUE_UPDATE: {
+    bool create =
+        hdr->type == MSG_QUEUE_CREATE || hdr->type == MSG_QUEUE_CREATE_V2;
     Queue queue = {0};
-    if (ipc_read_exact(client_fd, &queue, sizeof(queue)) != 0)
+    if (ipc_read_exact(client_fd, &queue, hdr->length) != 0)
       return;
     uint32_t id = 0;
     IpcResult result = IPC_RESULT_REJECTED;
@@ -2445,17 +2455,24 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
         (!queue.post_action[0] || !strcmp(queue.post_action, "none") ||
          config_post_action_enabled(queue.post_action)) &&
         (queue.id != 1 || !strcmp(queue.name, "Default")) &&
-        (hdr->type == MSG_QUEUE_UPDATE || queue.id == 0)) {
+        (!create || queue.id == 0)) {
       dm_mutex_t *mutex = queue_manager_get_mutex();
       dm_mutex_lock(mutex);
-      int rc = hdr->type == MSG_QUEUE_CREATE
-                   ? queue_create(&queue, &id)
-                   : queue_update(&queue);
+      Queue existing;
+      int rc = -1;
+      if (create) {
+        rc = queue_create(&queue, &id);
+      } else if (hdr->type == MSG_QUEUE_UPDATE_V2) {
+        rc = queue_update(&queue);
+      } else if (queue_get(queue.id, &existing) == 0) {
+        queue.rules = existing.rules;
+        rc = queue_update(&queue);
+      }
       dm_mutex_unlock(mutex);
       result = rc == 0 ? IPC_RESULT_OK : IPC_RESULT_ERROR;
     }
     send_command_result(client_fd, result);
-    if (hdr->type == MSG_QUEUE_CREATE)
+    if (create)
       ipc_write_exact(client_fd, &id, sizeof(id));
     if (result == IPC_RESULT_OK)
       ipc_broadcast_status(0, "QUEUES_CHANGED", 0.0f);
@@ -3288,18 +3305,20 @@ int ipc_send_remove_download(IpcConnection sock, uint32_t id, bool delete_file,
   return 0;
 }
 
-int ipc_send_queue_list(IpcConnection sock, Queue *out, int max) {
+int ipc_send_queue_list(IpcConnection sock, bool v2, Queue *out, int max) {
   if (sock < 0 || !out || max < 0)
     return -1;
-  MsgHeader hdr = {.length = 0, .type = MSG_QUEUE_LIST};
+  MsgHeader hdr = {.length = 0,
+                   .type = v2 ? MSG_QUEUE_LIST_V2 : MSG_QUEUE_LIST};
   uint32_t count = 0;
   if (ipc_write_exact(sock, &hdr, sizeof(hdr)) != 0 ||
       ipc_read_exact(sock, &count, sizeof(count)) != 0 ||
       count == UINT32_MAX || count > INT32_MAX)
     return -1;
   for (uint32_t i = 0; i < count; i++) {
-    Queue row;
-    if (ipc_read_exact(sock, &row, sizeof(row)) != 0)
+    Queue row = {0};
+    if (ipc_read_exact(sock, &row, v2 ? sizeof(row) : offsetof(Queue, rules)) !=
+        0)
       return -1;
     if (i < (uint32_t)max)
       out[i] = row;
@@ -3307,14 +3326,16 @@ int ipc_send_queue_list(IpcConnection sock, Queue *out, int max) {
   return (int)count;
 }
 
-int ipc_send_queue_create(IpcConnection sock, const Queue *queue, uint32_t *out_id) {
+int ipc_send_queue_create(IpcConnection sock, bool v2, const Queue *queue,
+                          uint32_t *out_id) {
   if (sock < 0 || !queue || !out_id)
     return -1;
   *out_id = 0;
-  MsgHeader hdr = {.length = sizeof(*queue), .type = MSG_QUEUE_CREATE};
+  MsgHeader hdr = {.length = v2 ? sizeof(*queue) : offsetof(Queue, rules),
+                   .type = v2 ? MSG_QUEUE_CREATE_V2 : MSG_QUEUE_CREATE};
   uint8_t result = IPC_RESULT_ERROR;
   if (ipc_write_exact(sock, &hdr, sizeof(hdr)) != 0 ||
-      ipc_write_exact(sock, queue, sizeof(*queue)) != 0 ||
+      ipc_write_exact(sock, queue, hdr.length) != 0 ||
       ipc_read_exact(sock, &result, sizeof(result)) != 0 ||
       ipc_read_exact(sock, out_id, sizeof(*out_id)) != 0)
     return -1;
@@ -3341,10 +3362,11 @@ int ipc_send_speed_limit(IpcConnection sock, uint32_t id, uint64_t cap) {
   return queue_command(sock, MSG_SET_SPEED_LIMIT_V1, payload, sizeof(payload));
 }
 
-int ipc_send_queue_update(IpcConnection sock, const Queue *queue) {
+int ipc_send_queue_update(IpcConnection sock, bool v2, const Queue *queue) {
   if (!queue)
     return -1;
-  return queue_command(sock, MSG_QUEUE_UPDATE, queue, sizeof(*queue));
+  return queue_command(sock, v2 ? MSG_QUEUE_UPDATE_V2 : MSG_QUEUE_UPDATE, queue,
+                       v2 ? sizeof(*queue) : offsetof(Queue, rules));
 }
 
 int ipc_send_queue_delete(IpcConnection sock, uint32_t id) {

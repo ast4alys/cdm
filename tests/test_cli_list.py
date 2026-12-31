@@ -94,6 +94,13 @@ def main(cdm: str) -> None:
                           "--stop", "06:00", "--limit", "2").strip()
             queue("cli", "queue", "set", ident, "--name", "Overnight", "--priority", "8")
             assert "Overnight\tpriority=8\tlimit=2\t22:30-06:00" in queue("queue", "list")
+            queue("queue", "set", ident, "--weekdays", "Mon,Fri", "--date", "2028-02-29",
+                  "--hourly-quota", "50MB", "--daily-quota", "2GB", "--keep-awake", "on")
+            row = queue("queue", "list")
+            assert "weekdays=Mon,Fri" in row and "date=2028-02-29" in row
+            assert "hourly-quota=50MB" in row and "daily-quota=2000MB" in row and "keep-awake=on" in row
+            queue("queue", "set", ident, "--date", "2027-02-29", success=False)
+            queue("queue", "set", ident, "--hourly-quota", "9999999999999GB", success=False)
             queue("queue", "set", ident, "--action", "shutdown", success=False)
             queue("queue", "delete", "1", success=False)
             queue("queue", "delete", ident)

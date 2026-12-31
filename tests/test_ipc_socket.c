@@ -629,7 +629,7 @@ Test(ipc, queue_commands_round_trip_and_assign_download) {
   Queue second = {.priority = 20, .max_concurrent = 1};
   snprintf(second.name, sizeof(second.name), "Urgent");
   uint32_t first_id = 0, second_id = 0;
-  cr_assert_eq(ipc_send_queue_create(client, &first, &first_id), 0);
+  cr_assert_eq(ipc_send_queue_create(client, true, &first, &first_id), 0);
   MsgHeader event = {0};
   cr_assert_eq(ipc_read_exact(subscriber, &event, sizeof(event)), 0);
   cr_assert_eq(event.type, MSG_STATUS_EVENT);
@@ -644,38 +644,50 @@ Test(ipc, queue_commands_round_trip_and_assign_download) {
   cr_assert_eq(ipc_read_exact(subscriber, status, status_len), 0);
   cr_assert_eq(event_id, 0);
   cr_assert_str_eq(status, "QUEUES_CHANGED");
-  int second_result = ipc_send_queue_create(client, &second, &second_id);
+  int second_result = ipc_send_queue_create(client, true, &second, &second_id);
   cr_assert_eq(second_result, 0, "second queue result=%d id=%u first=%u",
                second_result, second_id, first_id);
   cr_assert_neq(first_id, second_id);
   Queue invalid = {.priority = -1};
   snprintf(invalid.name, sizeof(invalid.name), "Invalid");
   uint32_t invalid_id = 0;
-  cr_assert_eq(ipc_send_queue_create(client, &invalid, &invalid_id), -1);
+  cr_assert_eq(ipc_send_queue_create(client, true, &invalid, &invalid_id), -1);
   cr_assert_eq(invalid_id, 0);
   invalid.priority = 1001;
-  cr_assert_eq(ipc_send_queue_create(client, &invalid, &invalid_id), -1);
+  cr_assert_eq(ipc_send_queue_create(client, true, &invalid, &invalid_id), -1);
 
   Queue rows[4] = {0};
-  int count = ipc_send_queue_list(client, rows, 4);
+  int count = ipc_send_queue_list(client, true, rows, 4);
   cr_assert_eq(count, 3);
   cr_assert_eq(rows[0].id, second_id);
   cr_assert_eq(rows[1].id, first_id);
   cr_assert_eq(rows[2].id, 1);
 
+  first.rules.weekdays = 5;
+  first.rules.keep_awake = 1;
+  strcpy(first.rules.date, "2028-02-29");
+  first.rules.daily_bytes = 2000000;
   first.id = first_id;
   first.max_concurrent = 3;
-  cr_assert_eq(ipc_send_queue_update(client, &first), IPC_RESULT_OK);
+  cr_assert_eq(ipc_send_queue_update(client, true, &first), IPC_RESULT_OK);
+  cr_assert_eq(ipc_send_queue_list(client, false, rows, 4), 3);
+  cr_assert_eq(rows[1].rules.daily_bytes, 0);
+  cr_assert_eq(ipc_send_queue_update(client, false, &rows[1]), IPC_RESULT_OK);
   first.priority = -1;
-  cr_assert_eq(ipc_send_queue_update(client, &first), IPC_RESULT_REJECTED);
+  cr_assert_eq(ipc_send_queue_update(client, true, &first),
+               IPC_RESULT_REJECTED);
   first.priority = 10;
   cr_assert_eq(ipc_send_queue_reorder(client, first_id, 30), IPC_RESULT_OK);
   cr_assert_eq(ipc_send_queue_reorder(client, first_id, 1001),
                IPC_RESULT_REJECTED);
-  count = ipc_send_queue_list(client, rows, 4);
+  count = ipc_send_queue_list(client, true, rows, 4);
   cr_assert_eq(count, 3);
   cr_assert_eq(rows[0].id, first_id);
   cr_assert_eq(rows[0].max_concurrent, 3);
+  cr_assert_eq(rows[0].rules.weekdays, 5);
+  cr_assert_str_eq(rows[0].rules.date, "2028-02-29");
+  cr_assert_eq(rows[0].rules.daily_bytes, 2000000);
+  cr_assert_eq(rows[0].rules.keep_awake, 1);
 
   char dest[128];
   snprintf(dest, sizeof(dest), "%s/item.bin", dir);
@@ -701,7 +713,7 @@ Test(ipc, queue_commands_round_trip_and_assign_download) {
   cr_assert_eq(ipc_send_queue_delete(client, 1), IPC_RESULT_REJECTED);
   cr_assert_eq(ipc_send_queue_delete(client, first_id), IPC_RESULT_OK);
   cr_assert_eq(download->queue_id, 1);
-  count = ipc_send_queue_list(client, rows, 4);
+  count = ipc_send_queue_list(client, true, rows, 4);
   cr_assert_eq(count, 2);
   cr_assert_eq(ipc_send_queue_delete(client, first_id), IPC_RESULT_NOT_FOUND);
 

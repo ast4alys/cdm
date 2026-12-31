@@ -609,6 +609,11 @@ impl FilterState {
 /// Port of `Queue` from `src/core/download_record.h`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Queue {
+    pub weekdays: u8,
+    pub keep_awake: bool,
+    pub date: String,
+    pub hourly_bytes: i64,
+    pub daily_bytes: i64,
     pub id: u32,
     pub name: String,
     pub priority: i32,
@@ -922,6 +927,8 @@ pub enum DraftError {
     InvalidPriority,
     InvalidMaxConcurrent,
     InvalidSchedule,
+    InvalidQueueDate,
+    InvalidQuota,
     PostActionDisabled,
     MissingCommand,
 }
@@ -943,6 +950,8 @@ impl DraftError {
             DraftError::InvalidMaxConcurrent => {
                 "Maximum concurrent downloads must be between 0 and 64."
             }
+            DraftError::InvalidQuota => "Enter an amount in MB or GB, or leave the quota blank.",
+            DraftError::InvalidQueueDate => "Enter a valid date in YYYY-MM-DD format.",
             DraftError::InvalidSchedule => "Enter two different HH:MM times, or leave both empty.",
             DraftError::PostActionDisabled => {
                 "Enable this post action in the configuration before saving."
@@ -1054,6 +1063,11 @@ impl Default for AddDownloadDraft {
 /// Draft for the queue create/edit modal (`queue_fields()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueDraft {
+    pub weekdays: u8,
+    pub keep_awake: bool,
+    pub date: String,
+    pub hourly_quota: String,
+    pub daily_quota: String,
     pub id: u32,
     pub name: String,
     pub priority_text: String,
@@ -1069,6 +1083,11 @@ impl Default for QueueDraft {
         Self {
             id: 0,
             name: String::new(),
+            weekdays: 127,
+            keep_awake: false,
+            date: String::new(),
+            hourly_quota: String::new(),
+            daily_quota: String::new(),
             priority_text: "0".to_string(),
             max_concurrent_text: "0".to_string(),
             schedule_start: String::new(),
@@ -1079,11 +1098,103 @@ impl Default for QueueDraft {
     }
 }
 
+fn format_quota(bytes: i64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else if bytes % 1_000_000_000 == 0 {
+        format!("{} GB", bytes / 1_000_000_000)
+    } else {
+        let amount = format!("{}.{:06}", bytes / 1_000_000, bytes % 1_000_000);
+        format!("{} MB", amount.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+fn parse_quota(text: &str) -> Result<i64, DraftError> {
+    let text = text.trim();
+    if text.is_empty() || text == "0" {
+        return Ok(0);
+    }
+    let (n, unit) = text
+        .strip_suffix("MB")
+        .map(|n| (n, 1_000_000))
+        .or_else(|| text.strip_suffix("GB").map(|n| (n, 1_000_000_000)))
+        .ok_or(DraftError::InvalidQuota)?;
+    let digits = n.trim_end();
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let precision = if unit == 1_000_000 { 6 } else { 9 };
+    if fraction.len() > precision
+        || digits.ends_with('.')
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(DraftError::InvalidQuota);
+    }
+    let tail = fraction
+        .bytes()
+        .fold(0i64, |n, b| n * 10 + i64::from(b - b'0'))
+        * 10i64.pow((precision - fraction.len()) as u32);
+    whole
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .and_then(|n| n.checked_add(tail))
+        .ok_or(DraftError::InvalidQuota)
+}
+
+fn valid_queue_date(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let b = text.as_bytes();
+    if b.len() != 10
+        || !b.iter().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+    {
+        return false;
+    }
+    let year: u32 = text[..4].parse().unwrap();
+    let month: usize = text[5..7].parse().unwrap();
+    let day: u32 = text[8..].parse().unwrap();
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = [
+        0,
+        31,
+        28 + u32::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    year > 0 && day > 0 && days.get(month).is_some_and(|max| day <= *max)
+}
+
 impl QueueDraft {
     pub fn from_queue(queue: &Queue) -> Self {
         Self {
             id: queue.id,
             name: queue.name.clone(),
+            weekdays: if queue.weekdays == 0 {
+                127
+            } else {
+                queue.weekdays
+            },
+            keep_awake: queue.keep_awake,
+            date: queue.date.clone(),
+            hourly_quota: format_quota(queue.hourly_bytes),
+            daily_quota: format_quota(queue.daily_bytes),
             priority_text: queue.priority.to_string(),
             max_concurrent_text: queue.max_concurrent.to_string(),
             schedule_start: queue.schedule_start.clone(),
@@ -1117,7 +1228,19 @@ impl QueueDraft {
         if action == "command" && self.post_action_arg.is_empty() {
             return Err(DraftError::MissingCommand);
         }
+        if !valid_queue_date(&self.date) {
+            return Err(DraftError::InvalidQueueDate);
+        }
         Ok(Queue {
+            weekdays: if self.weekdays == 127 {
+                0
+            } else {
+                self.weekdays
+            },
+            keep_awake: self.keep_awake,
+            date: self.date.clone(),
+            hourly_bytes: parse_quota(&self.hourly_quota)?,
+            daily_bytes: parse_quota(&self.daily_quota)?,
             id: self.id,
             name: self.name.clone(),
             priority,
@@ -2863,6 +2986,17 @@ mod tests {
     }
 
     #[test]
+    fn queue_quotas_round_trip_byte_precision() {
+        for bytes in [0, 1, 1_250_000, 3_000_000_000, i64::MAX] {
+            assert_eq!(parse_quota(&format_quota(bytes)), Ok(bytes));
+        }
+        assert_eq!(parse_quota("1.5 GB"), Ok(1_500_000_000));
+        for invalid in ["MB", "1. MB", "1.0000001 MB", "9223372036854.775808 MB"] {
+            assert_eq!(parse_quota(invalid), Err(DraftError::InvalidQuota));
+        }
+    }
+
+    #[test]
     fn queue_draft_round_trips_an_existing_queue() {
         let queue = Queue {
             id: 7,
@@ -2874,6 +3008,7 @@ mod tests {
             post_action: "sleep".to_string(),
             post_action_arg: String::new(),
             created_at: 123,
+            ..Queue::default()
         };
         let draft = QueueDraft::from_queue(&queue);
         let validated = draft.validate(|_| true).unwrap();

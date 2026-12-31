@@ -121,6 +121,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBNOTIFY REQUIRED IMPORTED_TARGET libnotify)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    pkg_check_modules(LOGIND_GIO REQUIRED IMPORTED_TARGET gio-2.0)
     pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
 endif()
 pkg_check_modules(LIBXML2 REQUIRED IMPORTED_TARGET libxml-2.0>=2.9)
@@ -187,6 +188,7 @@ target_link_libraries(cdm_sqlite INTERFACE ${SQLite3_LIBRARIES})
 
 # Project source groups
 set(PLATFORM_SOURCES
+    src/platform/sleep_inhibitor.c
     src/platform/bandwidth.c
     src/platform/curl_client.c
     src/platform/curl_stream.c
@@ -312,6 +314,10 @@ if(DOWNLOADMGR_ENABLE_TRAY AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     target_compile_definitions(downloadmgr_core PRIVATE CDM_HAVE_TRAY=1)
     target_link_libraries(downloadmgr_core PUBLIC
         PkgConfig::TRAY_GIO PkgConfig::TRAY_MENU)
+endif()
+
+if(TARGET PkgConfig::LOGIND_GIO)
+    target_link_libraries(downloadmgr_core PUBLIC PkgConfig::LOGIND_GIO)
 endif()
 
 if(LIBSECRET_FOUND)
