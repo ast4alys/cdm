@@ -146,6 +146,10 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_http_segmented.py
                          $<TARGET_FILE:cdm> refresh)
+        add_test(NAME test_http_mirrors
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_http_mirrors.py
+                         $<TARGET_FILE:cdm>)
         add_test(NAME test_http_segmented
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_http_segmented.py

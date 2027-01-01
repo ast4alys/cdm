@@ -407,6 +407,11 @@ int db_init(const char *db_path) {
   sqlite3_finalize(fk_check);
 
   if (sqlite3_exec(g_db,
+      "CREATE TABLE IF NOT EXISTS job_mirrors("
+      " job_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,"
+      " url TEXT NOT NULL, normalized_url TEXT NOT NULL,"
+      " status TEXT NOT NULL DEFAULT 'pending', last_error TEXT NOT NULL DEFAULT '',"
+      " PRIMARY KEY(job_id,normalized_url));"
       "CREATE TABLE IF NOT EXISTS windows_media_publications("
       " download_id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,"
       " reservation TEXT NOT NULL, reservation_id BLOB NOT NULL CHECK(length(reservation_id)=24),"
@@ -422,7 +427,7 @@ int db_init(const char *db_path) {
     goto action_migration_failed;
 
   migration_error = NULL;
-  rc = sqlite3_exec(g_db, "PRAGMA user_version = 24; COMMIT;", NULL, NULL,
+  rc = sqlite3_exec(g_db, "PRAGMA user_version = 25; COMMIT;", NULL, NULL,
                     &migration_error);
   if (rc != SQLITE_OK) {
     LOG_ERROR("could not commit database migration: %s",
@@ -1216,8 +1221,29 @@ static int insert_download(uint32_t id, const char *url,
   sqlite3_bind_int(stmt, 26, opts && opts->auto_category_directory);
   sqlite3_bind_int(stmt, 27, opts && opts->negotiated_auth);
 
+  bool mirrors = opts && opts->initial_mirror_count;
+  sqlite3_mutex *mutex = sqlite3_db_mutex(g_db);
+  if (mirrors) {
+    sqlite3_mutex_enter(mutex);
+    if (sqlite3_exec(g_db, "SAVEPOINT add_mirrors", NULL, NULL, NULL) != SQLITE_OK) {
+      sqlite3_finalize(stmt);
+      sqlite3_mutex_leave(mutex);
+      return -1;
+    }
+  }
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
+  if (mirrors) {
+    for (unsigned i = 0; rc == SQLITE_DONE && i < opts->initial_mirror_count; ++i)
+      if (db_add_mirror(id, opts->initial_mirrors[i]) != 0)
+        rc = SQLITE_ERROR;
+    if (rc != SQLITE_DONE ||
+        sqlite3_exec(g_db, "RELEASE add_mirrors", NULL, NULL, NULL) != SQLITE_OK) {
+      sqlite3_exec(g_db, "ROLLBACK TO add_mirrors; RELEASE add_mirrors", NULL, NULL, NULL);
+      rc = SQLITE_ERROR;
+    }
+    sqlite3_mutex_leave(mutex);
+  }
   if (rc != SQLITE_DONE) {
     LOG_ERROR("insert failed for id=%u: %s", id, sqlite3_errmsg(g_db));
   }
@@ -2075,6 +2101,106 @@ int db_visit_downloads_page(DbDownloadVisitor visitor, void *ctx,
   }
   sqlite3_finalize(stmt);
   return visited;
+}
+
+int db_list_mirrors(uint32_t id, DbMirror **out, size_t *count) {
+  sqlite3_stmt *stmt = NULL;
+  if (!out || !count)
+    return -1;
+  *out = NULL;
+  *count = 0;
+  if (!db_ready() || sqlite3_prepare_v2(g_db,
+        "SELECT url,status,last_error FROM job_mirrors WHERE job_id=? ORDER BY rowid",
+        -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  int rc;
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    DbMirror *rows = realloc(*out, (*count + 1) * sizeof(*rows));
+    if (!rows)
+      break;
+    *out = rows;
+    DbMirror *row = &rows[(*count)++];
+    snprintf(row->url, sizeof(row->url), "%s", sqlite3_column_text(stmt, 0));
+    snprintf(row->status, sizeof(row->status), "%s", sqlite3_column_text(stmt, 1));
+    snprintf(row->last_error, sizeof(row->last_error), "%s", sqlite3_column_text(stmt, 2));
+  }
+  sqlite3_finalize(stmt);
+  if (rc == SQLITE_DONE)
+    return 0;
+  free(*out);
+  *out = NULL;
+  *count = 0;
+  return -1;
+}
+
+int db_remove_mirror(uint32_t id, const char *url) {
+  char normalized[IPC_MAX_URL_LEN];
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() || !url_normalize(url, normalized, sizeof(normalized)) ||
+      sqlite3_prepare_v2(g_db,
+        "DELETE FROM job_mirrors WHERE job_id=? AND normalized_url=?",
+        -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  sqlite3_bind_text(stmt, 2, normalized, -1, SQLITE_STATIC);
+  int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int db_mirror_status(uint32_t id, const char *url, const char *status, const char *error) {
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() || sqlite3_prepare_v2(g_db,
+      "UPDATE job_mirrors SET status=?, last_error=? WHERE job_id=? AND (? IS NULL OR url=?)",
+      -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_text(stmt, 1, status, -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt, 2, error, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(stmt, 3, id);
+  sqlite3_bind_text(stmt, 4, url, -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt, 5, url, -1, SQLITE_STATIC);
+  int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int db_add_mirror(uint32_t id, const char *url) {
+  char normalized[IPC_MAX_URL_LEN];
+  if (!db_ready() || !url || strlen(url) >= sizeof(normalized) ||
+      !url_normalize(url, normalized, sizeof(normalized)))
+    return -1;
+
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(g_db,
+        "SELECT url, (SELECT count(*) FROM job_mirrors WHERE job_id=?1), "
+        "EXISTS(SELECT 1 FROM job_mirrors WHERE job_id=?1 AND normalized_url=?2) "
+        "FROM downloads WHERE id=?1 AND media_kind=0 AND site_grab=0",
+        -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  sqlite3_bind_text(stmt, 2, normalized, -1, SQLITE_STATIC);
+  char primary[IPC_MAX_URL_LEN];
+  bool valid = sqlite3_step(stmt) == SQLITE_ROW &&
+               url_normalize((const char *)sqlite3_column_text(stmt, 0), primary, sizeof(primary));
+  bool duplicate = valid && (!strcmp(primary, normalized) || sqlite3_column_int(stmt, 2));
+  bool full = valid && sqlite3_column_int(stmt, 1) >= IPC_MAX_MIRRORS;
+  sqlite3_finalize(stmt);
+  if (duplicate)
+    return 0;
+  if (!valid || full)
+    return -1;
+
+  if (sqlite3_prepare_v2(g_db,
+        "INSERT INTO job_mirrors(job_id,url,normalized_url) VALUES(?,?,?) "
+        "ON CONFLICT(job_id,normalized_url) DO NOTHING", -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_int64(stmt, 1, id);
+  sqlite3_bind_text(stmt, 2, url, -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt, 3, normalized, -1, SQLITE_STATIC);
+  int result = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return result == SQLITE_DONE ? 0 : -1;
 }
 
 int db_find_active_by_url(const char *normalized, uint32_t *out_id) {

@@ -100,6 +100,10 @@ The daemon closes the connection if a request payload exceeds `IPC_MAX_FRAME_SIZ
 | 90 | `MSG_QUEUE_LIST_V2` | Type 45 with 720-byte queue records. |
 | 91 | `MSG_QUEUE_CREATE_V2` | Type 46 with a 720-byte queue record. |
 | 92 | `MSG_QUEUE_UPDATE_V2` | Type 47 with a 720-byte queue record. |
+| 93 | `MSG_ADD_DOWNLOAD_MIRRORS_V1` | Type 85 request with a JSON `mirrors` array of up to eight HTTP(S) URLs. Same add response as type 42. |
+| 94, 95 | `MSG_MIRROR_ADD_V1`, `MSG_MIRROR_REMOVE_V1` | Native uint32 job ID and raw URL bytes to the end of the frame → one byte `IpcResult`. |
+| 96 | `MSG_MIRROR_LIST_V1` | Native uint32 job ID → uint32 count, then length-prefixed URL, status and last-error strings for each mirror. Count UINT32_MAX indicates an error. |
+| 97 | `MSG_GET_DETAILS_V3` | Type 37 request and reply, followed on success by the type 96 mirror list. |
 
 ### Update messages (v19)
 
@@ -148,6 +152,12 @@ The daemon is the only writer of `config.toml`. Clients read with `MSG_CONFIG_GE
 ### Named queues
 
 The legacy queue record is the prefix of `Queue` before `rules`. `Queue` is defined in `src/core/download_record.h`: `uint32_t id`, NUL-terminated `name[128]`, `int priority` (IPC accepts 0–1000), `int max_concurrent` (0 = unlimited, otherwise 1–64), `schedule_start[6]` and `schedule_stop[6]` (`HH:MM` or empty), `post_action[16]`, `post_action_arg[512]`, and `int64_t created_at` (Unix seconds). Types 45–49 require protocol v5. List order is priority descending, then creation time and ID ascending. Each successful mutation emits type 6 (or paired type 33/type 6 for v2 subscribers) with download ID 0 and status `QUEUES_CHANGED`. A named queue deletion reassigns live downloads to default queue 1; persisted references become NULL and restore maps them to 1. `queue_id` is a JSON option in types 42, 50, and 85; an invalid/nonexistent queue returns `REJECTED` without adding a download.
+
+Mirror support uses dedicated request types under the v25 handshake. A daemon that predates these types rejects their frames. The CLI sends type 93 only for an add with mirrors.
+
+Use `cdm cli add URL [dest_dir] --mirror URL [--mirror URL ...]`. Inspect or change the saved sources with `cdm cli mirror list ID`, `cdm cli mirror add ID URL`, and `cdm cli mirror remove ID URL`. Each transfer takes a snapshot when it starts. Changes during an active transfer apply on its next start or resume. A rejected or failed mirror can be removed and added again.
+
+Without a trusted digest, matching range length and a strong ETag (or matching conservative Last-Modified dates) establish operator-trusted equivalence. Independent origins can return identical validators for different bytes. With `--sha256 HEX`, mirrors may use different validators from the primary. Each mirror must serve the same total length with HTTP 206 and keep its own probe validators stable. The daemon verifies the assembled temporary file before publishing. A digest mismatch after mirror use disables secondary sources and triggers one fresh primary-only transfer.
 
 Protocol 25 adds queue list (90), create (91), and update (92). They use the
 same request and response framing as 45–47. Their 720-byte queue record holds

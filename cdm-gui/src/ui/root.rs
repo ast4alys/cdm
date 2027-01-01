@@ -1257,7 +1257,7 @@ impl RootView {
         self.details = self
             .daemon
             .as_mut()
-            .and_then(|daemon| daemon.details(id).ok().flatten());
+            .and_then(|daemon| daemon.details_with_mirrors(id).ok().flatten());
     }
 
     /// Copy support diagnostics: version, connection state, log location, and

@@ -96,7 +96,14 @@ typedef enum {
   MSG_QUEUE_LIST_V2 = 90,
   MSG_QUEUE_CREATE_V2 = 91,
   MSG_QUEUE_UPDATE_V2 = 92,
+  MSG_ADD_DOWNLOAD_MIRRORS_V1 = 93,
+  MSG_MIRROR_ADD_V1 = 94,
+  MSG_MIRROR_REMOVE_V1 = 95,
+  MSG_MIRROR_LIST_V1 = 96,
+  MSG_GET_DETAILS_V3 = 97,
 } MsgType;
+
+#define IPC_MAX_MIRRORS 8
 
 #define IPC_PROTOCOL_VERSION 25
 #define IPC_REFRESH_MISMATCH 4 // replacement requires explicit restart

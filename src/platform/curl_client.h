@@ -27,6 +27,8 @@ typedef struct {
   const char *auth_password;
   bool negotiated_auth;
   const char *user_agent;
+  bool trusted_sha256;
+  bool primary_only; // clean retry after a mirror digest mismatch
   bool sensitive; // redact request URL in diagnostics
   bool probe_range; // Verify actual range behavior with a one-byte GET.
   bool compact_range; // Write a single strict remote range starting at local offset zero.

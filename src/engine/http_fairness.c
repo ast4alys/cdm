@@ -4,11 +4,49 @@
 #include "../utils/config.h"
 
 #include <threads.h>
+#include <string.h>
+#include <stdio.h>
 
 static once_flag once = ONCE_FLAG_INIT;
 static dm_mutex_t mutex;
 static bool initialized;
 static HttpFairJob *jobs;
+static HttpOriginLease *origins;
+
+unsigned http_origin_load(const char *origin) {
+  unsigned active = 0;
+  dm_mutex_lock(&mutex);
+  for (HttpOriginLease *lease = origins; lease; lease = lease->next)
+    active += !strcmp(lease->origin, origin);
+  dm_mutex_unlock(&mutex);
+  return active;
+}
+
+void http_origin_enter(HttpOriginLease *lease, const char *origin) {
+  dm_mutex_lock(&mutex);
+  if (!origin[0]) {
+    dm_mutex_unlock(&mutex);
+    return;
+  }
+  if (!lease->origin[0]) {
+    lease->next = origins;
+    origins = lease;
+  }
+  snprintf(lease->origin, sizeof(lease->origin), "%s", origin);
+  dm_mutex_unlock(&mutex);
+}
+
+void http_origin_leave(HttpOriginLease *lease) {
+  dm_mutex_lock(&mutex);
+  HttpOriginLease **link = &origins;
+  while (*link && *link != lease)
+    link = &(*link)->next;
+  if (*link)
+    *link = lease->next;
+  lease->origin[0] = 0;
+  dm_mutex_unlock(&mutex);
+}
+
 static unsigned stream_budget, active_streams, job_count;
 static int64_t sampled_at;
 static uint64_t observed_link_bps, overlap_link_bps;

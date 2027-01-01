@@ -64,10 +64,53 @@ static bool parse_id(const char *text, uint32_t *out) {
   return true;
 }
 
+static int run_mirror(IpcConnection sock, int argc, char **argv) {
+  uint32_t id;
+  if (argc < 4 || !parse_id(argv[3], &id))
+    return 1;
+  MsgType type;
+  size_t len = 0;
+  if (argc == 4 && strcmp(argv[2], "list") == 0)
+    type = MSG_MIRROR_LIST_V1;
+  else if (argc == 5 && (!strcmp(argv[2], "add") || !strcmp(argv[2], "remove"))) {
+    type = !strcmp(argv[2], "add") ? MSG_MIRROR_ADD_V1 : MSG_MIRROR_REMOVE_V1;
+    len = strlen(argv[4]);
+    if (!len || len >= IPC_MAX_URL_LEN)
+      return 1;
+  } else
+    return 1;
+  MsgHeader hdr = {.type = type, .length = (uint32_t)(sizeof(id) + len)};
+  if (ipc_write_exact(sock, &hdr, sizeof(hdr)) || ipc_write_exact(sock, &id, sizeof(id)))
+    return 1;
+  if (len) {
+    uint8_t result;
+    return ipc_write_exact(sock, argv[4], len) || ipc_read_exact(sock, &result, 1) ||
+           result != IPC_RESULT_OK;
+  }
+  uint32_t count;
+  if (ipc_read_exact(sock, &count, sizeof(count)) || count == UINT32_MAX)
+    return 1;
+  for (uint32_t i = 0; i < count; ++i) {
+    char values[3][IPC_MAX_URL_LEN];
+    for (size_t field = 0; field < sizeof(values) / sizeof(values[0]); ++field) {
+      uint32_t n;
+      if (ipc_read_exact(sock, &n, sizeof(n)) || n >= sizeof(values[field]) ||
+          (n && ipc_read_exact(sock, values[field], n)))
+        return 1;
+      values[field][n] = 0;
+    }
+    if (printf("%s\t%s\t%s\n", values[0], values[1], values[2]) < 0)
+      return 1;
+  }
+  return 0;
+}
+
 static bool parse_add_options(int argc, char **argv, int first_opt_index,
                               char *headers_buf, size_t headers_capacity,
                               IpcDownloadOptions *opts_out, bool *valid_out) {
   const char *user = NULL, *password = NULL;
+  const char *mirrors[IPC_MAX_MIRRORS];
+  unsigned mirror_count = 0;
   bool negotiated_auth = false;
   const char *cookie = NULL;
   const char *referrer = NULL;
@@ -81,6 +124,12 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
     if (strcmp(argv[i], "--user") == 0) {
       user = argv[i + 1];
       valid &= strlen(user) < 128;
+      has_options = true;
+    } else if (strcmp(argv[i], "--mirror") == 0) {
+      if (mirror_count < IPC_MAX_MIRRORS)
+        mirrors[mirror_count++] = argv[i + 1];
+      else
+        valid = false;
       has_options = true;
     } else if (strcmp(argv[i], "--password") == 0) {
       password = argv[i + 1];
@@ -140,6 +189,8 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
       .queue_id = queue_id,
   };
 
+  opts_out->mirror_count = mirror_count;
+  memcpy(opts_out->mirrors, mirrors, mirror_count * sizeof(*mirrors));
   *valid_out = valid;
   return has_options;
 }
@@ -2105,6 +2156,7 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.help.header"));
     puts(tr("cli.help.batch"));
     puts(tr("cli.help.pause"));
+    puts("  mirror list ID | mirror add ID URL | mirror remove ID URL");
     puts("  set-speed-limit <id> <bytes/sec>   Change speed limit (0 for unlimited)");
     puts(tr("cli.help.resume"));
     puts("  refresh ID URL [--header HEADER] [--force]  Replace address and resume");
@@ -2145,7 +2197,11 @@ int run_cli(int argc, char **argv) {
   int ret = 0;
 
   /* ---------- dispatch ---------- */
-  if (strcmp(cmd, "queue") == 0) {
+  if (strcmp(cmd, "mirror") == 0) {
+    ret = run_mirror(sock, argc, argv);
+    if (ret)
+      fputs("Mirror command failed. Usage: mirror list ID | mirror add ID URL | mirror remove ID URL\n", stderr);
+  } else if (strcmp(cmd, "queue") == 0) {
     ret = daemon_version >= 5
               ? run_queue(sock, daemon_version >= 25, argc, argv)
               : 1;
@@ -2186,7 +2242,7 @@ int run_cli(int argc, char **argv) {
     bool has_opts =
         parse_add_options(argc, argv, first_opt_index, headers_buf,
                           sizeof(headers_buf), &opts, &valid_opts);
-    if (!valid_opts || (opts.expected_sha256 && strlen(opts.expected_sha256) != 64 && daemon_version < 24) ||
+    if (!valid_opts || (opts.mirror_count && daemon_version < 25) || (opts.expected_sha256 && strlen(opts.expected_sha256) != 64 && daemon_version < 24) ||
         (opts.queue_id && daemon_version < 5)) {
       fprintf(stderr, "%s\n", tr("cli.error.add_options"));
       ipc_client_disconnect(sock);

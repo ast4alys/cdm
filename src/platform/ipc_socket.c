@@ -1705,13 +1705,17 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
   case MSG_ADD_DOWNLOAD_AUTO:
   case MSG_ADD_DOWNLOAD_V2:
   case MSG_ADD_DOWNLOAD_V3:
+  case MSG_ADD_DOWNLOAD_MIRRORS_V1:
   case MSG_ADD_DOWNLOAD_V4: {
     char url[IPC_MAX_URL_LEN];
     char dest[IPC_MAX_PATH_LEN];
-    char options_json[8192];
+    char options_json[IPC_MAX_FRAME_SIZE];
+    const char *mirrors[IPC_MAX_MIRRORS];
+    cJSON *options_root = NULL;
     if (read_string(client_fd, url, sizeof(url)) != 0 ||
         read_string(client_fd, dest, sizeof(dest)) != 0 ||
-        read_string(client_fd, options_json, sizeof(options_json)) != 0)
+        read_string(client_fd, options_json, hdr->type == MSG_ADD_DOWNLOAD_MIRRORS_V1
+                                             ? sizeof(options_json) : 8192) != 0)
       return;
     LOG_INFO("MSG_ADD_DOWNLOAD received");
 
@@ -1724,10 +1728,16 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
              strncasecmp(url + url_path_len - 4, ".mpd", 4) == 0)
       opts.media_kind = DOWNLOAD_MEDIA_DASH;
     bool invalid_options = false;
+    bool with_mirrors = hdr->type == MSG_ADD_DOWNLOAD_MIRRORS_V1;
+    bool directory_option = with_mirrors || hdr->type == MSG_ADD_DOWNLOAD_V3 ||
+                            hdr->type == MSG_ADD_DOWNLOAD_V4;
+    bool structured_add = directory_option || hdr->type == MSG_ADD_DOWNLOAD_V2;
     bool auto_filename = hdr->type == MSG_ADD_DOWNLOAD_AUTO;
     bool auto_directory = false;
+    if (hdr->type == MSG_ADD_DOWNLOAD_MIRRORS_V1 && !options_json[0])
+      invalid_options = true;
     if (options_json[0] != '\0') {
-      cJSON *root = cJSON_Parse(options_json);
+      cJSON *root = options_root = cJSON_Parse(options_json);
       if (root) {
         cJSON *v;
         v = cJSON_GetObjectItemCaseSensitive(root, "cookie");
@@ -1766,15 +1776,15 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
         if (cJSON_IsString(v) && v->valuestring)
           strncpy(opts.auth_password, v->valuestring,
                   sizeof(opts.auth_password) - 1);
-        if (hdr->type == MSG_ADD_DOWNLOAD_V2 ||
-            hdr->type == MSG_ADD_DOWNLOAD_V3 || hdr->type == MSG_ADD_DOWNLOAD_V4) {
+        if (structured_add) {
           v = cJSON_GetObjectItemCaseSensitive(root, "auto_filename");
           auto_filename = cJSON_IsTrue(v);
-          if (hdr->type == MSG_ADD_DOWNLOAD_V3 || hdr->type == MSG_ADD_DOWNLOAD_V4) {
+          if (directory_option) {
             v = cJSON_GetObjectItemCaseSensitive(root, "auto_directory");
             auto_directory = cJSON_IsTrue(v);
           }
-          if (hdr->type == MSG_ADD_DOWNLOAD_V4 && !optional_category_id(root, &opts.category_id))
+          if ((with_mirrors || hdr->type == MSG_ADD_DOWNLOAD_V4) &&
+              !optional_category_id(root, &opts.category_id))
             invalid_options = true;
           v = cJSON_GetObjectItemCaseSensitive(root, "queue_id");
           if (v) {
@@ -1786,8 +1796,26 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
               opts.queue_id = (uint32_t)v->valuedouble;
           }
         }
-        cJSON_Delete(root);
+        if (hdr->type == MSG_ADD_DOWNLOAD_MIRRORS_V1) {
+          cJSON *array = cJSON_GetObjectItemCaseSensitive(root, "mirrors");
+          invalid_options |= !cJSON_IsArray(array) || opts.media_kind != DOWNLOAD_MEDIA_NONE;
+          char normalized[IPC_MAX_URL_LEN];
+          invalid_options |= !url_normalize(url, normalized, sizeof(normalized));
+          cJSON *item;
+          cJSON_ArrayForEach(item, array) {
+            const char *mirror = cJSON_GetStringValue(item);
+            if (!mirror || strlen(mirror) >= IPC_MAX_URL_LEN ||
+                !url_normalize(mirror, normalized, sizeof(normalized)) ||
+                opts.initial_mirror_count >= IPC_MAX_MIRRORS) {
+              invalid_options = true;
+              break;
+            }
+            mirrors[opts.initial_mirror_count++] = mirror;
+          }
+          opts.initial_mirrors = mirrors;
+        }
       } else {
+        invalid_options = hdr->type == MSG_ADD_DOWNLOAD_MIRRORS_V1;
         LOG_WARN("MSG_ADD_DOWNLOAD: malformed options JSON, ignoring");
       }
     }
@@ -1813,9 +1841,9 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
       invalid_options = true;
     if (!invalid_options && found == 0)
       id = reserve_download(url, requested, &opts, auto_filename);
+    cJSON_Delete(options_root);
     LOG_INFO("MSG_ADD_DOWNLOAD: queue_manager_add returned id=%u", id);
-    if (hdr->type == MSG_ADD_DOWNLOAD_V2 ||
-        hdr->type == MSG_ADD_DOWNLOAD_V3 || hdr->type == MSG_ADD_DOWNLOAD_V4) {
+    if (structured_add) {
       IpcAddResponse response = {
           .result = invalid_options || found == 1 ? IPC_RESULT_REJECTED
                                : id ? IPC_RESULT_OK : IPC_RESULT_ERROR,
@@ -2598,27 +2626,56 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     free(page.rows);
     break;
   }
+  case MSG_MIRROR_ADD_V1:
+  case MSG_MIRROR_REMOVE_V1: {
+    uint32_t id;
+    char url[IPC_MAX_URL_LEN];
+    size_t n = hdr->length - sizeof(id);
+    if (ipc_read_exact(client_fd, &id, sizeof(id)) || ipc_read_exact(client_fd, url, n))
+      return;
+    url[n] = 0;
+    int rc = -1;
+    if (!memchr(url, 0, n))
+      rc = hdr->type == MSG_MIRROR_ADD_V1 ? db_add_mirror(id, url) : db_remove_mirror(id, url);
+    send_command_result(client_fd, rc == 0 ? IPC_RESULT_OK : IPC_RESULT_REJECTED);
+    break;
+  }
+  case MSG_GET_DETAILS_V3:
+  case MSG_MIRROR_LIST_V1:
   case MSG_GET_DETAILS:
   case MSG_GET_DETAILS_V2: {
     uint32_t id;
-    ipc_read_exact(client_fd, &id, sizeof(id));
+    if (ipc_read_exact(client_fd, &id, sizeof(id)))
+      return;
 
     IpcDownloadDetails details = {0};
     uint8_t found = (db_get_download_details(id, &details) == 0) ? 1 : 0;
 
-    ipc_write_exact(client_fd, &found, sizeof(found));
-    if (found) {
+    if (hdr->type != MSG_MIRROR_LIST_V1)
+      ipc_write_exact(client_fd, &found, sizeof(found));
+    if (found && hdr->type != MSG_MIRROR_LIST_V1) {
       write_string(client_fd, details.cookie);
       write_string(client_fd, details.referrer);
       write_string(client_fd, details.extra_headers);
       write_string(client_fd, details.expected_sha256);
       ipc_write_exact(client_fd, &details.speed_limit_bps,
                       sizeof(details.speed_limit_bps));
-      if (hdr->type == MSG_GET_DETAILS_V2) {
+      if (hdr->type != MSG_GET_DETAILS) {
         write_string(client_fd, details.auth_user);
         uint8_t has_password = details.has_password ? 1 : 0;
         ipc_write_exact(client_fd, &has_password, sizeof(has_password));
       }
+    }
+    if (hdr->type == MSG_MIRROR_LIST_V1 || (found && hdr->type == MSG_GET_DETAILS_V3)) {
+      DbMirror *rows = NULL;
+      size_t count = 0;
+      uint32_t n = found && db_list_mirrors(id, &rows, &count) == 0 ? (uint32_t)count : UINT32_MAX;
+      ipc_write_exact(client_fd, &n, sizeof(n));
+      for (size_t i = 0; i < count; ++i)
+        if (write_string(client_fd, rows[i].url) || write_string(client_fd, rows[i].status) ||
+            write_string(client_fd, rows[i].last_error))
+          break;
+      free(rows);
     }
     break;
   }
@@ -3062,14 +3119,25 @@ static int send_add_download(IpcConnection sock, MsgType type, const char *url,
   if (sock < 0 || !url || !dest_path)
     return -1;
 
+  bool with_mirrors = type == MSG_ADD_DOWNLOAD_MIRRORS_V1;
+  if (with_mirrors && (!options || !options->mirror_count || options->mirror_count > IPC_MAX_MIRRORS))
+    return -1;
   char *options_json = NULL;
   if (options || type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3) {
     cJSON *root = cJSON_CreateObject();
     if (!root)
       return -1;
-    if (type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3)
+    if (with_mirrors || type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3)
       cJSON_AddBoolToObject(root, "auto_filename", auto_filename);
-    if (type == MSG_ADD_DOWNLOAD_V3)
+    if (with_mirrors) {
+      cJSON *array = cJSON_AddArrayToObject(root, "mirrors");
+      for (unsigned i = 0; i < options->mirror_count; ++i)
+        if (!cJSON_AddItemToArray(array, cJSON_CreateString(options->mirrors[i]))) {
+          cJSON_Delete(root);
+          return -1;
+        }
+    }
+    if (with_mirrors || type == MSG_ADD_DOWNLOAD_V3)
       cJSON_AddBoolToObject(root, "auto_directory",
                             options && options->auto_directory);
     if (options && options->cookie && options->cookie[0])
@@ -3096,7 +3164,7 @@ static int send_add_download(IpcConnection sock, MsgType type, const char *url,
       cJSON_AddStringToObject(credentials, "auth_user", options->auth_user);
     if (options && options->auth_password && options->auth_password[0])
       cJSON_AddStringToObject(credentials, "auth_password", options->auth_password);
-    if ((type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3) &&
+    if ((with_mirrors || type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3) &&
         options && options->queue_id)
       cJSON_AddNumberToObject(root, "queue_id", options->queue_id);
     options_json = cJSON_PrintUnformatted(root);
@@ -3110,6 +3178,10 @@ static int send_add_download(IpcConnection sock, MsgType type, const char *url,
                      (uint32_t)strlen(dest_path) + 4 +
                      (uint32_t)strlen(json_str);
 
+  if (payload > IPC_MAX_FRAME_SIZE) {
+    cJSON_free(options_json);
+    return -1;
+  }
   MsgHeader hdr = {.length = payload, .type = type};
   bool sent = ipc_write_exact(sock, &hdr, sizeof(hdr)) == 0;
   if (sent)
@@ -3129,7 +3201,7 @@ static int send_add_download(IpcConnection sock, MsgType type, const char *url,
     sent = ipc_write_exact(sock, json_str, strlen(json_str)) == 0;
 
   IpcAddResponse response = {0};
-  if (sent && (type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3))
+  if (sent && (with_mirrors || type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3))
     sent = ipc_read_exact(sock, &response, sizeof(response)) == 0;
   else if (sent) {
     sent = ipc_read_exact(sock, &response.id, sizeof(response.id)) == 0;
@@ -3172,8 +3244,8 @@ int ipc_send_add_download_v3(IpcConnection sock, const char *url, const char *de
                              bool auto_filename, IpcAddResponse *out) {
   if (!out)
     return -1;
-  return send_add_download(sock, MSG_ADD_DOWNLOAD_V3, url, dest_path, options,
-                           auto_filename, out);
+  MsgType type = options && options->mirror_count ? MSG_ADD_DOWNLOAD_MIRRORS_V1 : MSG_ADD_DOWNLOAD_V3;
+  return send_add_download(sock, type, url, dest_path, options, auto_filename, out);
 }
 
 IpcConnection ipc_client_connect_timeout(int timeout_ms) {

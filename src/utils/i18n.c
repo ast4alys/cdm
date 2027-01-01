@@ -256,7 +256,7 @@ static const struct { const char *key, *value; } builtin[] = {
   {"cli.usage.batch", "Usage: cdm cli add --file list.txt [dest_dir]"},
   {"cli.commands", "Commands:"},
   {"cli.help.queue", "  queue list | add NAME [options] | set ID [options] | delete ID"},
-  {"cli.help.add", "  add <url> [dest_dir] [--user USER] [--password PASS] [--auth basic|negotiated] [--cookie V] [--referrer V] [--header \"K: V\"] [--checksum HEX | --sha256 HEX] [--limit BYTES_PER_SEC] [--queue ID]"},
+  {"cli.help.add", "  add <url> [dest_dir] [--user USER] [--password PASS] [--auth basic|negotiated] [--cookie V] [--referrer V] [--header \"K: V\"] [--checksum HEX | --sha256 HEX] [--mirror URL]... [--limit BYTES_PER_SEC] [--queue ID]"},
   {"cli.help.header", "         (--header may be repeated)"},
   {"cli.help.batch", "  add --file list.txt [dest_dir]  Add one URL per line"},
   {"cli.help.pause", "  pause  <id>          Pause a download"},

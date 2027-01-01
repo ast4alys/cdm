@@ -173,6 +173,11 @@ pub enum MsgType {
     QueueListV2 = 90,
     QueueCreateV2 = 91,
     QueueUpdateV2 = 92,
+    AddDownloadMirrorsV1 = 93,
+    MirrorAddV1 = 94,
+    MirrorRemoveV1 = 95,
+    MirrorListV1 = 96,
+    GetDetailsV3 = 97,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -257,6 +262,11 @@ impl TryFrom<u32> for MsgType {
             90 => QueueListV2,
             91 => QueueCreateV2,
             92 => QueueUpdateV2,
+            93 => AddDownloadMirrorsV1,
+            94 => MirrorAddV1,
+            95 => MirrorRemoveV1,
+            96 => MirrorListV1,
+            97 => GetDetailsV3,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }
@@ -401,6 +411,7 @@ pub struct DownloadRecord {
 /// whether one is stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownloadDetails {
+    pub mirrors: Option<Vec<MirrorRecord>>,
     pub cookie: String,
     pub referrer: String,
     pub extra_headers: String,
@@ -408,6 +419,15 @@ pub struct DownloadDetails {
     pub speed_limit_bps: u64,
     pub auth_user: String,
     pub has_password: bool,
+}
+
+pub const MAX_MIRRORS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorRecord {
+    pub url: String,
+    pub status: String,
+    pub last_error: String,
 }
 
 /// One row of `MSG_CATEGORY_LIST_V1` (native `IpcCategoryV1`).
@@ -475,6 +495,7 @@ pub struct Page {
 /// Optional request options for [`IpcClient::add_download`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddOptions {
+    pub mirrors: Vec<String>,
     pub cookie: Option<String>,
     pub referrer: Option<String>,
     /// Newline-delimited extra request headers.
@@ -770,7 +791,21 @@ pub fn encode_add_download(
             daemon: version,
         });
     }
-    let msg_type = if options.category_id != 0 {
+    let with_mirrors = !options.mirrors.is_empty();
+    if with_mirrors {
+        require_mirror_protocol(version)?;
+        if options.mirrors.len() > MAX_MIRRORS
+            || options
+                .mirrors
+                .iter()
+                .any(|url| url.is_empty() || url.len() >= MAX_URL_LEN || url.contains('\0'))
+        {
+            return Err(IpcError::Protocol("Invalid mirror URLs".into()));
+        }
+    }
+    let msg_type = if with_mirrors {
+        MsgType::AddDownloadMirrorsV1
+    } else if options.category_id != 0 {
         MsgType::AddDownloadV4
     } else if version >= 6 {
         MsgType::AddDownloadV3
@@ -783,11 +818,16 @@ pub fn encode_add_download(
     };
 
     let options_json = add_options_json(version, options, auto_filename);
-    if options_json.len() >= MAX_OPTIONS_JSON {
+    let options_limit = if with_mirrors {
+        MAX_FRAME_SIZE as usize
+    } else {
+        MAX_OPTIONS_JSON
+    };
+    if options_json.len() >= options_limit {
         return Err(IpcError::Protocol(format!(
             "options JSON is {} bytes, limit is {}",
             options_json.len(),
-            MAX_OPTIONS_JSON - 1
+            options_limit - 1
         )));
     }
 
@@ -800,6 +840,10 @@ pub fn encode_add_download(
 
 fn add_options_json(version: u16, options: &AddOptions, auto_filename: bool) -> String {
     let mut map = Map::new();
+
+    if !options.mirrors.is_empty() {
+        map.insert("mirrors".into(), Value::from(options.mirrors.clone()));
+    }
 
     // Types 42/50 always carry `auto_filename`; type 50 adds `auto_directory`.
     // Type 1/32 convey auto naming through the message type instead.
@@ -917,6 +961,49 @@ fn read_u16<S: ByteSource + ?Sized>(src: &mut S) -> Result<u16> {
     let mut buf = [0u8; 2];
     src.read_exact_bytes(&mut buf)?;
     Ok(u16::from_ne_bytes(buf))
+}
+
+fn require_mirror_protocol(version: u16) -> Result<()> {
+    if version < 25 {
+        return Err(IpcError::Unsupported {
+            feature: "mirrors",
+            required: 25,
+            daemon: version,
+        });
+    }
+    Ok(())
+}
+
+fn encode_mirror_change(id: u32, url: &str, add: bool) -> Result<Vec<u8>> {
+    if url.is_empty() || url.len() >= MAX_URL_LEN || url.contains('\0') {
+        return Err(IpcError::Protocol("Invalid mirror URL".into()));
+    }
+    let mut payload = id.to_ne_bytes().to_vec();
+    payload.extend_from_slice(url.as_bytes());
+    frame(
+        if add {
+            MsgType::MirrorAddV1
+        } else {
+            MsgType::MirrorRemoveV1
+        },
+        payload,
+    )
+}
+
+fn read_mirrors<S: ByteSource + ?Sized>(src: &mut S) -> Result<Vec<MirrorRecord>> {
+    let count = read_u32(src)? as usize;
+    if count > MAX_MIRRORS {
+        return Err(IpcError::Protocol("Could not read the mirror list".into()));
+    }
+    (0..count)
+        .map(|_| {
+            Ok(MirrorRecord {
+                url: read_string(src, MAX_URL_LEN)?,
+                status: read_string(src, 16)?,
+                last_error: read_string(src, 256)?,
+            })
+        })
+        .collect()
 }
 
 fn read_u32<S: ByteSource + ?Sized>(src: &mut S) -> Result<u32> {
@@ -1697,6 +1784,24 @@ impl IpcClient {
         self.refresh_url(id)
     }
 
+    pub fn list_mirrors(&mut self, id: u32) -> Result<Vec<MirrorRecord>> {
+        require_mirror_protocol(self.version)?;
+        self.send(&frame(MsgType::MirrorListV1, id.to_ne_bytes().to_vec())?)?;
+        read_mirrors(&mut self.stream)
+    }
+
+    pub fn change_mirror(&mut self, id: u32, url: &str, add: bool) -> Result<IpcResult> {
+        require_mirror_protocol(self.version)?;
+        self.send(&encode_mirror_change(id, url, add)?)?;
+        IpcResult::try_from(u32::from(read_u8(&mut self.stream)?))
+    }
+
+    pub fn get_details_with_mirrors(&mut self, id: u32) -> Result<Option<DownloadDetails>> {
+        require_mirror_protocol(self.version)?;
+        self.send(&frame(MsgType::GetDetailsV3, id.to_ne_bytes().to_vec())?)?;
+        self.read_details(true, true)
+    }
+
     /// `MSG_GET_DETAILS_V2` on v2+ daemons, legacy `MSG_GET_DETAILS` on v1.
     /// Returns `None` when the daemon no longer has the row.
     pub fn get_details(&mut self, id: u32) -> Result<Option<DownloadDetails>> {
@@ -1707,6 +1812,14 @@ impl IpcClient {
             encode_get_details(id)
         };
         self.send(&request)?;
+        self.read_details(include_auth, false)
+    }
+
+    fn read_details(
+        &mut self,
+        include_auth: bool,
+        include_mirrors: bool,
+    ) -> Result<Option<DownloadDetails>> {
         if read_u8(&mut self.stream)? == 0 {
             return Ok(None);
         }
@@ -1721,6 +1834,9 @@ impl IpcClient {
         if include_auth {
             details.auth_user = read_string(&mut self.stream, 128)?;
             details.has_password = read_u8(&mut self.stream)? != 0;
+        }
+        if include_mirrors {
+            details.mirrors = Some(read_mirrors(&mut self.stream)?);
         }
         Ok(Some(details))
     }
@@ -1941,6 +2057,7 @@ mod tests {
     #[test]
     fn add_download_v3_serializes_options_json() {
         let options = AddOptions {
+            mirrors: vec![],
             cookie: Some("session=abc".into()),
             referrer: Some("https://example.com/".into()),
             extra_headers: Some("X-Test: 1\nX-Other: 2".into()),
@@ -2679,6 +2796,107 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn mirror_messages_round_trip() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let url = "https://mirror.test/file";
+        let worker = thread::spawn(move || {
+            let mut rows = Vec::new();
+            push_u32(&mut rows, 1);
+            push_string(&mut rows, url);
+            push_string(&mut rows, "rejected");
+            push_string(&mut rows, "Length mismatch");
+
+            for message in 93u32..=97 {
+                let mut header = [0; 8];
+                server.read_exact(&mut header).unwrap();
+                assert_eq!(&header[4..], &message.to_ne_bytes());
+                let mut payload =
+                    vec![0; u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize];
+                server.read_exact(&mut payload).unwrap();
+                if message == 93 {
+                    let mut fields = WireReader::new(&payload);
+                    assert_eq!(
+                        read_string(&mut fields, MAX_URL_LEN).unwrap(),
+                        "https://primary.test/file"
+                    );
+                    assert_eq!(read_string(&mut fields, MAX_PATH_LEN).unwrap(), "/tmp/file");
+                    let json: Value = serde_json::from_str(
+                        &read_string(&mut fields, MAX_FRAME_SIZE as usize).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(json["mirrors"], serde_json::json!([url]));
+                    assert_eq!(json["category_id"], 2);
+                    let mut reply = Vec::new();
+                    push_u32(&mut reply, 0);
+                    push_u32(&mut reply, 7);
+                    server.write_all(&reply).unwrap();
+                    continue;
+                }
+                assert_eq!(&payload[..4], &7u32.to_ne_bytes());
+                match message {
+                    94 | 95 => {
+                        assert_eq!(&payload[4..], url.as_bytes());
+                        server.write_all(&[0]).unwrap();
+                    }
+                    96 => {
+                        assert_eq!(payload.len(), 4);
+                        server.write_all(&rows).unwrap();
+                    }
+                    97 => {
+                        assert_eq!(payload.len(), 4);
+                        let mut reply = vec![1];
+                        for _ in 0..4 {
+                            push_string(&mut reply, "");
+                        }
+                        push_u64(&mut reply, 100);
+                        push_string(&mut reply, "");
+                        reply.push(0);
+                        reply.extend_from_slice(&rows);
+                        server.write_all(&reply).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+        let mut ipc = IpcClient {
+            stream: Box::new(client),
+            version: 25,
+            path: PathBuf::new(),
+            timeout: Duration::from_secs(2),
+            stop: None,
+        };
+        let options = AddOptions {
+            mirrors: vec![url.into()],
+            category_id: 2,
+            ..AddOptions::default()
+        };
+        assert_eq!(
+            ipc.add_download("https://primary.test/file", "/tmp/file", &options, true)
+                .unwrap()
+                .id,
+            7
+        );
+        assert!(ipc.change_mirror(7, url, true).unwrap().is_ok());
+        assert!(ipc.change_mirror(7, url, false).unwrap().is_ok());
+        let rows = ipc.list_mirrors(7).unwrap();
+        assert_eq!(
+            rows,
+            [MirrorRecord {
+                url: url.into(),
+                status: "rejected".into(),
+                last_error: "Length mismatch".into()
+            }]
+        );
+        let details = ipc.get_details_with_mirrors(7).unwrap().unwrap();
+        assert_eq!(details.speed_limit_bps, 100);
+        assert_eq!(details.mirrors, Some(rows));
+        worker.join().unwrap();
     }
 
     #[test]

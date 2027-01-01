@@ -28,6 +28,7 @@ bool engine_checksum_stream(FILE *file, const char *expected, uint64_t *bytes);
  */
 int engine_finalize(const char *dest_path, uint64_t expected_size,
                     const char *expected_sha256_hex);
+enum { ENGINE_DIGEST_MISMATCH = -2 };
 int engine_verify_http(const char *partial, const FileIdentity *identity,
                        uint64_t size, const char *sha256);
 int engine_publish_http(const char *partial, const char *destination,

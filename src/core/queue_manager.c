@@ -329,6 +329,8 @@ static uint32_t add_download(const char *url, const char *dest_path,
       return 0;
     }
     *d->request = *opts;
+    d->request->initial_mirrors = NULL;
+    d->request->initial_mirror_count = 0;
   }
 
   d->status = DOWNLOAD_QUEUED;

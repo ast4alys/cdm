@@ -59,6 +59,9 @@ typedef struct RequestOptions {
   char user_agent[257]; // ephemeral browser override only
   bool browser_context; // never serialize captured fields to SQLite
   char extra_headers[4096]; // raw "Key: Value" lines separated by '\n'
+  /* Borrowed only during the synchronous database insert. */
+  const char *const *initial_mirrors;
+  unsigned initial_mirror_count;
   char expected_sha256[129]; // Up to 128 hex chars + NUL, empty = no check
   uint64_t speed_limit_bps; // 0 = use daemon default
   char auth_user[128];
@@ -138,6 +141,7 @@ typedef struct Download {
   int retry_count;
   time_t next_retry_at;
   unsigned http_stream_limit; // HTTP worker-owned, retained across scheduler retries
+  bool http_mirror_assembly; // HTTP worker-owned, may include resumed bytes
   bool http_googleusercontent; // includes the effective host of a previous attempt
 
   struct CurlHeadCache *head_cache; // queue mutex; download-owned, never persisted

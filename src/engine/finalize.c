@@ -84,9 +84,10 @@ static int verify_output(const char *dest_path, uint64_t actual_size,
   }
 
   if (expected_sha256_hex && expected_sha256_hex[0] != '\0') {
-    if (!engine_checksum_stream(file, expected_sha256_hex, NULL)) {
+    uint64_t bytes = UINT64_MAX;
+    if (!engine_checksum_stream(file, expected_sha256_hex, &bytes)) {
       LOG_ERROR("Checksum verification failed for %s", dest_path);
-      return -1;
+      return bytes == actual_size ? ENGINE_DIGEST_MISMATCH : -1;
     }
     LOG_INFO("Checksum verified for %s", dest_path);
   }
@@ -104,7 +105,7 @@ int engine_finalize(const char *dest_path, uint64_t expected_size,
                              expected_sha256_hex, file);
   if (file)
     fclose(file);
-  return result;
+  return result == 0 ? 0 : -1;
 }
 
 int engine_verify_http(const char *partial, const FileIdentity *identity,
@@ -154,7 +155,7 @@ int engine_finalize_owned(const char *dest_path, uint64_t expected_size,
   int result = verify_output(dest_path, actual_size, expected_size,
                              expected_sha256_hex, file);
   fclose(file);
-  return result;
+  return result == 0 ? 0 : -1;
 }
 
 int engine_quarantine_output(const char *path, char *out, size_t out_size) {

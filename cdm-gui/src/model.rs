@@ -892,6 +892,72 @@ pub fn is_http_url(text: &str) -> bool {
         .any(|character| character.is_whitespace() || character.is_control())
 }
 
+/// Preserve the first spelling of each URL. Match the daemon's comparison
+/// of scheme, host, default port and fragment while retaining path case.
+pub fn parse_mirror_urls(text: &str, primary: &str) -> Result<Vec<String>, DraftError> {
+    fn key(url: &str) -> Option<String> {
+        let (scheme, rest) = url.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https")
+            || url.len() >= crate::ipc::MAX_URL_LEN
+            || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let (userinfo, host_port) = authority
+            .rsplit_once('@')
+            .map_or(("", authority), |(user, host)| {
+                (&authority[..user.len() + 1], host)
+            });
+        let host_end = if host_port.starts_with('[') {
+            host_port.find(']')? + 1
+        } else {
+            host_port.find(':').unwrap_or(host_port.len())
+        };
+        let (host, port) = host_port.split_at(host_end);
+        if host.is_empty() || host == "[]" || host.contains('\\') {
+            return None;
+        }
+        let port = if port.is_empty() {
+            ""
+        } else {
+            let value = port.strip_prefix(':')?;
+            let number = value.parse::<u16>().ok()?;
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if (scheme == "http" && number == 80) || (scheme == "https" && number == 443) {
+                ""
+            } else {
+                port
+            }
+        };
+        let tail = rest[end..].split('#').next().unwrap_or_default();
+        Some(format!(
+            "{scheme}://{userinfo}{}{port}{tail}",
+            host.to_ascii_lowercase()
+        ))
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    if let Some(primary) = key(primary) {
+        seen.insert(primary);
+    }
+    let mut urls = Vec::new();
+    for url in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let normalized = key(url).ok_or(DraftError::InvalidMirror)?;
+        if seen.insert(normalized) {
+            if urls.len() == crate::ipc::MAX_MIRRORS {
+                return Err(DraftError::TooManyMirrors);
+            }
+            urls.push(url.to_owned());
+        }
+    }
+    Ok(urls)
+}
+
 /// `parse_number()`: a whole decimal number in `min..=max`. Leading whitespace
 /// is accepted (like `strtol`); trailing text is rejected.
 fn parse_number(text: &str, min: i64, max: i64) -> Option<i64> {
@@ -914,6 +980,8 @@ pub enum DraftError {
     InvalidFolder,
     InvalidUrl,
     InvalidChecksum,
+    InvalidMirror,
+    TooManyMirrors,
     InvalidSpeedLimit(SpeedLimitError),
     MissingName,
     ReservedCategory,
@@ -933,6 +1001,8 @@ impl DraftError {
             DraftError::MissingFolder => "Enter a destination folder.",
             DraftError::InvalidFolder => "Enter a valid destination folder.",
             DraftError::InvalidUrl => "Enter a valid http:// or https:// URL.",
+            DraftError::InvalidMirror => "Enter valid HTTP(S) mirror URLs, one per line.",
+            DraftError::TooManyMirrors => "Enter up to 8 distinct mirror URLs.",
             DraftError::InvalidChecksum => {
                 "Enter a hexadecimal MD5, SHA-1, SHA-256 or SHA-512 checksum."
             }
@@ -974,6 +1044,7 @@ pub struct AddDownloadDraft {
     pub referrer: String,
     pub headers: String,
     pub sha256: String,
+    pub mirrors: String,
     pub speed_limit: BandwidthLimit,
     /// `0` selects the default queue.
     pub queue_id: u32,
@@ -995,6 +1066,7 @@ impl AddDownloadDraft {
             referrer: String::new(),
             headers: String::new(),
             sha256: String::new(),
+            mirrors: String::new(),
             speed_limit: BandwidthLimit::default(),
             queue_id: 0,
             category_id: 0,
@@ -1023,9 +1095,14 @@ impl AddDownloadDraft {
         {
             return Err(DraftError::InvalidChecksum);
         }
+        self.mirror_urls()?;
         self.speed_limit
             .bytes_per_sec()
             .map_err(DraftError::InvalidSpeedLimit)
+    }
+
+    pub fn mirror_urls(&self) -> Result<Vec<String>, DraftError> {
+        parse_mirror_urls(&self.mirrors, &self.url)
     }
 
     /// Resets the form after a successful enqueue, matching `draw_add()`.
@@ -1038,6 +1115,7 @@ impl AddDownloadDraft {
         self.referrer.clear();
         self.headers.clear();
         self.sha256.clear();
+        self.mirrors.clear();
         self.folder = default_folder.into();
         self.folder_explicit = false;
         self.category_id = 0;
@@ -2859,6 +2937,42 @@ mod tests {
     }
 
     // -- Drafts -------------------------------------------------------------
+
+    #[test]
+    fn mirror_urls_trim_deduplicate_and_validate() {
+        assert_eq!(
+            parse_mirror_urls("  HTTPS://EXAMPLE.COM:443/a#part \r\nhttps://example.com/a\n\nhttp://mirror.test/B", "").unwrap(),
+            ["HTTPS://EXAMPLE.COM:443/a#part", "http://mirror.test/B"]
+        );
+        assert!(
+            parse_mirror_urls("https://EXAMPLE.COM:443/a#part", "https://example.com/a")
+                .unwrap()
+                .is_empty()
+        );
+        for invalid in [
+            "ftp://mirror.test/file",
+            "https:///file",
+            "http://host:nope",
+            "https://host/a b",
+            "http://u@",
+        ] {
+            assert_eq!(
+                parse_mirror_urls(invalid, ""),
+                Err(DraftError::InvalidMirror)
+            );
+        }
+        let lines = (0..9)
+            .map(|i| format!("https://mirror.test/{i}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parse_mirror_urls(&lines[..8].join("\n"), "").unwrap().len(),
+            8
+        );
+        assert_eq!(
+            parse_mirror_urls(&lines.join("\n"), ""),
+            Err(DraftError::TooManyMirrors)
+        );
+    }
 
     #[test]
     fn add_draft_validates_url_folder_and_speed_limit() {

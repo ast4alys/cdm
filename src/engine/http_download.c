@@ -12,6 +12,7 @@
 #include "../utils/url.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,18 @@ typedef struct {
 } Segment;
 
 typedef struct {
+  DbMirror row;
+  char origin[DB_HTTP_FINGERPRINT_SIZE], effective[DB_HTTP_FINGERPRINT_SIZE];
+  char etag[sizeof(((FileInfo *)0)->etag)];
+  char last_modified[sizeof(((FileInfo *)0)->last_modified)];
+  unsigned failures;
+  bool disabled, validated, pinned;
+} Mirror;
+
+typedef struct {
+  Mirror *mirrors;
+  size_t mirror_count, next_source;
+  bool primary_disabled, discard_mirrors, scoped_redirects;
   Download *download;
   const RequestContext *request;
   HttpPrepareOutput prepare;
@@ -95,6 +108,9 @@ typedef struct {
 typedef struct {
   DownloadJob *job;
   unsigned index;
+  Mirror *mirror;
+  HttpOriginLease lease;
+  bool checking, deferred;
   CURL *easy;
   CURLM *multi;
 #ifdef _WIN32
@@ -404,6 +420,31 @@ static bool can_ramp(const DownloadJob *job, int64_t now) {
   return true;
 }
 
+/* The primary establishes the representation. Rotate ties across origins
+ * after that, preferring the least occupied origin across all running jobs. */
+static bool choose_source(DownloadJob *job, int64_t now, size_t *selected) {
+  size_t sources = job->ready && job->resumable ? job->mirror_count + 1 : 1;
+  unsigned best = UINT_MAX;
+  bool available = false;
+  for (size_t i = 0; i < sources; ++i) {
+    size_t index = (job->next_source + i) % sources;
+    Mirror *mirror = index ? &job->mirrors[index - 1] : NULL;
+    if (mirror ? mirror->disabled : job->primary_disabled)
+      continue;
+    const char *origin = mirror ? mirror->origin : job->origin;
+    const char *effective = mirror ? mirror->effective : job->effective_origin;
+    if (shared_cooldown(origin, effective, now, 0) > now)
+      continue;
+    unsigned load = sources > 1 ? http_origin_load(*effective ? effective : origin) : 0;
+    if (load < best) {
+      *selected = index;
+      best = load;
+      available = true;
+    }
+  }
+  return available;
+}
+
 static Claim claim_work(HttpWorker *worker) {
   DownloadJob *job = worker->job;
   int64_t now = dm_monotonic_ms();
@@ -416,7 +457,7 @@ static Claim claim_work(HttpWorker *worker) {
   if (job->error || job->restart || stopped(job) ||
       (job->ready && job->active == 0 && !job->pending_count)) {
     result = NO_MORE;
-  } else if (now >= job->retry_at && now >= shared) {
+  } else if (now >= job->retry_at && (now >= shared || (job->mirror_count && job->ready))) {
     if (job->ready && !job->recovering && job->limit < job->ceiling &&
         (!job->download->http_stream_limit || job->limit < job->download->http_stream_limit) &&
         job->active >= job->limit && now >= job->ramp_at && can_ramp(job, now)) {
@@ -434,7 +475,9 @@ static Claim claim_work(HttpWorker *worker) {
     bool probe = !job->ready && !job->probe_claimed && worker->index == 0;
     bool pending = job->ready && job->pending_count;
     bool splitting = job->ready && !pending && job->parallel;
+    size_t source = 0;
     if (job->active < job->limit && (probe || pending || splitting) &&
+        choose_source(job, now, &source) &&
         http_fairness_acquire(&job->fair, splitting)) {
       if (probe) {
         job->probe_claimed = true;
@@ -449,6 +492,12 @@ static Claim claim_work(HttpWorker *worker) {
         result = CLAIMED;
       } else {
         http_fairness_release(&job->fair);
+      }
+      if (result == CLAIMED) {
+        worker->mirror = source ? &job->mirrors[source - 1] : NULL;
+        worker->checking = worker->mirror && !worker->mirror->validated;
+        job->next_source = source + 1;
+        http_origin_enter(&worker->lease, worker->mirror ? worker->mirror->origin : job->origin);
       }
     }
   }
@@ -561,7 +610,8 @@ static bool setup_initial_response(HttpWorker *worker) {
   }
   const char *validator = http_download_validator(info->etag, info->last_modified,
                                                   info->strong_last_modified);
-  bool resumable = info->supports_ranges && validator[0];
+  bool digest_protected = job->mirror_count && job->request->trusted_sha256;
+  bool resumable = info->supports_ranges && (validator[0] || digest_protected);
   bool googleusercontent = googleusercontent_url(final_url);
 
   FileHandle file = INVALID_FILE_HANDLE;
@@ -602,7 +652,7 @@ static bool validate_bounded(HttpWorker *worker) {
   if (worker->status == 200 || worker->status == 416) {
     /* A job opened from a checkpoint first tries the new representation from
      * byte zero. An origin that rejected a range after the probe goes whole. */
-    if (job->info.effective_url[0])
+    if (worker->mirror || job->info.effective_url[0])
       worker->malformed = true;
     else
       worker->validator_changed = true;
@@ -610,25 +660,52 @@ static bool validate_bounded(HttpWorker *worker) {
   }
   if (worker->status != 206)
     return false;
-  bool use_etag = job->validator[0] == '"';
-  const char *received = use_etag ? worker->response.etag : worker->response.last_modified;
-  bool present = use_etag ? worker->saw_etag : worker->saw_last_modified;
-  if ((job->download->verified_address && !present) ||
-      (present && strcmp(received, job->validator) != 0)) {
-    worker->validator_changed = true;
-    return false;
+  if (worker->mirror && job->request->trusted_sha256) {
+    /* Origins assign their own validators. The digest verifies the assembled
+     * file, while each mirror's probe pins its validators for this transfer. */
+    Mirror *mirror = worker->mirror;
+    dm_mutex_lock(&job->lock);
+    bool changed = mirror->pinned &&
+        (strcmp(worker->response.etag, mirror->etag) != 0 ||
+         strcmp(worker->response.last_modified, mirror->last_modified) != 0);
+    dm_mutex_unlock(&job->lock);
+    if (changed) {
+      worker->validator_changed = true;
+      return false;
+    }
+  } else {
+    bool use_etag = job->validator[0] == '"';
+    const char *received = use_etag ? worker->response.etag : worker->response.last_modified;
+    bool present = use_etag ? worker->saw_etag : worker->saw_last_modified;
+    /* Cross-origin validator matching is an operator-trusted assertion. */
+    if (worker->mirror && !use_etag) {
+      time_t date = curl_getdate(worker->response_date, NULL);
+      time_t modified = curl_getdate(received, NULL);
+      if (worker->saw_etag || date < 0 || modified < 0 || difftime(date, modified) < 60) {
+        worker->validator_changed = true;
+        return false;
+      }
+    }
+    bool required = job->download->verified_address || worker->mirror;
+    if ((required && !present) ||
+        (job->validator[0] && present && strcmp(received, job->validator) != 0)) {
+      worker->validator_changed = true;
+      return false;
+    }
   }
-  char *effective = NULL;
-  char fingerprint[DB_HTTP_FINGERPRINT_SIZE];
-  if (curl_easy_getinfo(worker->easy, CURLINFO_EFFECTIVE_URL, &effective) != CURLE_OK ||
-      !effective)
-    return false;
-  fingerprint_url(effective, fingerprint);
-  if (strcmp(fingerprint, job->fingerprint) != 0) {
-    worker->validator_changed = true;
-    return false;
+  if (!worker->mirror) {
+    char *effective = NULL;
+    char fingerprint[DB_HTTP_FINGERPRINT_SIZE];
+    if (curl_easy_getinfo(worker->easy, CURLINFO_EFFECTIVE_URL, &effective) != CURLE_OK ||
+        !effective)
+      return false;
+    fingerprint_url(effective, fingerprint);
+    if (strcmp(fingerprint, job->fingerprint) != 0) {
+      worker->validator_changed = true;
+      return false;
+    }
   }
-  ByteInterval expected = worker->work.range;
+  ByteInterval expected = worker->checking ? (ByteInterval){0, 1} : worker->work.range;
   if (!worker->valid_range || worker->incompatible_encoding ||
       worker->range_total != job->info.total_size ||
       worker->content_range.start != expected.start ||
@@ -700,7 +777,7 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
     if (bytes == 2 && data[0] == '\r' && data[1] == '\n') {
       worker->headers_complete = true;
       finish_headers(worker);
-      if (worker->accept_body) {
+      if (worker->accept_body && !worker->checking) {
         DownloadJob *job = worker->job;
         dm_mutex_lock(&job->lock);
         Segment *segment = &job->segments[worker->index];
@@ -766,6 +843,8 @@ static size_t receive_body(char *data, size_t size, size_t count, void *context)
   if (!worker->accept_body)
     return (worker->status >= 300 && worker->status < 400) ||
            worker->status == 407 ? bytes : 0;
+  if (worker->checking)
+    return bytes;
   int64_t network_at = dm_monotonic_ms();
   Segment *segment = &job->segments[worker->index];
   uint64_t offset = 0;
@@ -854,9 +933,11 @@ static size_t receive_body(char *data, size_t size, size_t count, void *context)
 static const char *worker_url(const HttpWorker *worker) {
   DownloadJob *job = worker->job;
   const RequestContext *request = job->request;
+  if (worker->mirror)
+    return worker->mirror->row.url;
   /* Let libcurl apply the original redirect credential scope. */
   if (worker->kind == BOUNDED && job->info.effective_url[0] &&
-      (request->sensitive ||
+      (job->scoped_redirects ||
        (!request->auth_user && !request->auth_password && !request->negotiated_auth &&
         !request->cookie && !request->extra_headers)))
     return job->info.effective_url;
@@ -916,7 +997,10 @@ static bool configure_request(HttpWorker *worker, const char *url,
     snprintf(range, sizeof(range), "%llu-%llu",
              (unsigned long long)worker->work.range.start,
              (unsigned long long)(worker->work.range.end - 1));
-    requested_range = range;
+    requested_range = worker->checking ? "0-0" : range;
+  }
+  if (worker->kind == BOUNDED && job->validator[0] &&
+      !(worker->mirror && job->request->trusted_sha256)) {
     char condition[sizeof(job->validator) + sizeof("If-Range: ")];
     snprintf(condition, sizeof(condition), "If-Range: %s", job->validator);
     struct curl_slist *next = curl_slist_append(*headers, condition);
@@ -931,7 +1015,7 @@ static bool configure_request(HttpWorker *worker, const char *url,
   SET(CURLOPT_URL, url);
   SET(CURLOPT_RANGE, requested_range);
   SET(CURLOPT_HTTPHEADER, *headers);
-  SET(CURLOPT_FOLLOWLOCATION, request->sensitive ? 0L : 1L);
+  SET(CURLOPT_FOLLOWLOCATION, job->scoped_redirects ? 0L : 1L);
   SET(CURLOPT_MAXREDIRS, 10L);
 #if LIBCURL_VERSION_NUM >= 0x075500
   SET(CURLOPT_PROTOCOLS_STR, "http,https");
@@ -1074,10 +1158,12 @@ static CURLcode perform_request(HttpWorker *worker, const char *url,
 static CURLcode run_request(HttpWorker *worker) {
   DownloadJob *job = worker->job;
   const char *url = worker_url(worker);
-  bool cached_redirect = job->request->sensitive &&
+  bool cached_redirect = !worker->mirror && job->scoped_redirects &&
                          strcmp(url, job->download->url) != 0;
   bool send_context = worker->kind != BOUNDED || !job->info.effective_url[0] ||
-                      !job->request->sensitive || job->effective_context;
+                      !job->scoped_redirects || job->effective_context;
+  if (worker->mirror)
+    send_context = strcmp(worker->mirror->origin, job->origin) == 0;
   char next_url[IPC_MAX_URL_LEN];
   for (unsigned redirects = 0;; redirects++) {
     CURLcode result = perform_request(worker, url, send_context);
@@ -1090,7 +1176,7 @@ static CURLcode run_request(HttpWorker *worker) {
       result = perform_request(worker, url, send_context);
     }
     cached_redirect = false;
-    if (result != CURLE_OK || !job->request->sensitive ||
+    if (result != CURLE_OK || !job->scoped_redirects ||
         worker->status < 300 || worker->status >= 400)
       return result;
 
@@ -1117,6 +1203,18 @@ static CURLcode run_request(HttpWorker *worker) {
 
     /* Once the chain leaves the approved origin, keep the rest public. */
     send_context = send_context && strcmp(target_origin, job->origin) == 0;
+    if (worker->mirror) {
+      dm_mutex_lock(&job->lock);
+      memcpy(worker->mirror->effective, target_origin, sizeof(target_origin));
+      dm_mutex_unlock(&job->lock);
+      int64_t now = dm_monotonic_ms();
+      if (shared_cooldown(target_origin, NULL, now, 0) > now) {
+        worker->deferred = true;
+        curl_free(resolved);
+        return CURLE_AGAIN;
+      }
+    }
+    http_origin_enter(&worker->lease, target_origin);
     strcpy(next_url, resolved);
     curl_free(resolved);
     url = next_url;
@@ -1152,9 +1250,61 @@ static void finish_request(HttpWorker *worker, CURLcode result) {
   Segment *segment = &job->segments[worker->index];
   segment->active = false;
   job->active--;
+  http_origin_leave(&worker->lease);
   http_fairness_release(&job->fair);
   if (job->restart)
     goto finished;
+  bool failed = !worker->intentional_interrupt && !worker->boundary_abort &&
+      (result != CURLE_OK || !worker->accept_body || worker->malformed ||
+       segment->written < segment->remaining.end);
+  if (job->ready && job->resumable && job->mirror_count && failed &&
+      !job->error && !stopped(job)) {
+    Mirror *source = worker->mirror;
+    char reason[128];
+    if (worker->deferred)
+      snprintf(reason, sizeof(reason), "Redirect target cooling down");
+    else if (worker->validator_changed)
+      snprintf(reason, sizeof(reason), "Representation validator mismatch");
+    else if (worker->malformed)
+      snprintf(reason, sizeof(reason), "Range or representation length mismatch");
+    else
+      snprintf(reason, sizeof(reason), "HTTP %ld: %s", worker->status, curl_easy_strerror(result));
+    if (rate_limited) {
+      const char *origin = source ? source->origin : job->origin;
+      uint64_t seconds = retry_seconds(worker->retry_after, 1);
+      int64_t until = seconds > (uint64_t)(INT64_MAX - now) / 1000
+                          ? INT64_MAX : now + (int64_t)seconds * 1000;
+      shared_cooldown(*reply_origin ? reply_origin : origin, NULL, now, until);
+      if (source && *reply_origin)
+        memcpy(source->effective, reply_origin, sizeof(reply_origin));
+    }
+    if (source) {
+      source->validated = false;
+      if (!worker->deferred)
+        source->disabled |= !rate_limited || ++source->failures > MAX_RETRIES;
+      db_mirror_status(job->download->id, source->row.url,
+                       source->disabled ? "rejected" : "cooldown", reason);
+    } else {
+      job->primary_disabled |= !rate_limited || ++job->rate_failures > MAX_RETRIES;
+    }
+    bool survivor = !job->primary_disabled;
+    for (size_t i = 0; i < job->mirror_count; ++i)
+      survivor |= !job->mirrors[i].disabled;
+    if (!survivor) {
+      /* Re-probe the primary from byte zero if it lost range support. */
+      job->primary_disabled = false;
+      job->discard_mirrors = true;
+      job->restart = RESTART_PROBE;
+      goto finished;
+    }
+    if (!record_interval(job, (ByteInterval){segment->start, segment->written}) ||
+        (segment->written < segment->remaining.end &&
+         !push_work(job, (Work){.range = {segment->written, segment->remaining.end}}))) {
+      snprintf(job->failure, sizeof(job->failure), "%s", reason);
+      job->error = -1;
+    }
+    goto finished;
+  }
   if (!job->error && !stopped(job) && worker->status == 407) {
     job->error = ENGINE_PROXY_AUTH_REQUIRED;
     goto finished;
@@ -1291,11 +1441,32 @@ static int worker_main(void *context) {
         dm_thread_sleep_ms(POLL_MS);
         continue;
       }
+      worker->deferred = false;
       worker->status = 0;
       worker->accept_body = worker->unknown_size = worker->boundary_abort = false;
       worker->headers_complete = worker->malformed = worker->validator_changed = false;
       worker->intentional_interrupt = false;
       CURLcode result = run_request(worker);
+      if (worker->checking && result == CURLE_OK && worker->accept_body) {
+        char *effective = NULL;
+        curl_easy_getinfo(worker->easy, CURLINFO_EFFECTIVE_URL, &effective);
+        dm_mutex_lock(&job->lock);
+        origin_key(effective, worker->mirror->effective);
+        Mirror *mirror = worker->mirror;
+        if (job->request->trusted_sha256 && !mirror->pinned) {
+          memcpy(mirror->etag, worker->response.etag, sizeof(mirror->etag));
+          memcpy(mirror->last_modified, worker->response.last_modified,
+                 sizeof(mirror->last_modified));
+          mirror->pinned = true;
+        }
+        mirror->validated = true;
+        if (!mirror->disabled)
+          db_mirror_status(job->download->id, mirror->row.url, "validated", "");
+        dm_mutex_unlock(&job->lock);
+        worker->checking = false;
+        worker->accept_body = false;
+        result = run_request(worker);
+      }
       if (worker->status == 407 && !stopped(job)) {
         LOG_WARN("HTTP 407: Proxy authentication required");
       } else if (result != CURLE_OK && !worker->boundary_abort &&
@@ -1466,6 +1637,10 @@ static int run_job(DownloadJob *job) {
 
     bool cooldown = now < job->retry_at ||
                     now < shared_cooldown(job->origin, job->effective_origin, now, 0);
+    if (cooldown && job->mirror_count && job->ready) {
+      size_t source;
+      cooldown = !choose_source(job, now, &source);
+    }
     unsigned demand = stream_demand(job, cap, now, cooldown);
     unsigned productive = 0;
     for (unsigned i = 0; i < job->ceiling && productive < 2; i++) {
@@ -1574,6 +1749,25 @@ int http_download_run(Download *download, const RequestContext *request,
   for (unsigned i = 0; i < MAX_WORKERS; i++) {
     atomic_init(&job.interrupt_transfer[i], false);
   }
+  if (!count)
+    download->http_mirror_assembly = false;
+  DbMirror *rows = NULL;
+  size_t mirrors = 0;
+  if (!request->primary_only && db_list_mirrors(download->id, &rows, &mirrors) == 0 && mirrors) {
+    job.mirrors = calloc(mirrors, sizeof(*job.mirrors));
+    for (size_t i = 0; job.mirrors && i < mirrors; ++i) {
+      if (count && strcmp(rows[i].status, "pending") != 0 && strcmp(rows[i].status, "failed") != 0)
+        download->http_mirror_assembly = true;
+      if (!strcmp(rows[i].status, "rejected") || !strcmp(rows[i].status, "failed"))
+        continue;
+      Mirror *mirror = &job.mirrors[job.mirror_count++];
+      mirror->row = rows[i];
+      origin_key(mirror->row.url, mirror->origin);
+    }
+  }
+  download->http_mirror_assembly |= job.mirror_count != 0;
+  job.scoped_redirects = mirrors || request->primary_only || request->sensitive;
+  free(rows);
   int result = 0;
   if (count) {
     job.info.total_size = download->total_size;
@@ -1611,6 +1805,8 @@ int http_download_run(Download *download, const RequestContext *request,
       result = -1;
       break;
     }
+    if (job.discard_mirrors)
+      job.mirror_count = 0;
     job.complete_count = job.pending_count = 0;
     job.write_epoch = job.saved_epoch = 0;
     job.starting_request = job.restart == RESTART_WHOLE ? WHOLE : PROBE;
@@ -1640,6 +1836,7 @@ int http_download_run(Download *download, const RequestContext *request,
   }
   free(job.complete);
   free(job.pending);
+  free(job.mirrors);
   LOG_INFO("HTTP transfer requests=%u peak_streams=%u new_connections=%llu",
            job.requests, job.peak_streams, (unsigned long long)job.new_connections);
   if (job.tls_sessions)

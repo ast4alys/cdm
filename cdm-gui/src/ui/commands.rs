@@ -191,6 +191,7 @@ impl RootView {
                 let dest_path = destination_path(&add.folder, &url);
                 let auto = !add.folder_explicit;
                 let options = AddOptions {
+                    mirrors: add.mirror_urls().expect("validated add draft"),
                     auth_user: optional(&add.username),
                     auth_password: optional(&add.password),
                     negotiated_auth: add.negotiated_auth,

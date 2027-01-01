@@ -708,6 +708,7 @@ static int engine_run_download_impl(struct Download *d) {
   }
 
   RequestContext req_ctx = {
+      .trusted_sha256 = request && strlen(request->expected_sha256) == 64,
       .cookie = request && request->cookie[0] ? request->cookie : NULL,
       .referrer = request && request->referrer[0] ? request->referrer : NULL,
       .extra_headers = request && request->extra_headers[0]
@@ -723,43 +724,57 @@ static int engine_run_download_impl(struct Download *d) {
           (d->verified_address && (request->extra_headers[0] || request->referrer[0]))),
   };
 
-  FileHandle file = INVALID_FILE_HANDLE;
-  ByteInterval *complete = NULL;
-  size_t count = 0;
-  int result = open_http_resume(d, &file, &complete, &count);
-  if (result != 0)
-    return result;
-  result = http_download_run(d, &req_ctx, file, complete, count, prepare_http_output);
-  if (result != 0)
-    return result;
+  for (;;) {
+    FileHandle file = INVALID_FILE_HANDLE;
+    ByteInterval *complete = NULL;
+    size_t count = 0;
+    int result = open_http_resume(d, &file, &complete, &count);
+    if (result != 0)
+      return result;
+    result = http_download_run(d, &req_ctx, file, complete, count, prepare_http_output);
+    if (result != 0)
+      return result;
 
-  uint64_t received = atomic_load(&d->bytes_downloaded);
-  uint64_t expected = d->total_size ? d->total_size : received;
-  if (received != expected)
-    return -1;
-  if (d->total_size != expected) {
-    if (!checkpoint_saved(d, db_update_total_size(d->id, expected)))
+    uint64_t received = atomic_load(&d->bytes_downloaded);
+    uint64_t expected = d->total_size ? d->total_size : received;
+    if (received != expected)
       return -1;
-    dm_mutex_t *mutex = queue_manager_get_mutex();
-    dm_mutex_lock(mutex);
-    d->total_size = expected;
-    dm_mutex_unlock(mutex);
-  }
+    if (d->total_size != expected) {
+      if (!checkpoint_saved(d, db_update_total_size(d->id, expected)))
+        return -1;
+      dm_mutex_t *mutex = queue_manager_get_mutex();
+      dm_mutex_lock(mutex);
+      d->total_size = expected;
+      dm_mutex_unlock(mutex);
+    }
 
-  atomic_store(&d->finishing, true);
-  char partial[sizeof(d->dest_path)];
-  FileIdentity identity;
-  if (!load_http_identity(d, &identity) ||
-      !file_download_partial_path(d->dest_path, d->id, partial, sizeof(partial)))
-    return -4;
-  if (engine_verify_http(partial, &identity, expected,
-                         request ? request->expected_sha256 : NULL) != 0) {
-    clear_resume_state(d, true);
-    return -2;
+    atomic_store(&d->finishing, true);
+    char partial[sizeof(d->dest_path)];
+    FileIdentity identity;
+    if (!load_http_identity(d, &identity) ||
+        !file_download_partial_path(d->dest_path, d->id, partial, sizeof(partial)))
+      return -4;
+    int verification = engine_verify_http(partial, &identity, expected,
+                                          request ? request->expected_sha256 : NULL);
+    if (verification != 0) {
+      if (verification == ENGINE_DIGEST_MISMATCH && !req_ctx.primary_only &&
+          req_ctx.trusted_sha256 && d->http_mirror_assembly) {
+        if (db_mirror_status(d->id, NULL, "failed", "SHA-256 verification failed") != 0 ||
+            clear_resume_state(d, false) != 0)
+          return -2;
+        /* prepare_http_output truncates the identity-checked temporary file. */
+        d->http_mirror_assembly = false;
+        req_ctx.primary_only = true;
+        atomic_store(&d->finishing, false);
+        continue;
+      }
+      clear_resume_state(d, true);
+      return -2;
+    }
+    if (!set_http_output(d, HTTP_OUTPUT_READY))
+      return -1;
+    return publish_http_output(d);
   }
-  if (!set_http_output(d, HTTP_OUTPUT_READY))
-    return -1;
-  return publish_http_output(d);
 }
 
 int engine_run_download(struct Download *d) {

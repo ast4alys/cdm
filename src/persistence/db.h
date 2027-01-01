@@ -178,6 +178,16 @@ uint32_t db_get_max_id(void);
 
 /* normalized is a url_normalize() result. Returns 1 if a queued, active or
  * paused row matches, 0 if absent, -1 on query error. */
+typedef struct {
+  char url[IPC_MAX_URL_LEN];
+  char status[16];
+  char last_error[256];
+} DbMirror;
+
+int db_list_mirrors(uint32_t id, DbMirror **out, size_t *count);
+int db_remove_mirror(uint32_t id, const char *url);
+int db_mirror_status(uint32_t id, const char *url, const char *status, const char *error);
+int db_add_mirror(uint32_t id, const char *url);
 int db_find_active_by_url(const char *normalized, uint32_t *out_id);
 
 /** Single-row fetch of the heavy request-options fields for one download.

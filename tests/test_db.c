@@ -13,6 +13,23 @@ static void close_db(void) { db_close(); }
 
 TestSuite(db, .init = setup_db, .fini = close_db);
 
+Test(db, mirrors_are_normalized_and_scoped_to_the_job) {
+  cr_assert_eq(db_insert_download(1, "https://primary.test/a", "/tmp/a", NULL), 0);
+  cr_assert_eq(db_add_mirror(1, "https://Mirror.test:443/a#part"), 0);
+  cr_assert_eq(db_add_mirror(1, "https://mirror.test/a"), 0);
+  cr_assert_eq(db_add_mirror(1, "file:///tmp/a"), -1);
+  DbMirror *rows = NULL;
+  size_t count = 0;
+  cr_assert_eq(db_list_mirrors(1, &rows, &count), 0);
+  cr_assert_eq(count, 1);
+  cr_assert_str_eq(rows[0].status, "pending");
+  free(rows);
+  cr_assert_eq(db_remove_mirror(1, "https://mirror.test/a"), 0);
+  cr_assert_eq(db_list_mirrors(1, &rows, &count), 0);
+  cr_assert_eq(count, 0);
+  free(rows);
+}
+
 Test(db, import_refuses_active_downloads) {
   cr_assert_eq(setenv("DOWNLOADMGR_ROOT", "/tmp", 1), 0);
   uint32_t id = queue_manager_add("https://example.invalid/import",
@@ -414,7 +431,7 @@ Test(db, version_four_fixture_migrates_to_named_queues) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 24);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 25);
   sqlite3_finalize(statement);
   cr_assert_eq(sqlite3_prepare_v2(reader,
       "SELECT name,extensions,default_dir FROM categories WHERE id=1",
@@ -530,7 +547,7 @@ Test(db, version_five_migrates_and_categories_round_trip) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 24);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 25);
   sqlite3_finalize(statement);
   sqlite3_close(reader);
   db_close();
@@ -565,7 +582,7 @@ Test(db, legacy_schema_migrates_transactionally) {
   cr_assert_eq(sqlite3_prepare_v2(reader, "PRAGMA user_version", -1,
                                   &statement, NULL), SQLITE_OK);
   cr_assert_eq(sqlite3_step(statement), SQLITE_ROW);
-  cr_assert_eq(sqlite3_column_int(statement, 0), 24);
+  cr_assert_eq(sqlite3_column_int(statement, 0), 25);
   sqlite3_finalize(statement);
 
   cr_assert_eq(sqlite3_prepare_v2(

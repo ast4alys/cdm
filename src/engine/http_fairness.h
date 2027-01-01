@@ -21,6 +21,15 @@ typedef struct {
   bool at_capacity, split_held, reclaim_needed;
 } HttpFairStatus;
 
+/* Track origin occupancy across jobs while their ordinary fair slots are held. */
+typedef struct HttpOriginLease {
+  struct HttpOriginLease *next;
+  char origin[65];
+} HttpOriginLease;
+unsigned http_origin_load(const char *origin);
+void http_origin_enter(HttpOriginLease *lease, const char *origin);
+void http_origin_leave(HttpOriginLease *lease);
+
 /* Callers own the registration until all their worker threads have joined. */
 bool http_fairness_join(HttpFairJob *job, unsigned ceiling, uint64_t received);
 void http_fairness_leave(HttpFairJob *job);

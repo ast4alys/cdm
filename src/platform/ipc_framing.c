@@ -20,6 +20,7 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_ADD_DOWNLOAD_AUTO:
   case MSG_ADD_DOWNLOAD_V2:
   case MSG_ADD_DOWNLOAD_V3:
+  case MSG_ADD_DOWNLOAD_MIRRORS_V1:
   case MSG_ADD_DOWNLOAD_V4:
   case MSG_BROWSER_OFFER:
   case MSG_BROWSER_OFFER_V2:
@@ -35,6 +36,14 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_RESUME:
   case MSG_REFRESH_URL:
   case MSG_CANCEL:
+    return header->length == sizeof(uint32_t);
+  case MSG_MIRROR_ADD_V1:
+  case MSG_MIRROR_REMOVE_V1:
+    return header->length > sizeof(uint32_t) &&
+           header->length < sizeof(uint32_t) + IPC_MAX_URL_LEN;
+  case MSG_MIRROR_LIST_V1:
+  case MSG_GET_DETAILS_V3:
+    return header->length == sizeof(uint32_t);
   case MSG_GET_DETAILS:
   case MSG_GET_DETAILS_V2:
   case MSG_BROWSER_GET_OFFER:

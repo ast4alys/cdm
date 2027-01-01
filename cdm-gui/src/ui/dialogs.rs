@@ -20,7 +20,7 @@ use gpui_kit::component::{
     dialog::DialogFooter,
     form::Field,
     h_flex,
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, Textarea, TextareaState},
     label::Label,
     notification::Notification,
     select::{SearchableVec, Select, SelectEvent, SelectState},
@@ -660,16 +660,30 @@ impl RootView {
         self.load_details(id);
         let row = self.model.downloads.row(id).cloned();
         let details = self.details.clone();
-        let width = px(DETAILS_WIDTH);
+        let cx_root = cx.entity().downgrade();
+        let mirrors = cx.new(|cx| DetailsMirrors {
+            root: cx_root.clone(),
+            id,
+            rows: details.as_ref().and_then(|details| details.mirrors.clone()),
+            input: new_input(window, cx, "", "https://mirror.example.com/file.zip"),
+            error: None,
+        });
         let weak = cx.entity().downgrade();
         let weak_close = weak.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let weak_close = weak_close.clone();
             let weak_button = weak.clone();
             dialog
                 .title("Download details")
-                .w(width)
-                .child(details_body(row.as_ref(), details.as_ref(), cx))
+                .w(px(DETAILS_WIDTH).min((window.viewport_size().width - px(SECTION)).max(px(0.))))
+                .child(
+                    div()
+                        .id("download-details-scroll")
+                        .max_h((window.viewport_size().height - px(TOOLBAR * 3.)).max(px(0.)))
+                        .overflow_y_scroll()
+                        .child(details_body(row.as_ref(), details.as_ref(), cx))
+                        .child(mirrors.clone()),
+                )
                 .footer(
                     DialogFooter::new().child(
                         components::button("details-close")
@@ -828,6 +842,7 @@ struct AddDownloadDialog {
     referrer: Entity<InputState>,
     headers: Entity<InputState>,
     sha256: Entity<InputState>,
+    mirrors: Entity<TextareaState>,
     speed: Entity<BandwidthControl>,
     queue_rows: Vec<crate::model::Queue>,
     queue: Entity<SelectState<SearchableVec<String>>>,
@@ -901,6 +916,23 @@ impl AddDownloadDialog {
         let referrer = new_input(window, cx, &draft.referrer, "https://example.com/page");
         let headers = new_input(window, cx, &draft.headers, "Authorization: Bearer …");
         let sha256 = new_input(window, cx, &draft.sha256, "MD5, SHA-1, SHA-256 or SHA-512");
+        let mirrors = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .default_value(draft.mirrors.clone())
+                .placeholder("https://mirror.example.com/file.zip")
+        });
+        subscriptions.push(
+            cx.subscribe(&mirrors, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    let _ = this.root.update(cx, |root, cx| {
+                        root.model.downloads.dialogs.add.mirrors = value;
+                        cx.notify();
+                    });
+                }
+            }),
+        );
         let speed = cx.new(|cx| {
             BandwidthControl::new(&root, Scope::Download, &draft.speed_limit, window, cx)
         });
@@ -964,6 +996,7 @@ impl AddDownloadDialog {
             referrer,
             headers,
             sha256,
+            mirrors,
             speed,
             queue_rows: queues,
             queue,
@@ -1117,9 +1150,15 @@ impl Render for AddDownloadDialog {
                 Some(DraftError::MissingFolder | DraftError::InvalidFolder)
             )
         });
-        let global_error = error
-            .clone()
-            .filter(|_| url_error.is_none() && folder_error.is_none());
+        let mirror_error = draft.mirror_urls().err();
+        let global_error = error.clone().filter(|_| {
+            url_error.is_none()
+                && folder_error.is_none()
+                && !matches!(
+                    validation,
+                    Some(DraftError::InvalidMirror | DraftError::TooManyMirrors)
+                )
+        });
         let width = px(FORM_WIDTH).min(window.viewport_size().width - px(SECTION));
         let destination = div()
             .id("add-folder-trigger")
@@ -1212,6 +1251,15 @@ impl Render for AddDownloadDialog {
                         .child(field("Referrer", "add-referrer", &self.referrer))
                         .child(field("Extra headers", "add-headers", &self.headers))
                         .child(field("Checksum", "add-sha256", &self.sha256))
+                        .child(components::field(
+                            "Mirror URLs (one per line, max 8)",
+                            div().debug_selector(|| "add-mirror-urls".into()).child(Textarea::new(&self.mirrors)
+                                .aria_label("Mirror URLs (one per line, max 8)")),
+                            mirror_error.map(DraftError::message),
+                            cx,
+                        ))
+                        .child(Text::Help.style(div()).text_color(cx.theme().muted_foreground)
+                            .child("SHA-256 verifies the assembled file and retries from the primary URL on mismatch. Without SHA-256, use mirrors you trust. Matching lengths and validators cannot guarantee identical bytes across servers."))
                         .child(components::field(
                             "Queue",
                             Select::new(&self.queue)
@@ -1412,6 +1460,147 @@ impl Render for BrowserConfirmDialog {
 // ---------------------------------------------------------------------------
 // Details and delete-file confirmation
 // ---------------------------------------------------------------------------
+
+struct DetailsMirrors {
+    root: WeakEntity<RootView>,
+    id: u32,
+    rows: Option<Vec<crate::ipc::MirrorRecord>>,
+    input: Entity<InputState>,
+    error: Option<&'static str>,
+}
+
+impl DetailsMirrors {
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value().to_string();
+        let parsed = crate::model::parse_mirror_urls(&value, "");
+        match parsed {
+            Ok(urls) if urls.len() == 1 => self.change(&urls[0], true, window, cx),
+            _ => {
+                self.error = Some("Enter a valid HTTP(S) mirror URL.");
+                cx.notify();
+            }
+        }
+    }
+
+    fn change(&mut self, url: &str, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self.root.update(cx, |root, _| {
+            let daemon = root
+                .daemon
+                .as_mut()
+                .ok_or("Connect to the daemon to change mirrors.")?;
+            let result = daemon
+                .change_mirror(self.id, url, add)
+                .map_err(|_| "Could not send the mirror change.")?;
+            if !result.is_ok() {
+                return Err("The daemon rejected the mirror change.");
+            }
+            Ok(daemon.list_mirrors(self.id))
+        });
+        self.error = match result {
+            Ok(Ok(Ok(rows))) => {
+                self.rows = Some(rows);
+                if add {
+                    self.input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                None
+            }
+            Ok(Ok(Err(_))) => Some("Mirror changed. Reopen details to reload the list."),
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some("Download details closed."),
+        };
+        cx.notify();
+    }
+}
+
+impl Render for DetailsMirrors {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let Some(rows) = &self.rows else {
+            return div().into_any_element();
+        };
+        div()
+            .id("details-mirrors")
+            .debug_selector(|| "details-mirrors".into())
+            .px(px(REGION))
+            .pb(px(REGION))
+            .flex()
+            .flex_col()
+            .gap(px(INSET))
+            .child(Text::Title.style(div()).child("Mirrors"))
+            .when(rows.is_empty(), |section| {
+                section.child(
+                    Text::Help
+                        .style(div())
+                        .text_color(muted)
+                        .child("No mirrors added."),
+                )
+            })
+            .children(rows.clone().into_iter().map(|mirror| {
+                let url = mirror.url.clone();
+                h_flex()
+                    .gap(px(INSET))
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .child(Text::Body.style(div()).child(mirror.url))
+                            .child(
+                                Text::Help
+                                    .style(div())
+                                    .text_color(muted)
+                                    .child(mirror.status),
+                            )
+                            .when(!mirror.last_error.is_empty(), |row| {
+                                row.child(
+                                    Text::Help
+                                        .style(div())
+                                        .text_color(muted)
+                                        .child(mirror.last_error),
+                                )
+                            }),
+                    )
+                    .child(
+                        components::button(gpui_kit::SharedString::from(format!(
+                            "remove-mirror-{url}"
+                        )))
+                        .ghost()
+                        .caption("Remove")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.change(&url, false, window, cx),
+                        )),
+                    )
+            }))
+            .child(
+                h_flex()
+                    .gap(px(INSET))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(input_widget("details-mirror-url", &self.input)),
+                    )
+                    .child(
+                        components::button("details-add-mirror")
+                            .outline()
+                            .caption("Add mirror")
+                            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
+                    ),
+            )
+            .child(
+                Text::Help
+                    .style(div())
+                    .text_color(muted)
+                    .child("Changes to an active transfer apply on its next start or resume."),
+            )
+            .when_some(self.error, |section, error| {
+                section.child(Text::Help.style(div()).text_color(danger).child(error))
+            })
+            .into_any_element()
+    }
+}
 
 fn details_body(
     row: Option<&crate::model::DownloadRow>,
@@ -1859,6 +2048,51 @@ mod tests {
                 "ftp://example.com/file.zip"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn add_dialog_validates_mirror_field(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
+        draw(cx);
+        cx.simulate_input("https://primary.test/file");
+        cx.simulate_resize(gpui_kit::size(px(1000.), px(1100.)));
+        draw(cx);
+        cx.update(|window, cx| window.click("add-toggle-advanced", cx));
+        draw(cx);
+        assert!(cx.debug_bounds("add-mirror-urls").is_some());
+        click(cx, "add-mirror-urls");
+        cx.simulate_input("ftp://mirror.test/file");
+        draw(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.model.downloads.dialogs.add.mirror_urls(),
+                Err(DraftError::InvalidMirror)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn details_renders_mirrors(cx: &mut TestAppContext) {
+        let (root, cx) = crate::ui::add_root_window(cx);
+        root.update_in(cx, |_, window, cx| {
+            let weak = cx.entity().downgrade();
+            let section = cx.new(|cx| DetailsMirrors {
+                root: weak,
+                id: 1,
+                rows: Some(vec![crate::ipc::MirrorRecord {
+                    url: "https://mirror.test/file".into(),
+                    status: "rejected".into(),
+                    last_error: "Length mismatch".into(),
+                }]),
+                input: new_input(window, cx, "", ""),
+                error: None,
+            });
+            window.open_dialog(cx, move |dialog, _, _| dialog.child(section.clone()));
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("details-mirrors").is_some());
+        assert!(cx.debug_bounds("details-mirror-url").is_some());
     }
 
     #[gpui_kit::test]

@@ -279,6 +279,21 @@ impl DaemonClient {
         self.retry(|client| client.get_details(id))
     }
 
+    pub fn details_with_mirrors(&mut self, id: u32) -> ipc::Result<Option<ipc::DownloadDetails>> {
+        match self.retry(|client| client.get_details_with_mirrors(id)) {
+            Ok(details) => Ok(details),
+            Err(_) => self.details(id),
+        }
+    }
+
+    pub fn change_mirror(&mut self, id: u32, url: &str, add: bool) -> ipc::Result<ipc::IpcResult> {
+        self.retry(|client| client.change_mirror(id, url, add))
+    }
+
+    pub fn list_mirrors(&mut self, id: u32) -> ipc::Result<Vec<ipc::MirrorRecord>> {
+        self.retry(|client| client.list_mirrors(id))
+    }
+
     /// Run a command, reconnecting once if the socket desynchronized.
     fn retry<T>(&mut self, mut op: impl FnMut(&mut IpcClient) -> ipc::Result<T>) -> ipc::Result<T> {
         match op(&mut self.command) {
