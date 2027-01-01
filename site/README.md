@@ -29,3 +29,20 @@ Maintainer-only deployment procedure.
 Select **GitHub Actions** under **Settings → Pages → Build and deployment → Source**. The workflow deploys site changes pushed to `main` and refreshes the release snapshot after successful Release workflows. It can also run manually from **Actions → Deploy CDM landing page**. [GitHub Pages publishing documentation](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages)
 
 Every Pages deployment copies the published `apt/` tree from the `gh-pages` branch alongside the current site files. The release workflows update that tree.
+
+## Update the documentation
+
+The pages under `site/docs/` use the same fonts and theme as the landing page.
+They are served as static HTML, with JavaScript for search, the mobile menu,
+and clipboard buttons.
+
+Edit technical details in the repository Markdown. Page titles, short guides,
+and sidebar order live in `site/build-docs.py`. With Python-Markdown 3 installed,
+run the following command from the repository root and include the regenerated
+HTML and search index in your change.
+
+```sh
+python3 site/build-docs.py
+```
+
+The staging script copies the generated files. It has no Markdown dependency.

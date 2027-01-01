@@ -1,0 +1,677 @@
+[
+  {
+    "url": "./",
+    "title": "Overview",
+    "detail": "Download files from the desktop, terminal, or browser."
+  },
+  {
+    "url": "./#get-started",
+    "title": "Get started",
+    "detail": "Overview"
+  },
+  {
+    "url": "./#choose-how-to-download",
+    "title": "Choose how to download",
+    "detail": "Overview"
+  },
+  {
+    "url": "./#manage-cdm",
+    "title": "Manage cdm",
+    "detail": "Overview"
+  },
+  {
+    "url": "install.html",
+    "title": "Install",
+    "detail": "Choose a Linux package or the Windows 11 x64 installer."
+  },
+  {
+    "url": "install.html#windows-11-x64",
+    "title": "Windows 11 x64",
+    "detail": "Install"
+  },
+  {
+    "url": "install.html#debian-and-ubuntu-apt",
+    "title": "Debian and Ubuntu (APT)",
+    "detail": "Install"
+  },
+  {
+    "url": "install.html#downloaded-deb",
+    "title": "Downloaded DEB",
+    "detail": "Install"
+  },
+  {
+    "url": "install.html#fedora-copr",
+    "title": "Fedora (COPR)",
+    "detail": "Install"
+  },
+  {
+    "url": "install.html#arch-linux-pkgbuild",
+    "title": "Arch Linux (PKGBUILD)",
+    "detail": "Install"
+  },
+  {
+    "url": "install.html#portable-tarball-and-appimage",
+    "title": "Portable tarball and AppImage",
+    "detail": "Install"
+  },
+  {
+    "url": "install.html#update-cdm",
+    "title": "Update cdm",
+    "detail": "Install"
+  },
+  {
+    "url": "quick-start.html",
+    "title": "Quick start",
+    "detail": "Open cdm and add your first download."
+  },
+  {
+    "url": "quick-start.html#from-the-desktop",
+    "title": "From the desktop",
+    "detail": "Quick start"
+  },
+  {
+    "url": "quick-start.html#from-a-terminal",
+    "title": "From a terminal",
+    "detail": "Quick start"
+  },
+  {
+    "url": "quick-start.html#check-the-daemon",
+    "title": "Check the daemon",
+    "detail": "Quick start"
+  },
+  {
+    "url": "verification.html",
+    "title": "SHA-256 verification",
+    "detail": "Compare your download with the checksum for the same release."
+  },
+  {
+    "url": "verification.html#linux",
+    "title": "Linux",
+    "detail": "SHA-256 verification"
+  },
+  {
+    "url": "verification.html#windows-powershell",
+    "title": "Windows PowerShell",
+    "detail": "SHA-256 verification"
+  },
+  {
+    "url": "desktop.html",
+    "title": "Desktop app",
+    "detail": "Add transfers, organize queues, and find past downloads."
+  },
+  {
+    "url": "desktop.html#open-cdm",
+    "title": "Open cdm",
+    "detail": "Desktop app"
+  },
+  {
+    "url": "desktop.html#work-with-downloads",
+    "title": "Work with downloads",
+    "detail": "Desktop app"
+  },
+  {
+    "url": "desktop.html#desktop-settings",
+    "title": "Desktop settings",
+    "detail": "Desktop app"
+  },
+  {
+    "url": "desktop.html#browser-offers",
+    "title": "Browser offers",
+    "detail": "Desktop app"
+  },
+  {
+    "url": "cli.html",
+    "title": "CLI reference",
+    "detail": "Find the commands for downloads, settings, updates, and diagnostics."
+  },
+  {
+    "url": "cli.html#downloads",
+    "title": "Downloads",
+    "detail": "CLI reference"
+  },
+  {
+    "url": "cli.html#settings-and-history",
+    "title": "Settings and history",
+    "detail": "CLI reference"
+  },
+  {
+    "url": "cli.html#daemon-and-diagnostics",
+    "title": "Daemon and diagnostics",
+    "detail": "CLI reference"
+  },
+  {
+    "url": "cli.html#updates",
+    "title": "Updates",
+    "detail": "CLI reference"
+  },
+  {
+    "url": "browser.html",
+    "title": "Browser extensions",
+    "detail": "Install the extension, register its native host, and check the connection."
+  },
+  {
+    "url": "browser.html#browser-session-permissions",
+    "title": "Browser session permissions",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#register-on-windows",
+    "title": "Register on Windows",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#register-a-staged-build-or-a-separate-extension-copy",
+    "title": "Register a staged build or a separate extension copy",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#check-the-windows-browser-extension",
+    "title": "Check the Windows browser extension",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#install-chrome-or-chromium-on-linux",
+    "title": "Install Chrome or Chromium on Linux",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#install-firefox",
+    "title": "Install Firefox",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#build-the-extensions-for-development",
+    "title": "Build the extensions for development",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#install-edge-brave-opera-or-vivaldi-on-linux",
+    "title": "Install Edge, Brave, Opera, or Vivaldi on Linux",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#toolbar-handshake-and-progress",
+    "title": "Toolbar, handshake, and progress",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#detect-and-download-media",
+    "title": "Detect and download media",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#automatic-interception-settings",
+    "title": "Automatic interception settings",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#download-all-links-on-a-page",
+    "title": "Download all links on a page",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#refresh-a-download-url",
+    "title": "Refresh a download URL",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#remove-browser-integration-on-linux",
+    "title": "Remove browser integration on Linux",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "browser.html#troubleshooting",
+    "title": "Troubleshooting",
+    "detail": "Browser extensions"
+  },
+  {
+    "url": "media.html",
+    "title": "Media and streams",
+    "detail": "Download detected audio, video, HLS, DASH, and available YouTube formats."
+  },
+  {
+    "url": "media.html#direct-files-and-segmented-streams",
+    "title": "Direct files and segmented streams",
+    "detail": "Media and streams"
+  },
+  {
+    "url": "media.html#capture-and-acquisition",
+    "title": "Capture and acquisition",
+    "detail": "Media and streams"
+  },
+  {
+    "url": "media.html#native-remux-dependencies",
+    "title": "Native remux dependencies",
+    "detail": "Media and streams"
+  },
+  {
+    "url": "queues.html",
+    "title": "Queues and speed limits",
+    "detail": "Schedule downloads and cap bandwidth."
+  },
+  {
+    "url": "queues.html#queues-and-categories",
+    "title": "Queues and categories",
+    "detail": "Queues and speed limits"
+  },
+  {
+    "url": "queues.html#concurrent-downloads",
+    "title": "Concurrent downloads",
+    "detail": "Queues and speed limits"
+  },
+  {
+    "url": "queues.html#bandwidth-limit",
+    "title": "Bandwidth limit",
+    "detail": "Queues and speed limits"
+  },
+  {
+    "url": "queues.html#completion-actions",
+    "title": "Completion actions",
+    "detail": "Queues and speed limits"
+  },
+  {
+    "url": "refresh.html",
+    "title": "Refresh Download Address",
+    "detail": "Check whether a stopped download’s saved address redirects to a usable URL."
+  },
+  {
+    "url": "refresh.html#replace-a-download-url",
+    "title": "Replace a download URL",
+    "detail": "Refresh Download Address"
+  },
+  {
+    "url": "refresh.html#from-a-terminal",
+    "title": "From a terminal",
+    "detail": "Refresh Download Address"
+  },
+  {
+    "url": "configuration.html",
+    "title": "config.toml",
+    "detail": "Look up settings, defaults, and when changes take effect."
+  },
+  {
+    "url": "configuration.html#settings",
+    "title": "Settings",
+    "detail": "config.toml"
+  },
+  {
+    "url": "configuration.html#file-format",
+    "title": "File format",
+    "detail": "config.toml"
+  },
+  {
+    "url": "architecture.html",
+    "title": "Architecture",
+    "detail": "How the C daemon, Rust desktop app, and browser native host fit together."
+  },
+  {
+    "url": "architecture.html#c-daemon",
+    "title": "C daemon",
+    "detail": "Architecture"
+  },
+  {
+    "url": "architecture.html#rust-and-gpui-client",
+    "title": "Rust and GPUI client",
+    "detail": "Architecture"
+  },
+  {
+    "url": "architecture.html#browser-native-host",
+    "title": "Browser native host",
+    "detail": "Architecture"
+  },
+  {
+    "url": "architecture.html#platform-boundaries",
+    "title": "Platform boundaries",
+    "detail": "Architecture"
+  },
+  {
+    "url": "daemon.html",
+    "title": "Daemon startup",
+    "detail": "Control login startup on Linux and Windows."
+  },
+  {
+    "url": "daemon.html#windows",
+    "title": "Windows",
+    "detail": "Daemon startup"
+  },
+  {
+    "url": "daemon.html#linux",
+    "title": "Linux",
+    "detail": "Daemon startup"
+  },
+  {
+    "url": "daemon.html#control-login-startup",
+    "title": "Control login startup",
+    "detail": "Daemon startup"
+  },
+  {
+    "url": "daemon.html#optional-systemd-user-unit-linux",
+    "title": "Optional systemd user unit (Linux)",
+    "detail": "Daemon startup"
+  },
+  {
+    "url": "daemon.html#other-sessions",
+    "title": "Other sessions",
+    "detail": "Daemon startup"
+  },
+  {
+    "url": "daemon.html#upgrading-a-source-installation",
+    "title": "Upgrading a source installation",
+    "detail": "Daemon startup"
+  },
+  {
+    "url": "ipc.html",
+    "title": "IPC protocol",
+    "detail": "Local socket framing, protocol negotiation, and message types."
+  },
+  {
+    "url": "ipc.html#framing-and-negotiation",
+    "title": "Framing and negotiation",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#message-registry",
+    "title": "Message registry",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#update-messages-v19",
+    "title": "Update messages (v19)",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#configuration-messages-v18",
+    "title": "Configuration messages (v18)",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#named-queues",
+    "title": "Named queues",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#categories-and-history",
+    "title": "Categories and history",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#download-options-and-batch-add",
+    "title": "Download options and batch add",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#event-structs-and-subscriptions",
+    "title": "Event structs and subscriptions",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#browser-offer-struct",
+    "title": "Browser offer struct",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#browser-context-extension-protocol-v8",
+    "title": "Browser context extension (protocol v8)",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "ipc.html#download-address-recovery",
+    "title": "Download address recovery",
+    "detail": "IPC protocol"
+  },
+  {
+    "url": "troubleshooting.html",
+    "title": "Troubleshooting",
+    "detail": "Check the daemon, find logs, and diagnose browser handoff."
+  },
+  {
+    "url": "troubleshooting.html#check-the-installation",
+    "title": "Check the installation",
+    "detail": "Troubleshooting"
+  },
+  {
+    "url": "troubleshooting.html#find-logs",
+    "title": "Find logs",
+    "detail": "Troubleshooting"
+  },
+  {
+    "url": "troubleshooting.html#configure-logging",
+    "title": "Configure logging",
+    "detail": "Troubleshooting"
+  },
+  {
+    "url": "troubleshooting.html#browser-handoff",
+    "title": "Browser handoff",
+    "detail": "Troubleshooting"
+  },
+  {
+    "url": "troubleshooting.html#report-a-problem",
+    "title": "Report a problem",
+    "detail": "Troubleshooting"
+  },
+  {
+    "url": "build.html",
+    "title": "Build from source",
+    "detail": "Install the toolchain, build and test cdm, or produce a local package."
+  },
+  {
+    "url": "build.html#linux-dependencies",
+    "title": "Linux dependencies",
+    "detail": "Build from source"
+  },
+  {
+    "url": "build.html#build-and-test-on-linux",
+    "title": "Build and test on Linux",
+    "detail": "Build from source"
+  },
+  {
+    "url": "build.html#build-local-packages",
+    "title": "Build local packages",
+    "detail": "Build from source"
+  },
+  {
+    "url": "build.html#windows-development",
+    "title": "Windows development",
+    "detail": "Build from source"
+  },
+  {
+    "url": "changelog.html",
+    "title": "Changelog",
+    "detail": "Read the curated release history and find the notes for each GitHub release."
+  },
+  {
+    "url": "changelog.html#unreleased",
+    "title": "Unreleased",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#added",
+    "title": "Added",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#changed",
+    "title": "Changed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#062-rc2-2026-12-28",
+    "title": "0.6.2-rc2 - 2026-12-28",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#062-rc1-2026-12-24",
+    "title": "0.6.2-rc1 - 2026-12-24",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#061-rc1-2026-12-21",
+    "title": "0.6.1-rc1 - 2026-12-21",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#060-rc1-2026-12-21",
+    "title": "0.6.0-rc1 - 2026-12-21",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#removed",
+    "title": "Removed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#051-rc2-2026-12-15",
+    "title": "0.5.1-rc2 - 2026-12-15",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#051-rc1-2026-12-15",
+    "title": "0.5.1-rc1 - 2026-12-15",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#added_1",
+    "title": "Added",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#changed_1",
+    "title": "Changed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#fixed",
+    "title": "Fixed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#042-rc1-2026-12-11",
+    "title": "0.4.2-rc1 - 2026-12-11",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#changed_2",
+    "title": "Changed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#041-rc2-2026-12-08",
+    "title": "0.4.1-rc2 - 2026-12-08",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#removed_1",
+    "title": "Removed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#040-rc1-2026-12-04",
+    "title": "0.4.0-rc1 - 2026-12-04",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#added_2",
+    "title": "Added",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#changed_3",
+    "title": "Changed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#removed_2",
+    "title": "Removed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#security",
+    "title": "Security",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#031-rc1-2026-12-03",
+    "title": "0.3.1-rc1 - 2026-12-03",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#added_3",
+    "title": "Added",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#changed_4",
+    "title": "Changed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#fixed_1",
+    "title": "Fixed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#removed_3",
+    "title": "Removed",
+    "detail": "Changelog"
+  },
+  {
+    "url": "changelog.html#security_1",
+    "title": "Security",
+    "detail": "Changelog"
+  },
+  {
+    "url": "contributing.html",
+    "title": "Contributing",
+    "detail": "Prepare a change, run the checks, and open a pull request."
+  },
+  {
+    "url": "contributing.html#submit-a-change",
+    "title": "Submit a change",
+    "detail": "Contributing"
+  },
+  {
+    "url": "contributing.html#desktop-client-checks",
+    "title": "Desktop client checks",
+    "detail": "Contributing"
+  },
+  {
+    "url": "contributing.html#maintainer-references",
+    "title": "Maintainer references",
+    "detail": "Contributing"
+  },
+  {
+    "url": "security.html",
+    "title": "Security",
+    "detail": "Check supported releases and report vulnerabilities in private."
+  },
+  {
+    "url": "security.html#supported-versions",
+    "title": "Supported versions",
+    "detail": "Security"
+  },
+  {
+    "url": "security.html#report-a-vulnerability",
+    "title": "Report a vulnerability",
+    "detail": "Security"
+  },
+  {
+    "url": "security.html#response-process",
+    "title": "Response process",
+    "detail": "Security"
+  },
+  {
+    "url": "security.html#triage-and-severity",
+    "title": "Triage and severity",
+    "detail": "Security"
+  },
+  {
+    "url": "security.html#disclosure",
+    "title": "Disclosure",
+    "detail": "Security"
+  },
+  {
+    "url": "security.html#scope",
+    "title": "Scope",
+    "detail": "Security"
+  }
+]
