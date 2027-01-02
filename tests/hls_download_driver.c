@@ -3,6 +3,7 @@
 #include "../src/engine/engine_runner.h"
 #include "../src/persistence/db.h"
 #include "../src/platform/file_io.h"
+#include "../src/platform/ipc_protocol.h"
 #include "../src/utils/config.h"
 #include <stdio.h>
 #include <string.h>
@@ -62,7 +63,24 @@ static int run(int argc, char **argv) {
   if (argc == 6 &&
       (strcmp(argv[5], "pause") == 0 || strcmp(argv[5], "dash-pause") == 0))
     atomic_store(&d->pause_requested, true);
+  if (argc == 6 && strcmp(argv[5], "refresh") == 0) {
+    queue_manager_update_status(d->id, DOWNLOAD_ERROR);
+    RequestOptions fresh = {0};
+    if (queue_manager_replace_address(d->id, argv[1], &fresh, false) != IPC_RESULT_OK)
+      return 7;
+  }
   int rc = engine_run_download(d);
+  if (rc != 0 && argc == 6 && strcmp(argv[5], "dash-refresh-after-error") == 0) {
+    char url[2048];
+    int length = snprintf(url, sizeof(url), "%s?token=fresh", argv[1]);
+    if (length < 0 || (size_t)length >= sizeof(url))
+      return 7;
+    queue_manager_update_status(d->id, DOWNLOAD_ERROR);
+    RequestOptions fresh = {0};
+    if (queue_manager_replace_address(d->id, url, &fresh, false) != IPC_RESULT_OK)
+      return 7;
+    rc = engine_run_download(d);
+  }
   /* Exercise restart context recovery from an intentionally paused record. */
   if (rc == 0 && argc == 6 &&
       (strcmp(argv[5], "context") == 0 || strcmp(argv[5], "dash-context") == 0))

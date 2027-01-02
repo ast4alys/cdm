@@ -479,6 +479,14 @@ Test(hls, bounded_input_rejects_nul_invalid_utf8_and_segment_limit) {
   free(text);
 }
 
+Test(hls, parses_discontinuity_between_segments) {
+  HlsPlaylist p = parse("#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                        "#EXT-X-DISCONTINUITY-SEQUENCE:17\n#EXTINF:1,\na.ts\n"
+                        "#EXT-X-DISCONTINUITY\n#EXTINF:1,\nb.ts\n");
+  cr_assert_eq(p.segment_count, 2);
+  hls_playlist_free(&p);
+}
+
 Test(hls, deterministic_variant_tie_query_resolution_and_live_marker) {
   HlsPlaylist master =
       parse("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=50\nfirst.m3u8\n"

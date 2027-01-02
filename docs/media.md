@@ -48,8 +48,8 @@ verifies, or scans the file locally. It reports completion only after that work 
 |---|---|---|
 | Direct video and combined YouTube MP4 | `src/engine/engine_runner.c` ordinary HTTP engine | Requires a usable direct media URL; protected and blob URLs are unsupported by the ordinary HTTP engine. |
 | YouTube adaptive MP4 | `src/engine/youtube_download.c`, SABR parser and transfer helpers | Requires valid playing-browser context; in-process stream copy for combined output; no live/protected streams. |
-| HLS | `src/engine/hls.c`, `hls_parse()` and `hls_run_download()` | Finite VOD with `#EXT-X-ENDLIST`; automatic highest or explicit validated video variant; AES-128 identity keys, initialization maps and explicit or inherited byte ranges. Browser-selected video and companion audio playlists can be combined into MP4. The native remuxer can select alternate audio and WebVTT renditions whose segments share one timestamp translation. Live reload, discontinuities, DRM, and changing caption timestamp maps are outside the supported HLS layouts. |
-| DASH | `src/engine/dash.c`, `dash_parse_selected()` and `dash_run_download()` | Static single-period MPD with inherited BaseURL, SegmentTemplate, SegmentList with byte ranges, self-contained SegmentBase and finite timelines; automatic highest or explicit validated video/audio representation, first on ties. Selection is mixed into resume identity. One standalone WebVTT or SRT rendition can be selected for Matroska output. Dynamic or multi-period presentations, DRM, and external SegmentBase initialization/indexes are outside the supported DASH layouts. |
+| HLS | `src/engine/hls.c`, `hls_parse()` and `hls_run_download()` | VOD and bounded live or event capture; automatic highest or explicit validated video variant; AES-128 identity keys, initialization maps and explicit or inherited byte ranges. Browser-selected video and companion audio playlists can be combined into MP4. The native remuxer can select alternate audio and WebVTT renditions whose segments share one timestamp translation. Discontinuities join compatible epochs with rebased timestamps. DRM and changing caption timestamp maps are unsupported. |
+| DASH | `src/engine/dash.c`, `dash_parse_selected()` and `dash_run_download()` | Static and dynamic MPDs with compatible consecutive periods, inherited BaseURL, SegmentTemplate, SegmentList with byte ranges, self-contained SegmentBase and finite timelines; automatic highest or explicit validated video/audio representation, first on ties. Selection is mixed into resume identity. One standalone WebVTT or SRT rendition can be selected for Matroska output. Dynamic snapshots need an unambiguous numbered or timed segment window. DRM and external SegmentBase initialization/indexes are unsupported. |
 
 HLS and DASH accept bounded 1 MiB manifests and at most 4096 segments per
 track. HLS uses OpenSSL Crypto for AES-128 CBC; DASH parses XML with libxml2
@@ -61,6 +61,22 @@ a private NTFS stage tied to the job and reservation. DASH shares the HLS asset
 downloader across platforms and keeps separate resume state for each track.
 The resume journal tracks manifest layout, validators and SHA-256 digests.
 Missing or changed validators and damaged assets trigger another download.
+For live capture, CDM follows HLS media sequence numbers and DASH segment
+numbers or timeline timestamps. HLS finalizes on `#EXT-X-ENDLIST`. DASH polls
+using `minimumUpdatePeriod` and finalizes when the source returns a static
+snapshot. If a window advances past a missing segment, CDM publishes the
+verified prefix and reports **Partial capture**. DASH stages up to 64 captured
+epochs per job. Compatible codecs and track parameters are required at joins.
+
+The daemon accepts replacement manifest requests and matching SABR browser
+sessions while a job is active, paused, or failed. It installs active-job
+replacements after the worker stops. Replacement URLs and credentials stay in
+memory. When only signed query parameters change, saved finite-media segments
+can be reused if the origin confirms their strong entity tags and their local
+digests still match. A live HLS job restores its locally verified prefix even
+when the source has evicted those segments. DASH live epoch cursors and SABR
+buffered ranges survive retries and refreshes within the same daemon process.
+
 Browser context lives in memory and is lost on daemon restart. Per-download
 speed limits apply to HTTP, HLS, DASH, and YouTube SABR transfers alongside any
 configured global throttle.

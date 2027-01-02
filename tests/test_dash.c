@@ -440,3 +440,22 @@ Test(dash, explicit_video_audio_and_stale_selection) {
                                    &m, error, sizeof(error)),
                DASH_UNSUPPORTED);
 }
+
+Test(dash, parses_dynamic_window_with_period_updates) {
+  DashManifest m = parse_ok("<MPD type='dynamic' minimumUpdatePeriod='PT0.25S'>"
+      "<Period start='PT4S'><AdaptationSet contentType='video'><Representation bandwidth='1'>"
+      "<SegmentList startNumber='5'><SegmentURL media='5.mp4'/></SegmentList>"
+      "</Representation></AdaptationSet></Period></MPD>");
+  cr_assert_eq(m.video.segments[0].number, 5);
+  dash_manifest_free(&m);
+}
+
+Test(dash, parses_successive_periods_with_local_segment_numbering) {
+  DashManifest m = parse_ok("<MPD mediaPresentationDuration='PT4S'>"
+      "<Period duration='PT2S'><AdaptationSet contentType='video'><Representation bandwidth='1'>"
+      "<SegmentTemplate media='a-$Number$.m4s' duration='1'/></Representation></AdaptationSet></Period>"
+      "<Period start='PT2S'><AdaptationSet contentType='video'><Representation bandwidth='1'>"
+      "<SegmentTemplate media='b-$Number$.m4s' duration='1'/></Representation></AdaptationSet></Period></MPD>");
+  cr_assert_eq(m.video.segment_count, 2);
+  dash_manifest_free(&m);
+}

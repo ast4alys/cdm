@@ -10,4 +10,7 @@ int media_remux_native(const char *input, const char *audio, const char *subtitl
                        MuxerFormat format, const Download *download, int timeout,
                        const MuxerTrackMetadata *renditions);
 
+bool media_write_stream(FILE *input, FileHandle output, uint64_t *offset,
+                        const Download *download);
+
 #endif

@@ -1883,7 +1883,7 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
          (context.youtube_height != 0))) {
       expire_refresh_wait();
       bool refreshing = strncmp(proposed.request_id, "refresh-", 8) == 0;
-      bool armed = refresh_wait.id && !refresh_wait.captured && !media_kind &&
+      bool armed = refresh_wait.id && !refresh_wait.captured &&
           strncmp(proposed.request_id, refresh_wait.prefix, strlen(refresh_wait.prefix)) == 0;
       BrowserOfferSlot *slot = browser_find_request(proposed.request_id);
       if (slot && (strcmp(slot->offer.url, proposed.url) != 0 ||
@@ -1922,6 +1922,9 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
             slot->offer.offer_id = id;
             slot->touched_at = time(NULL);
             if (armed) {
+              context.media_kind = (DownloadMediaKind)media_kind;
+              if (youtube_itag)
+                snprintf(context.site_format_id, sizeof(context.site_format_id), "%u", youtube_itag);
               refresh_wait.captured = true;
               refresh_wait.result = queue_manager_replace_address(refresh_wait.id,
                   proposed.url, &context, false);

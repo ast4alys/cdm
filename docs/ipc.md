@@ -280,3 +280,10 @@ persistence failure yields ERROR and leaves the record unchanged. Partial
 resources with changed validators must be re-downloaded. Refresh leaves status,
 chunks, destination, and file contents unchanged; resume remains explicit.
 Legacy probes with browser context stop at redirects. The IPC handler runs those probes synchronously with curl timeouts.
+
+For HLS and DASH, message 83 installs a memory-only replacement manifest URL
+and request headers. An accepted replacement resumes a paused or failed job
+or is installed after an active worker yields. An armed capture through
+message 84 can also accept the existing SABR browser offer for the same video
+and selected format. Media refresh preserves the checkpoint and does not use
+the HTTP restart-on-validator-mismatch option.

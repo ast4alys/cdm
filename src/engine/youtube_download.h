@@ -24,6 +24,7 @@ typedef struct {
  * and a compatible MP4 audio track. No signed URL or cookies are persisted. */
 bool youtube_parse_player(const char *json, const char *video_id,
                           uint32_t selected_itag, YoutubeSelection *out);
+bool youtube_selection_identity(const YoutubeSelection *selection, char hex[65]);
 bool youtube_sequence_url(const char *base, unsigned sequence,
                           char *out, size_t capacity);
 

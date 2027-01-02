@@ -49,6 +49,7 @@ typedef struct RequestOptions {
   bool public_audio_context; // only a companion URL and optional public player origin
   char media_cover_base64[IPC_MEDIA_COVER_BASE64_MAX + 1];
   char media_title[385], media_author[257]; // optional browser metadata
+  char media_refresh_url[2048]; // memory-only replacement manifest address
   char hls_audio_url[2048]; // ephemeral companion playlist
   char youtube_sabr_url[2048]; // ephemeral, signed browser stream URL
   char youtube_request_b64[22000]; // ephemeral, includes playback token
@@ -146,6 +147,9 @@ typedef struct Download {
 
   struct CurlHeadCache *head_cache; // queue mutex; download-owned, never persisted
   RequestOptions *request;
+  void *media_checkpoint; // worker-owned, memory-only cursor and scratch files
+  void (*free_media_checkpoint)(void *);
+  RequestOptions *pending_media_request; // installed only after worker join
   bool requires_browser_context; // persisted marker for ephemeral HTTP credentials
   /* request is installed before publication or under the queue mutex. The engine
    * owns its reads until all curl workers join; terminal status then clears it. */
@@ -274,6 +278,13 @@ bool queue_manager_pause(uint32_t id);
 /** Request resume. Returns true if found. */
 bool queue_manager_resume(uint32_t id);
 /* Returns IpcResult. Probe without queue lock; commit only an unchanged snapshot. */
+void queue_manager_discard_media_checkpoint(Download *download);
+
+static inline const char *queue_manager_media_url(const Download *d) {
+  return d->request && d->request->media_refresh_url[0]
+             ? d->request->media_refresh_url : d->url;
+}
+void queue_manager_finish_media_refresh_locked(Download *d);
 bool queue_manager_refresh_source(uint32_t id, char source[2049]);
 int queue_manager_replace_address(uint32_t id, const char *url, const RequestOptions *session, bool force);
 int queue_manager_refresh_url(uint32_t id);

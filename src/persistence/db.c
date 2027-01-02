@@ -1141,6 +1141,18 @@ int db_set_schedule_paused(uint32_t id, bool paused) {
   return step == SQLITE_DONE && changed == 1 ? 0 : -1;
 }
 
+int db_resume_media_session(uint32_t id) {
+  const char *sql = "UPDATE downloads SET status='QUEUED',schedule_paused=0,"
+                    "requires_browser_context=1,last_error='' WHERE id=?";
+  sqlite3_stmt *stmt = NULL;
+  if (!db_ready() || sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK)
+    return -1;
+  bool ok = sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(g_db) == 1;
+  sqlite3_finalize(stmt);
+  return ok ? 0 : -1;
+}
+
 int db_resume_scheduled_download(uint32_t id) {
   if (!db_ready() || !id)
     return -1;

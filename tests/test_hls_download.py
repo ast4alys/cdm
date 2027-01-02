@@ -98,6 +98,12 @@ def main(driver, retry_only=False):
                     broken = True
                     fail_once.remove(self.path)
                 body = bodies.get(self.path)
+                if self.path in ("/live.m3u8", "/gap.m3u8"):
+                    body = bodies["/live.m3u8"]
+                    if counts.get(self.path, 0) > 1:
+                        seq = 3 if self.path == "/gap.m3u8" else 1
+                        body = (f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n"
+                                "#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n").encode()
             if self.path == "/denied.m3u8":
                 self.send_error(403)
                 return
@@ -436,10 +442,40 @@ def main(driver, retry_only=False):
                            "hls:v0.100|a0|s0", filename="media.mkv")
             assert rc != 0 and dest.read_bytes() == b""
 
+            rotated = root / "rotate"
+            bodies["/rotate.m3u8?token=old"] = bodies["/simple.m3u8"]
+            bodies["/rotate.m3u8?token=new"] = bodies["/simple.m3u8"]
+            fail.add("/b.ts")
+            rc, dest = run("/rotate.m3u8?token=old", rotated)
+            assert rc != 0
+            fail.remove("/b.ts")
+            not_modified.clear()
+            rc, dest = run("/rotate.m3u8?token=new", rotated, "refresh")
+            assert rc == 0 and dest.read_bytes() == bodies["/a.ts"] + bodies["/b.ts"]
+            assert "/a.ts" in not_modified, not_modified
+            with closing(sqlite3.connect(rotated / "db.sqlite")) as db:
+                assert "token=new" not in db.execute("SELECT url FROM downloads").fetchone()[0]
+
+            fixture = Path(__file__).parent / "fixtures/remux/audio.ts"
+            bodies["/epoch.ts"] = fixture.read_bytes()
+            bodies["/epochs.m3u8"] = (
+                b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1,\nepoch.ts\n"
+                b"#EXT-X-DISCONTINUITY\n#EXTINF:1,\nepoch.ts\n#EXT-X-ENDLIST\n")
+            rc, dest = run("/epochs.m3u8", root / "epochs", filename="media.mp4")
+            assert rc == 0 and dest.stat().st_size > 0, rc
+            if ffprobe:
+                original = packets(ffprobe, fixture)
+                joined = packets(ffprobe, dest)
+                assert len(joined) == 2 * len(original), len(joined)
+                timestamps = [float(packet["dts_time"]) for packet in joined]
+                assert all(a < b for a, b in zip(timestamps, timestamps[1:])), timestamps
+
             rc, dest = run("/live.m3u8", root / "live")
-            assert rc == -9 and dest.read_bytes() == b""
-            with closing(sqlite3.connect(root / "live" / "db.sqlite")) as db:
-                assert "Live HLS" in db.execute(
+            assert rc == 0 and dest.read_bytes() == bodies["/a.ts"] + bodies["/b.ts"]
+            rc, dest = run("/gap.m3u8", root / "gap")
+            assert rc != 0 and dest.read_bytes() == bodies["/a.ts"]
+            with closing(sqlite3.connect(root / "gap" / "db.sqlite")) as db:
+                assert "Partial" in db.execute(
                     "SELECT last_error FROM downloads").fetchone()[0]
             rc, _ = run("/denied.m3u8", root / "denied")
             assert rc == -10

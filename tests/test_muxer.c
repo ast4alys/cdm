@@ -75,7 +75,53 @@ static void make_source(FILE *file, const uint8_t *samples, size_t size) {
   avio_context_free(&io);
 }
 
+static void test_epoch_join(void) {
+  FILE *epochs[] = {fopen(CDM_TEST_FIXTURE_DIR "/remux/audio.ts", "rb"),
+                    fopen(CDM_TEST_FIXTURE_DIR "/remux/audio.ts", "rb")};
+  FILE *out = tmpfile();
+  CHECK(epochs[0] && epochs[1] && out);
+  MuxerOptions options = {.format = MUXER_MATROSKA};
+  CHECK(muxer_join_epochs(epochs, 2, out, &options) == MUXER_OK);
+  rewind(out);
+  AVFormatContext *ctx = avformat_alloc_context();
+  uint8_t *buffer = av_malloc(4096);
+  CHECK(ctx && buffer);
+  AVIOContext *io = avio_alloc_context(buffer, 4096, 0, out, read_packet, NULL, NULL);
+  CHECK(io);
+  ctx->pb = io;
+  ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+  CHECK(avformat_open_input(&ctx, NULL, NULL, NULL) == 0);
+  CHECK(ctx->nb_streams == 1);
+  AVPacket *pkt = av_packet_alloc();
+  CHECK(pkt);
+  int count = 0;
+  int64_t last = INT64_MIN;
+  while (av_read_frame(ctx, pkt) == 0) {
+    CHECK(pkt->dts > last);
+    last = pkt->dts;
+    ++count;
+    av_packet_unref(pkt);
+  }
+  CHECK(count == 24);
+  av_packet_free(&pkt);
+  avformat_close_input(&ctx);
+  av_freep(&io->buffer);
+  avio_context_free(&io);
+  fclose(out);
+  fclose(epochs[1]);
+
+  rewind(epochs[0]);
+  epochs[1] = fopen(CDM_TEST_FIXTURE_DIR "/remux/video.webm", "rb");
+  out = tmpfile();
+  CHECK(epochs[1] && out);
+  CHECK(muxer_join_epochs(epochs, 2, out, &options) == MUXER_UNSUPPORTED);
+  fclose(out);
+  fclose(epochs[0]);
+  fclose(epochs[1]);
+}
+
 int main(void) {
+  test_epoch_join();
   /* PCM stereo, 8 kHz, two sample frames. */
   static const unsigned char samples[] = {0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0};
   static const char srt[] = "1\n00:00:01,000 --> 00:00:02,000\nSample caption\n\n";

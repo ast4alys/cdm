@@ -12,6 +12,20 @@
 #include <unistd.h>
 #endif
 
+bool media_write_stream(FILE *input, FileHandle output, uint64_t *offset,
+                        const Download *download) {
+  unsigned char buffer[32768];
+  while (!atomic_load(&download->cancel_requested) && !atomic_load(&download->pause_requested)) {
+    size_t n = fread(buffer, 1, sizeof(buffer), input);
+    if (!n)
+      return feof(input) && !ferror(input);
+    if (*offset > (uint64_t)INT64_MAX - n || file_pwrite(output, buffer, n, *offset) != 0)
+      return false;
+    *offset += n;
+  }
+  return false;
+}
+
 static FILE *staged_file(const char *path, bool write) {
 #ifdef _WIN32
   /* The caller holds identity-checked stage guards over these paths. */

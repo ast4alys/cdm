@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "../platform/file_io.h"
+#include "youtube_sabr.h"
 
 /* One bounded server response, backed by private temporary storage. */
 typedef struct {
@@ -31,6 +32,9 @@ typedef struct {
   uint64_t end_ms, bytes;
   bool initialized, has_segment, has_end;
 } YoutubeTrackState;
+
+size_t youtube_buffered_ranges(const YoutubeTrackState *video, const YoutubeTrackState *audio,
+                               const SabrFormatId formats[2], SabrBufferedRange ranges[2]);
 
 /* Project the combined size from each track's completed and final segment
  * numbers. Returns zero until both tracks have usable samples. */

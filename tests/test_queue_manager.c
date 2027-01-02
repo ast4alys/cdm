@@ -337,3 +337,47 @@ Test(queue_manager, snapshot_active_progress) {
   queue_manager_remove(id1);
   queue_manager_remove(id2);
 }
+
+Test(queue_manager, refreshes_manifest_credentials_without_persisting_or_resetting_progress) {
+  cr_assert_eq(db_init(":memory:"), 0);
+  const char *url = "https://media.example/live/track.m3u8";
+  const char *path = "/tmp/cdm-refresh-track.ts";
+  RequestOptions original = {.media_kind = DOWNLOAD_MEDIA_HLS};
+  memset(original.expected_sha256, 'a', 64);
+  uint32_t id = queue_manager_add(url, path, &original);
+  cr_assert_eq(db_insert_download(id, url, path, &original), 0);
+  Download *d = queue_manager_find_by_id(id);
+  d->status = DOWNLOAD_PAUSED;
+  atomic_store(&d->bytes_downloaded, 42);
+  RequestOptions fresh = {0};
+  strcpy(fresh.extra_headers, "Authorization: Bearer ephemeral");
+  cr_assert_eq(queue_manager_replace_address(id, "https://media.example/live/track.m3u8?sig=replacement",
+                                             &fresh, false), IPC_RESULT_OK);
+  cr_assert_eq(d->status, DOWNLOAD_QUEUED);
+  cr_assert_eq(atomic_load(&d->bytes_downloaded), 42);
+  cr_assert(d->requires_browser_context && d->request->browser_context);
+  cr_assert_str_eq(d->request->extra_headers, fresh.extra_headers);
+  cr_assert_str_eq(d->request->expected_sha256, original.expected_sha256);
+  uint32_t found = 0;
+  cr_assert_eq(db_find_active_by_url(url, &found), 1);
+  cr_assert_eq(found, id);
+  d->status = DOWNLOAD_ACTIVE;
+  d->worker_owned = true;
+  strcpy(fresh.extra_headers, "Authorization: Bearer next");
+  const char *next = "https://media.example/live/track.m3u8?sig=next";
+  cr_assert_eq(queue_manager_replace_address(id, next, &fresh, false), IPC_RESULT_OK);
+  cr_assert(atomic_load(&d->pause_requested));
+  cr_assert_str_eq(d->request->extra_headers, "Authorization: Bearer ephemeral");
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  d->worker_owned = false;
+  d->status = DOWNLOAD_PAUSED;
+  queue_manager_finish_media_refresh_locked(d);
+  dm_mutex_unlock(mutex);
+  cr_assert_eq(d->status, DOWNLOAD_QUEUED);
+  cr_assert_str_eq(d->request->extra_headers, fresh.extra_headers);
+  cr_assert_eq(atomic_load(&d->bytes_downloaded), 42);
+  cr_assert_not(atomic_load(&d->pause_requested));
+  queue_manager_remove(id);
+  db_close();
+}

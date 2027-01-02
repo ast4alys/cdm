@@ -46,7 +46,7 @@ typedef struct {
 typedef struct {
   char url[HLS_URL_MAX];
   double duration; // seconds
-  uint64_t sequence;
+  uint64_t sequence, discontinuity_sequence;
   HlsByteRange range;
   HlsKey key; // snapshot at segment, independent of subsequent key rotations
   size_t map_index; // HLS_NO_MAP, or index into playlist maps
@@ -99,7 +99,7 @@ typedef struct {
  * stays zero; optional error contains a bounded description without URLs.
  * Media playlists need TARGETDURATION and at least one segment; ENDLIST is
  * reported, not required (live capture/reload is a downloader policy).
- * Byte ranges are supported. Discontinuities, I-frame-only and DRM are
+ * Byte ranges and discontinuity sequence markers are supported. I-frame-only and DRM are
  * unsupported. Unknown advisory tags are ignored per RFC 8216; no live/LL-HLS
  * reconstruction. Master catalogs retain at most 32 video variants, 16 audio
  * renditions and 16 subtitle renditions; exceeding a bound returns HLS_LIMIT.

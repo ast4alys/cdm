@@ -140,6 +140,19 @@ static int download_thread_fn(void *arg) {
     return rc;
   }
 
+  if (rc == ENGINE_PARTIAL_CAPTURE) {
+    dl->retry_count = 0;
+    dl->next_retry_at = 0;
+    queue_manager_set_site_error(dl->id,
+        "Partial capture: the live window advanced past a missing segment");
+    db_update_status(dl->id, "ERROR");
+    queue_manager_update_status(dl->id, DOWNLOAD_ERROR);
+    ipc_broadcast_status(dl->id, "Partial capture", dl->progress);
+    dm_notify_send(tr("notify.download_failed"), basename_of(dl->dest_path),
+                   DM_NOTIFY_ERROR);
+    return rc;
+  }
+
   /* Verification failure (checksum / size mismatch) – not retryable. */
   if (rc == -2) {
     dl->retry_count = 0;
@@ -269,6 +282,7 @@ static void reap_finished_workers(void) {
     dm_mutex_lock(mutex);
     checkpoint_usage_locked(worker->download, time(NULL));
     worker->download->worker_owned = false;
+    queue_manager_finish_media_refresh_locked(worker->download);
     worker->download = NULL;
     dm_mutex_unlock(mutex);
     worker->download_id = 0;

@@ -20,6 +20,31 @@ def main(driver):
     bodies["/packed.mp4"] = b"xxINITabcdefghxx"
     bodies["/packed.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><BaseURL>packed.mp4</BaseURL><SegmentList><Initialization range="2-5"/><SegmentURL mediaRange="6-9"/><SegmentURL mediaRange="10-13"/></SegmentList></Representation></AdaptationSet></Period></MPD>"""
     bodies["/single-file.mpd"] = b"""<MPD><Period><AdaptationSet contentType="video"><Representation bandwidth="100"><BaseURL>packed.mp4</BaseURL><SegmentBase indexRange="6-9"><Initialization range="0-5"/></SegmentBase></Representation></AdaptationSet></Period></MPD>"""
+    clip = (Path(__file__).parent / "fixtures/sabr/video.mp4").read_bytes()
+    for n in range(1, 6):
+        bodies[f"/epoch{n}.mp4"] = clip
+    def period(number, start=None):
+        time = f' start="PT{start}S" duration="PT1S"' if start is not None else ""
+        return (f'<Period{time}><AdaptationSet contentType="video"><Representation bandwidth="100">'
+                f'<SegmentList startNumber="{number}" duration="1"><SegmentURL media="epoch{number}.mp4"/>'
+                '</SegmentList></Representation></AdaptationSet></Period>').encode()
+    def live_window(number, final=False):
+        root = b"<MPD>" if final else b'<MPD type="dynamic" minimumUpdatePeriod="PT0.1S">'
+        return root + period(number) + b"</MPD>"
+    bodies["/periods.mpd"] = b"<MPD>" + period(1, 0) + period(2, 1) + b"</MPD>"
+    bodies["/broken-period.mpd"] = bodies["/periods.mpd"].replace(b"epoch2.mp4", b"absent.mp4")
+    updates = {"/poll.mpd": [live_window(1), live_window(1), live_window(2, True)],
+               "/gap.mpd": [live_window(1), live_window(4, True)]}
+    def timed_window(number, final=False):
+        start = number - 1
+        return (live_window(number, final)
+                .replace(f'startNumber="{number}" duration="1">'.encode(),
+                         f'><SegmentTimeline><S t="{start}" d="1"/></SegmentTimeline>'.encode()))
+
+    updates["/timeline.mpd"] = [timed_window(1), timed_window(2, True)]
+    bodies.update({path: values[0] for path, values in updates.items()})
+    bodies["/refresh-gap.mpd"] = live_window(1)
+    bodies["/refresh-gap.mpd?token=fresh"] = live_window(4, True)
     counts = {}
     requests = []
     not_modified = []
@@ -30,7 +55,8 @@ def main(driver):
             if self.path not in bodies:
                 self.send_error(404)
                 return
-            if self.path == "/denied.mpd":
+            if self.path == "/denied.mpd" or (
+                    self.path == "/refresh-gap.mpd" and counts.get(self.path, 0) > 0):
                 self.send_error(403)
                 return
             if self.path == "/audio.m4a" and fail_audio:
@@ -39,6 +65,9 @@ def main(driver):
             if not head:
                 counts[self.path] = counts.get(self.path, 0) + 1
             data = bodies[self.path]
+            if self.path in updates:
+                snapshots = updates[self.path]
+                data = snapshots[min(counts.get(self.path, 1) - 1, len(snapshots) - 1)]
             byte_range = self.headers.get("Range")
             if not head and self.headers.get("If-None-Match") == '"fixture-v1"':
                 not_modified.append(self.path)
@@ -103,9 +132,43 @@ def main(driver):
             assert [request for request in requests if request[1] == "/packed.mp4"] == [
                 ("GET", "/packed.mp4", None)]
 
+            for source, result_code, captured in (("periods", 0, 2), ("poll", 0, 2),
+                                                  ("timeline", 0, 2), ("gap", -13, 1)):
+                epoch_counts = [counts.get(f"/epoch{n}.mp4", 0) for n in range(1, 6)]
+                folder = root / source
+                rc, error = attempt(folder, "/definitely/missing", manifest=f"/{source}.mpd")
+                assert rc == result_code, (source, rc, error)
+                fetched = [counts.get(f"/epoch{n}.mp4", 0) - epoch_counts[n - 1] for n in range(1, 6)]
+                assert fetched == [1] * captured + [0] * (5 - captured), (source, fetched)
+                with closing(sqlite3.connect(folder / "db.sqlite")) as db:
+                    destination = Path(db.execute("SELECT dest_path FROM downloads").fetchone()[0])
+                assert destination.stat().st_size > 0
+                ffprobe = shutil.which("ffprobe")
+                if ffprobe:
+                    frames = subprocess.check_output([ffprobe, "-v", "error", "-count_packets",
+                        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(destination)], text=True)
+                    input_frames = subprocess.check_output([ffprobe, "-v", "error", "-count_packets",
+                        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0",
+                        str(Path(__file__).parent / "fixtures/sabr/video.mp4")], text=True)
+                    assert int(frames.strip()) == captured * int(input_frames.strip()), (source, frames)
+            broken = root / "broken-period"
+            rc, error = attempt(broken, "/definitely/missing", manifest="/broken-period.mpd")
+            assert rc != 0, error
+            assert (broken / "output.mp4").stat().st_size == 0
+            refreshed = root / "refresh-gap"
+            before = counts["/epoch1.mp4"]
+            rc, error = attempt(refreshed, "/definitely/missing", "dash-refresh-after-error",
+                                manifest="/refresh-gap.mpd")
+            assert rc == -13, (rc, error)
+            assert counts["/epoch1.mp4"] == before + 1
+            assert counts.get("/epoch4.mp4", 0) == 0
+            with closing(sqlite3.connect(refreshed / "db.sqlite")) as db:
+                destination, stored_url = db.execute("SELECT dest_path, url FROM downloads").fetchone()
+            assert Path(destination).stat().st_size > 0
+            assert "token=fresh" not in stored_url
             missing = root / "missing"
             rc, _ = attempt(root / "live", "/definitely/missing", manifest="/live.mpd")
-            assert rc == -9, "dynamic DASH must fail without scheduler retries"
+            assert rc == -9, "unnumbered, untimed dynamic lists have no stable cursor"
             with closing(sqlite3.connect(root / "live" / "db.sqlite")) as db:
                 assert "dynamic MPD" in db.execute(
                     "SELECT last_error FROM downloads").fetchone()[0]
@@ -164,6 +227,17 @@ def main(driver):
             fixtures = Path(__file__).parent / "fixtures"
             v, a = fixtures / "sabr" / "video.mp4", fixtures / "sabr" / "audio.m4a"
             bodies["/video.mp4"], bodies["/audio.m4a"] = v.read_bytes(), a.read_bytes()
+            adaptations = bodies["/main.mpd"].split(b"<Period>", 1)[1].split(b"</Period>", 1)[0]
+            bodies["/paired-periods.mpd"] = b"<MPD>" + b"".join(
+                f'<Period start="PT{index}S" duration="PT1S">'.encode()
+                + adaptations + b"</Period>" for index in range(2)
+            ) + b"</MPD>"
+            paired = root / "paired-periods"
+            rc, error = attempt(paired, "/definitely/missing", manifest="/paired-periods.mpd")
+            assert rc == 0, error
+            with closing(sqlite3.connect(paired / "db.sqlite")) as db:
+                joined, companion = db.execute("SELECT dest_path, companion_path FROM downloads").fetchone()
+            assert companion == "" and Path(joined).read_bytes()[4:8] == b"ftyp"
             row = run(root / "merged", "/definitely/missing")
             assert row[1] == ""
             assert Path(row[0]).read_bytes()[4:8] == b"ftyp"

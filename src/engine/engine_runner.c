@@ -673,13 +673,14 @@ static int engine_run_download_impl(struct Download *d) {
   if (adaptive && (!d->reserved_file || current_size != 0))
     return -3;
 #endif
-  if (d->media_kind == DOWNLOAD_MEDIA_HLS) {
-    int rc = hls_run_download(d);
-    return rc == 0 ? scan_published_outputs(d) : rc;
-  }
-  if (d->media_kind == DOWNLOAD_MEDIA_DASH) {
-    int rc = dash_run_download(d);
-    return rc == 0 ? scan_published_outputs(d) : rc;
+  if (d->media_kind == DOWNLOAD_MEDIA_HLS || d->media_kind == DOWNLOAD_MEDIA_DASH) {
+    int rc = d->media_kind == DOWNLOAD_MEDIA_HLS ? hls_run_download(d) : dash_run_download(d);
+    if (rc == 0 || rc == ENGINE_PARTIAL_CAPTURE) {
+      int scanned = scan_published_outputs(d);
+      if (scanned != 0)
+        return scanned;
+    }
+    return rc;
   }
   if (youtube) {
     int rc = youtube_run_download(d);

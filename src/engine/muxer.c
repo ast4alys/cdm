@@ -526,11 +526,72 @@ static MuxerResult copy_packets(AVFormatContext *output, Source *sources,
   return MUXER_INTERRUPTED;
 }
 
+static bool compatible_epoch(const AVFormatContext *a, const AVFormatContext *b) {
+  if (a->nb_streams != b->nb_streams)
+    return false;
+  for (unsigned i = 0; i < a->nb_streams; ++i) {
+    const AVCodecParameters *x = a->streams[i]->codecpar, *y = b->streams[i]->codecpar;
+    if (x->codec_type != y->codec_type || x->codec_id != y->codec_id ||
+        x->format != y->format || x->width != y->width || x->height != y->height ||
+        x->sample_rate != y->sample_rate ||
+#if LIBAVCODEC_VERSION_MAJOR >= 59
+        av_channel_layout_compare(&x->ch_layout, &y->ch_layout) != 0 ||
+#else
+        x->channel_layout != y->channel_layout || x->channels != y->channels ||
+#endif
+        x->extradata_size != y->extradata_size ||
+        (x->extradata_size && memcmp(x->extradata, y->extradata, x->extradata_size)))
+      return false;
+  }
+  return true;
+}
+
+static MuxerResult append_epoch(Source *source, AVFormatContext *output,
+                                MuxerControl *control, int64_t *next_us) {
+  int64_t origin = AV_NOPTS_VALUE, start = *next_us;
+  while (!interrupted(control)) {
+    int rc = read_next(source);
+    if (rc == AVERROR_EOF)
+      return origin == AV_NOPTS_VALUE ? MUXER_INVALID_INPUT : MUXER_OK;
+    if (rc < 0)
+      return MUXER_INVALID_INPUT;
+    AVPacket *pkt = source->packet;
+    int idx = pkt->stream_index;
+    AVRational tb = source->media->streams[idx]->time_base;
+    av_packet_rescale_ts(pkt, tb, AV_TIME_BASE_Q);
+    if (pkt->dts == AV_NOPTS_VALUE || (pkt->flags & AV_PKT_FLAG_CORRUPT))
+      return MUXER_INVALID_INPUT;
+    if (origin == AV_NOPTS_VALUE)
+      origin = pkt->dts;
+    if (!shift_time(&pkt->dts, -origin) || !shift_time(&pkt->pts, -origin) ||
+        !shift_time(&pkt->dts, start) || !shift_time(&pkt->pts, start))
+      return MUXER_INVALID_INPUT;
+    pkt->stream_index = source->stream_map[idx];
+    AVRational output_base = output->streams[pkt->stream_index]->time_base;
+    int64_t end = FFMAX(pkt->dts, pkt->pts);
+    int64_t tick = av_rescale_q_rnd(1, output_base, AV_TIME_BASE_Q, AV_ROUND_UP);
+    if (!shift_time(&end, FFMAX(pkt->duration, tick)))
+      return MUXER_INVALID_INPUT;
+    *next_us = FFMAX(*next_us, end);
+    av_packet_rescale_ts(pkt, AV_TIME_BASE_Q, output_base);
+    pkt->pos = -1;
+    if (av_interleaved_write_frame(output, pkt) < 0)
+      return MUXER_IO_ERROR;
+  }
+  return MUXER_INTERRUPTED;
+}
+
+static void close_source(Source *source) {
+  av_packet_free(&source->packet);
+  avformat_close_input(&source->media);
+  free_io(&source->io);
+}
+
 static MuxerResult copy_media(const MuxerInput *inputs, size_t count,
                               FILE *output_file, const MuxerOptions *options,
                               int64_t timeout_us, MediaSample *sample,
-                              const MediaSampleRole *roles) {
-  static const char *const formats[] = {"mp4", "matroska", "webm", "ipod"};
+                              const MediaSampleRole *roles, FILE *const *epochs, size_t epoch_count) {
+  static const char *const formats[] = {"mp4", "matroska", "webm", "ipod", "mpegts"};
   if (!inputs || !count || count > MAX_INPUTS || !output_file || !options ||
       (unsigned)options->format >= sizeof(formats) / sizeof(*formats))
     return MUXER_INVALID_INPUT;
@@ -574,7 +635,27 @@ static MuxerResult copy_media(const MuxerInput *inputs, size_t count,
   }
   if (write_pictures(output) < 0)
     goto cleanup;
-  result = copy_packets(output, sources, count, &control);
+  if (epochs) {
+    int64_t next_us = 0;
+    result = append_epoch(&sources[0], output, &control, &next_us);
+    for (size_t i = 1; i < epoch_count && result == MUXER_OK; ++i) {
+      AVFormatContext *layout = NULL;
+      Source source = {0};
+      if (avformat_alloc_output_context2(&layout, NULL, formats[options->format], NULL) < 0) {
+        result = MUXER_IO_ERROR;
+        break;
+      }
+      result = open_source(&source, &(MuxerInput){.file = epochs[i]}, layout, &control, SAMPLE_AV);
+      if (result == MUXER_OK && !compatible_epoch(sources[0].media, source.media))
+        result = MUXER_UNSUPPORTED;
+      if (result == MUXER_OK)
+        result = append_epoch(&source, output, &control, &next_us);
+      close_source(&source);
+      avformat_free_context(layout);
+    }
+  } else {
+    result = copy_packets(output, sources, count, &control);
+  }
   if (result == MUXER_OK && sample &&
       (control.saw_audio_packet != !!sample->av.audio.codec[0] ||
        control.saw_video_packet != !!sample->av.video.codec[0] ||
@@ -590,19 +671,29 @@ cleanup:
   if (interrupted(&control))
     result = MUXER_INTERRUPTED;
   for (size_t i = 0; i < count; ++i) {
-    av_packet_free(&sources[i].packet);
-    avformat_close_input(&sources[i].media);
-    free_io(&sources[i].io);
+    close_source(&sources[i]);
   }
   avformat_free_context(output);
   free_io(&io);
   return result;
 }
 
+MuxerResult muxer_join_epochs(FILE *const *epochs, size_t count, FILE *output,
+                              const MuxerOptions *options) {
+  if (!epochs || !count || !options)
+    return MUXER_INVALID_INPUT;
+  for (size_t i = 0; i < count; ++i)
+    if (!epochs[i] || epochs[i] == output)
+      return MUXER_INVALID_INPUT;
+  MuxerInput first = {.file = epochs[0]};
+  return copy_media(&first, 1, output, options, (int64_t)options->timeout_sec * AV_TIME_BASE,
+                    NULL, NULL, epochs, count);
+}
+
 MuxerResult muxer_copy(const MuxerInput *inputs, size_t count, FILE *output_file,
                       const MuxerOptions *options) {
   int64_t timeout = options ? (int64_t)options->timeout_sec * AV_TIME_BASE : 0;
-  return copy_media(inputs, count, output_file, options, timeout, NULL, NULL);
+  return copy_media(inputs, count, output_file, options, timeout, NULL, NULL, NULL, 0);
 }
 
 MuxerResult media_mux_verified(const MuxerInput *inputs, const MediaSampleRole *roles,
@@ -612,7 +703,7 @@ MuxerResult media_mux_verified(const MuxerInput *inputs, const MediaSampleRole *
     return MUXER_INVALID_INPUT;
   MediaSample actual = {0};
   int64_t timeout = (int64_t)options->timeout_sec * AV_TIME_BASE;
-  MuxerResult result = copy_media(inputs, count, output, options, timeout, &actual, roles);
+  MuxerResult result = copy_media(inputs, count, output, options, timeout, &actual, roles, NULL, 0);
   if (result == MUXER_OK && (actual.av.audio.codec[0] != '\0') != audio_expected)
     return MUXER_INVALID_INPUT;
   return result;
@@ -629,7 +720,7 @@ bool media_mux_sample(const MuxerInput *inputs, const MediaSampleRole *roles,
   MediaSample verified = {0};
   MuxerOptions options = {.format = format, .cancel = cancel};
   if (copy_media(inputs, count, output, &options, (int64_t)timeout_ms * 1000,
-                 &verified, roles) != MUXER_OK)
+                 &verified, roles, NULL, 0) != MUXER_OK)
     return false;
   *sample = verified;
   return true;

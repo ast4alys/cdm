@@ -687,6 +687,7 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
   bool explicit_iv = false, header = false, media_tags = false;
   bool version_seen = false, target_seen = false, sequence_seen = false;
   bool pending_segment = false, pending_variant = false;
+  uint64_t discontinuity = 0;
   HlsVariant variant = {0};
   HlsByteRange segment_range = {0};
   bool implicit_range = false;
@@ -773,6 +774,7 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
         segment_range = (HlsByteRange){0};
         implicit_range = false;
         segment->duration = segment_duration;
+        segment->discontinuity_sequence = discontinuity;
         segment->sequence = p.media_sequence + p.segment_count;
         segment->map_index = map_index;
         segment->key = key;
@@ -999,9 +1001,20 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
       }
       media_tags = true;
     } else if (strcmp(line, "#EXT-X-DISCONTINUITY-SEQUENCE") == 0) {
-      p.has_discontinuity_sequence = true;
-    } else if (strcmp(line, "#EXT-X-DISCONTINUITY") == 0 ||
-               strcmp(line, "#EXT-X-I-FRAMES-ONLY") == 0 ||
+      if (p.is_master || p.has_discontinuity_sequence || p.segment_count ||
+          !value || !integer(value, &discontinuity)) {
+        result = HLS_INVALID;
+        break;
+      }
+      p.has_discontinuity_sequence = media_tags = true;
+    } else if (strcmp(line, "#EXT-X-DISCONTINUITY") == 0) {
+      if (p.is_master || value || discontinuity == UINT64_MAX) {
+        result = HLS_INVALID;
+        break;
+      }
+      discontinuity++;
+      p.has_discontinuity_sequence = media_tags = true;
+    } else if (strcmp(line, "#EXT-X-I-FRAMES-ONLY") == 0 ||
                strcmp(line, "#EXT-X-GAP") == 0 ||
                strcmp(line, "#EXT-X-SKIP") == 0) {
       result = HLS_UNSUPPORTED;
@@ -1044,6 +1057,7 @@ HlsResult hls_parse(const char *text, size_t length, const char *base_url,
 #include "../utils/log.h"
 #include "../utils/path.h"
 #include "worker_pool.h"
+#include "engine_runner.h"
 #include "finalize.h"
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -1071,7 +1085,9 @@ typedef struct {
   Download *download;
 } HlsBody;
 typedef struct {
-  bool valid;
+  uint64_t sequence, epoch;
+  bool valid, init;
+  char layout[65];
   char sha256[65], key_sha256[65], etag[256], modified[128];
 } HlsSaved;
 typedef struct {
@@ -1096,6 +1112,9 @@ typedef struct {
   HlsSaved *saved;
   HlsEstimate *estimate;
   size_t count, parallel;
+  bool live;
+  const char *live_identity;
+  char resume_layout[65];
 
   dm_mutex_t mutex;
   size_t next, pending;
@@ -1167,7 +1186,7 @@ static bool same_origin(const char *a, const char *b) {
 
 static bool context_allows(const Download *d, const RequestContext *ctx,
                            const char *url) {
-  return !ctx->sensitive || same_origin(d->url, url);
+  return !ctx->sensitive || same_origin(queue_manager_media_url(d), url);
 }
 
 /* Nested playlists, keys, and segments may start on another origin. */
@@ -1175,7 +1194,7 @@ static RequestContext asset_context(const Download *d, const RequestContext *ctx
                                     const char *url) {
   RequestContext scoped = *ctx;
   if ((ctx->auth_user || ctx->auth_password || ctx->negotiated_auth) &&
-      !same_origin(d->url, url)) {
+      !same_origin(queue_manager_media_url(d), url)) {
     scoped.auth_user = scoped.auth_password = NULL;
     scoped.negotiated_auth = false;
   }
@@ -1760,10 +1779,7 @@ static bool saved_string(cJSON *root, const char *name, char *out,
   return true;
 }
 
-static void load_state(HlsSegmentQueue *queue) {
-  const char *fingerprint = queue->fingerprint;
-  HlsSaved *saved = queue->saved;
-  size_t count = queue->count;
+static cJSON *read_state(HlsSegmentQueue *queue) {
   uint64_t length;
 #ifdef _WIN32
   FILE *file = media_stage_read_journal(queue->stage, queue->state_path,
@@ -1773,16 +1789,16 @@ static void load_state(HlsSegmentQueue *queue) {
   FILE *file = read_owned_file(queue->state_path, &length);
 #endif
   if (!file)
-    return;
+    return NULL;
   if (length == 0 || length > HLS_STATE_MAX) {
     fclose(file);
-    return;
+    return NULL;
   }
   size_t size = (size_t)length;
   char *text = malloc(size + 1);
   if (!text) {
     fclose(file);
-    return;
+    return NULL;
   }
   size_t received = fread(text, 1, size, file);
   bool complete = received == size && !ferror(file);
@@ -1790,11 +1806,24 @@ static void load_state(HlsSegmentQueue *queue) {
   text[received] = '\0';
   cJSON *root =
       complete && !memchr(text, '\0', size) ? cJSON_Parse(text) : NULL;
+  free(text);
+  return root;
+}
+
+static void load_state(HlsSegmentQueue *queue, cJSON *root) {
+  const char *fingerprint = queue->fingerprint;
+  HlsSaved *saved = queue->saved;
+  size_t count = queue->count;
   cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
   cJSON *hash = cJSON_GetObjectItemCaseSensitive(root, "manifest");
   cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+  const cJSON *layout = cJSON_GetObjectItemCaseSensitive(root, "layout");
+  bool exact = cJSON_IsString(hash) && strcmp(hash->valuestring, fingerprint) == 0;
+  const RequestOptions *request = queue->download->request;
+  bool refreshed = request && request->media_refresh_url[0] && queue->resume_layout[0] &&
+      cJSON_IsString(layout) && strcmp(layout->valuestring, queue->resume_layout) == 0;
   if (cJSON_IsNumber(version) && version->valuedouble == 1 &&
-      cJSON_IsString(hash) && strcmp(hash->valuestring, fingerprint) == 0 &&
+      (exact || refreshed) &&
       cJSON_IsArray(items) && (size_t)cJSON_GetArraySize(items) == count) {
     for (size_t i = 0; i < count; i++) {
       cJSON *item = cJSON_GetArrayItem(items, (int)i);
@@ -1806,10 +1835,10 @@ static void load_state(HlsSegmentQueue *queue) {
           saved_string(item, "etag", saved[i].etag, sizeof(saved[i].etag)) &&
           saved_string(item, "modified", saved[i].modified,
                        sizeof(saved[i].modified));
+      if (!exact)
+        saved[i].modified[0] = 0; /* only a strong entity tag can revalidate a replacement */
     }
   }
-  cJSON_Delete(root);
-  free(text);
 }
 
 static bool save_state(HlsSegmentQueue *queue) {
@@ -1817,9 +1846,11 @@ static bool save_state(HlsSegmentQueue *queue) {
   const HlsSaved *saved = queue->saved;
   size_t count = queue->count;
   cJSON *root = cJSON_CreateObject(), *items = NULL;
-  bool ok = root && cJSON_AddNumberToObject(root, "version", 1) &&
-            cJSON_AddStringToObject(root, "manifest", fingerprint) &&
+  bool ok = root && cJSON_AddNumberToObject(root, "version", queue->live ? 2 : 1) &&
+            cJSON_AddStringToObject(root, "manifest", queue->live ? queue->live_identity : fingerprint) &&
             (items = cJSON_AddArrayToObject(root, "items"));
+  if (ok && !queue->live && queue->resume_layout[0])
+    ok = cJSON_AddStringToObject(root, "layout", queue->resume_layout) != NULL;
   for (size_t i = 0; ok && i < count; i++) {
     cJSON *item = saved[i].valid ? cJSON_CreateObject() : cJSON_CreateNull();
     if (!item) {
@@ -1831,6 +1862,15 @@ static bool save_state(HlsSegmentQueue *queue) {
            cJSON_AddStringToObject(item, "key", saved[i].key_sha256) &&
            cJSON_AddStringToObject(item, "etag", saved[i].etag) &&
            cJSON_AddStringToObject(item, "modified", saved[i].modified);
+    if (ok && queue->live) {
+      char sequence[24], epoch[24];
+      snprintf(sequence, sizeof(sequence), "%" PRIu64, saved[i].sequence);
+      snprintf(epoch, sizeof(epoch), "%" PRIu64, saved[i].epoch);
+      ok = cJSON_AddStringToObject(item, "sequence", sequence) &&
+           cJSON_AddStringToObject(item, "epoch", epoch) &&
+           cJSON_AddBoolToObject(item, "init", saved[i].init) &&
+           cJSON_AddStringToObject(item, "layout", saved[i].layout);
+    }
     if (!ok || !cJSON_AddItemToArray(items, item)) {
       cJSON_Delete(item);
       ok = false;
@@ -1870,6 +1910,289 @@ static bool item_path(const char *directory, size_t index, char *out,
   int n = snprintf(out, size, "%s/item-%zu", directory, index);
 #endif
   return n >= 0 && (size_t)n < size;
+}
+
+/* Only hashes and timeline coordinates enter the journal. Request URLs,
+ * cookies and keys remain in the worker's ephemeral window. */
+static bool hash_layout(const char *url, HlsByteRange range, const HlsKey *key,
+                        char hash[65]) {
+  char data[2 * HLS_URL_MAX + 128];
+  int n = snprintf(data, sizeof(data), "%.*s\n%" PRIu64 ":%" PRIu64 "\n%d:%.*s",
+                   (int)strcspn(url, "?#"), url, range.start, range.length,
+                   key->encrypted, (int)strcspn(key->url, "?#"), key->url);
+  if (n < 0 || (size_t)n + sizeof(key->iv) > sizeof(data))
+    return false;
+  memcpy(data + n, key->iv, sizeof(key->iv));
+  return digest_bytes(data, (size_t)n + sizeof(key->iv), hash);
+}
+
+/* Stable layout identity for query-token rotation. A matching layout only
+ * enables conditional requests. Every reused segment still needs a 304 and
+ * its local digest and key checks to succeed. */
+static void resume_layout(HlsSegmentQueue *queue, const char *source) {
+  const HlsPlaylist *p = queue->playlist;
+  char source_hash[65], item[65];
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  bool ok = ctx && digest_bytes(source, strcspn(source, "?#"), source_hash) &&
+      EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+      EVP_DigestUpdate(ctx, source_hash, sizeof(source_hash)) == 1;
+  for (size_t i = 0; ok && i < p->map_count; ++i) {
+    const HlsMap *map = &p->maps[i];
+    ok = hash_layout(map->url, map->range, &map->key, item) &&
+         EVP_DigestUpdate(ctx, item, sizeof(item)) == 1;
+  }
+  for (size_t i = 0; ok && i < p->segment_count; ++i) {
+    const HlsSegment *segment = &p->segments[i];
+    char coordinates[128];
+    int n = snprintf(coordinates, sizeof(coordinates), "%" PRIu64 "/%" PRIu64 "/%zu/%.17g",
+                     segment->sequence, segment->discontinuity_sequence, segment->map_index,
+                     segment->duration);
+    ok = n > 0 && (size_t)n < sizeof(coordinates) &&
+         hash_layout(segment->url, segment->range, &segment->key, item) &&
+         EVP_DigestUpdate(ctx, item, sizeof(item)) == 1 &&
+         EVP_DigestUpdate(ctx, coordinates, (size_t)n + 1) == 1;
+  }
+  unsigned char digest[32];
+  unsigned int size = 0;
+  if (ok && EVP_DigestFinal_ex(ctx, digest, &size) == 1 && size == sizeof(digest))
+    for (size_t i = 0; i < sizeof(digest); ++i)
+      snprintf(queue->resume_layout + i * 2, 3, "%02x", digest[i]);
+  EVP_MD_CTX_free(ctx);
+}
+
+static bool load_live_items(HlsSegmentQueue *queue, cJSON *root) {
+  cJSON *identity = cJSON_GetObjectItemCaseSensitive(root, "manifest");
+  cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+  int count = cJSON_GetArraySize(items);
+  if (!cJSON_IsString(identity) || strcmp(identity->valuestring, queue->live_identity) ||
+      !cJSON_IsArray(items) || count > HLS_MAX_SEGMENTS + HLS_MAX_MAPS)
+    return false;
+  HlsSaved *saved = calloc((size_t)count + 1, sizeof(*saved));
+  if (!saved)
+    return false;
+  free(queue->saved);
+  queue->saved = saved;
+  queue->count = 0;
+  uint64_t total = 0;
+  cJSON *item;
+  cJSON_ArrayForEach(item, items) {
+    HlsSaved *record = &saved[queue->count];
+    HlsJob job = {.queue = queue};
+    char seq[24], epoch[24], digest[65];
+    uint64_t bytes;
+    cJSON *init = cJSON_GetObjectItemCaseSensitive(item, "init");
+    if (!cJSON_IsBool(init) ||
+        !saved_string(item, "sequence", seq, sizeof(seq)) || !integer(seq, &record->sequence) ||
+        !saved_string(item, "epoch", epoch, sizeof(epoch)) || !integer(epoch, &record->epoch) ||
+        !saved_string(item, "layout", record->layout, sizeof(record->layout)) ||
+        !saved_string(item, "sha256", record->sha256, sizeof(record->sha256)) ||
+        !item_path(queue->directory, queue->count, job.path, sizeof(job.path)) ||
+        !digest_segment(&job, digest, &bytes) || strcmp(digest, record->sha256))
+      return false;
+    record->valid = true;
+    record->init = cJSON_IsTrue(init);
+    total += bytes;
+    queue->count++;
+  }
+  atomic_store(&queue->download->bytes_downloaded, total);
+  return true;
+}
+
+static bool capture_item(HlsSegmentQueue *queue, const HlsSegment *segment,
+                         const HlsMap *map, const char *layout) {
+  HlsJob job = {.download = queue->download, .queue = queue, .config = *queue->config,
+                .context = queue->context, .key = map ? &map->key : &segment->key,
+                .range = map ? map->range : segment->range,
+                .url = map ? map->url : segment->url};
+  if (!item_path(queue->directory, queue->count, job.path, sizeof(job.path)) ||
+      download_segment(&job) != 0)
+    return false;
+  job.saved.sequence = segment->sequence;
+  job.saved.epoch = segment->discontinuity_sequence;
+  job.saved.init = map != NULL;
+  strcpy(job.saved.layout, layout);
+  queue->saved[queue->count++] = job.saved;
+  return true;
+}
+
+/* Record each segment and its initialization section as one checkpoint.
+ * Restore the local prefix even if the origin has already evicted it. */
+static int capture_windows(HlsSegmentQueue *queue, HlsPlaylist *window,
+                           const char *url, cJSON *state, bool *partial) {
+  bool restored = cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(state, "version")) &&
+                  cJSON_GetObjectItemCaseSensitive(state, "version")->valueint == 2;
+  if (restored && !load_live_items(queue, state)) {
+    queue_manager_set_site_error(queue->download->id, "Live capture checkpoint could not be verified");
+    return -9;
+  }
+  if (!restored)
+    queue->count = 0;
+  char last_map[65] = "";
+  for (size_t i = queue->count; i > 0; --i)
+    if (queue->saved[i - 1].init) {
+      strcpy(last_map, queue->saved[i - 1].layout);
+      break;
+    }
+  unsigned char *data = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
+  if (!data)
+    return -1;
+  int result = -1;
+  for (;;) {
+    for (size_t i = 0; i < window->segment_count; i++) {
+      const HlsSegment *segment = &window->segments[i];
+      HlsSaved *last = queue->count ? &queue->saved[queue->count - 1] : NULL;
+      char layout[65], map_layout[65] = "";
+      if (!hash_layout(segment->url, segment->range, &segment->key, layout))
+        goto done;
+      if (last && segment->sequence <= last->sequence) {
+        if (segment->sequence == last->sequence &&
+            (last->epoch != segment->discontinuity_sequence || strcmp(last->layout, layout))) {
+          *partial = true;
+          goto complete;
+        }
+        continue;
+      }
+      if (last && (segment->sequence - last->sequence != 1 ||
+                   segment->discontinuity_sequence < last->epoch)) {
+        *partial = true;
+        goto complete;
+      }
+      const HlsMap *map = segment->map_index == HLS_NO_MAP ? NULL :
+                          &window->maps[segment->map_index];
+      if (map && !hash_layout(map->url, map->range, &map->key, map_layout))
+        goto done;
+      bool new_map = map && (strcmp(last_map, map_layout) || !last ||
+                              segment->discontinuity_sequence != last->epoch);
+      size_t expanded = queue->count + 1 + new_map;
+      if (expanded > HLS_MAX_SEGMENTS + HLS_MAX_MAPS) {
+        *partial = true;
+        goto complete;
+      }
+      HlsSaved *saved = realloc(queue->saved, expanded * sizeof(*saved));
+      if (!saved)
+        goto done;
+      queue->saved = saved;
+      if ((new_map && !capture_item(queue, segment, map, map_layout)) ||
+          !capture_item(queue, segment, NULL, layout) || !save_state(queue))
+        goto done;
+      strcpy(last_map, map_layout);
+    }
+    if (window->end_list)
+      break;
+    uint64_t seconds = window->target_duration;
+    while (seconds-- && !stopped(queue->download))
+      for (int tick = 0; tick < 10 && !stopped(queue->download); tick++)
+        dm_thread_sleep_ms(100);
+    if (stopped(queue->download))
+      goto done;
+    HlsBody body = {.data = data, .limit = HLS_MAX_PLAYLIST_BYTES, .download = queue->download};
+    char base[HLS_URL_MAX], error[128];
+    long status = 0;
+    if (!fetch_body(queue->download, queue->context, url, &body, base, &status)) {
+      const char *message = manifest_http_error(status);
+      if (message) {
+        queue_manager_set_site_error(queue->download->id, message);
+        result = -10;
+      }
+      goto done;
+    }
+    hls_playlist_free(window);
+    if (hls_parse((char *)data, body.size, base, window, error, sizeof(error)) != HLS_OK ||
+        window->is_master) {
+      queue_manager_set_site_error(queue->download->id, "Invalid updated live HLS playlist");
+      result = -9;
+      goto done;
+    }
+  }
+complete:
+  hls_playlist_free(window);
+  window->segments = calloc(queue->count, sizeof(*window->segments));
+  if (window->segments) {
+    window->segment_count = queue->count;
+    for (size_t i = 0; i < queue->count; i++) {
+      window->segments[i].map_index = HLS_NO_MAP;
+      window->segments[i].discontinuity_sequence = queue->saved[i].epoch;
+    }
+    result = 0;
+  }
+done:
+  free(data);
+  return result;
+}
+
+static FILE *read_join_item(HlsSegmentQueue *queue, size_t index) {
+  char path[HLS_PATH_MAX];
+  uint64_t size;
+  if (!item_path(queue->directory, index, path, sizeof(path)))
+    return NULL;
+#ifdef _WIN32
+  return read_asset(queue->stage, path, &size);
+#else
+  return read_owned_file(path, &size);
+#endif
+}
+
+static bool stage_join_item(HlsSegmentQueue *queue, size_t index, FILE *epoch) {
+  FILE *input = read_join_item(queue, index);
+  if (!input)
+    return false;
+  unsigned char buffer[16384];
+  bool ok = true;
+  while (ok && !stopped(queue->download)) {
+    size_t bytes = fread(buffer, 1, sizeof(buffer), input);
+    if (!bytes)
+      break;
+    ok = fwrite(buffer, 1, bytes, epoch) == bytes;
+  }
+  ok = ok && feof(input) && !ferror(input) && !stopped(queue->download);
+  fclose(input);
+  return ok;
+}
+
+static bool join_discontinuities(HlsSegmentQueue *queue, const HlsPlaylist *playlist,
+                                 FileHandle output, bool mp4, uint64_t *bytes) {
+  FILE *epochs[64] = {0};
+  size_t count = 0, last_map = HLS_NO_MAP;
+  uint64_t previous = 0;
+  bool ok = true;
+  for (size_t i = 0; ok && i < playlist->segment_count; ++i) {
+    const HlsSegment *segment = &playlist->segments[i];
+    uint64_t epoch = segment->discontinuity_sequence;
+    if (!count || epoch != previous) {
+      if (count == sizeof(epochs) / sizeof(epochs[0])) {
+        ok = false;
+        break;
+      }
+      epochs[count++] = file_open_scratch(queue->download->dest_path);
+      ok = epochs[count - 1] != NULL;
+      last_map = HLS_NO_MAP;
+      previous = epoch;
+    }
+    if (ok && segment->map_index != HLS_NO_MAP && segment->map_index != last_map) {
+      last_map = segment->map_index;
+      ok = stage_join_item(queue, last_map, epochs[count - 1]);
+    }
+    if (ok)
+      ok = stage_join_item(queue, playlist->map_count + i, epochs[count - 1]);
+  }
+  FILE *joined = ok ? file_open_scratch(queue->download->dest_path) : NULL;
+  if (joined) {
+    for (size_t i = 0; ok && i < count; ++i)
+      ok = fseek(epochs[i], 0, SEEK_SET) == 0;
+    MuxerOptions options = {.format = mp4 ? MUXER_MP4 : MUXER_MPEGTS,
+        .cancel = &queue->download->cancel_requested,
+        .pause = &queue->download->pause_requested,
+        .timeout_sec = queue->config->transfer_timeout_sec};
+    ok = ok && muxer_join_epochs(epochs, count, joined, &options) == MUXER_OK &&
+         fseek(joined, 0, SEEK_SET) == 0 && media_write_stream(joined, output, bytes, queue->download);
+    fclose(joined);
+  } else {
+    ok = false;
+  }
+  for (size_t i = 0; i < count; ++i)
+    if (epochs[i])
+      fclose(epochs[i]);
+  return ok;
 }
 
 static int segment_queue_worker(void *arg) {
@@ -2215,10 +2538,11 @@ static int run_asset_playlist(Download *d, const char *destination,
       .auth_password = r && r->auth_password[0] ? r->auth_password : NULL,
       .sensitive = r && r->browser_context && !r->public_audio_context};
   if (d->strict_stream)
-    context = (RequestContext){.sensitive = true, .stream_origin = d->url};
+    context = (RequestContext){.sensitive = true, .stream_origin = queue_manager_media_url(d)};
   if (d->requires_browser_context && (!r || !r->browser_context))
     return -5;
   int result = -1;
+  bool partial = false;
 #ifdef _WIN32
   const char *directory = provided ? destination : "hls";
   char state_path[MEDIA_STAGE_NAME_MAX];
@@ -2268,7 +2592,7 @@ static int run_asset_playlist(Download *d, const char *destination,
   }
 #endif
   HlsPlaylist playlist = {0};
-  char fingerprint[65] = "";
+  char fingerprint[65] = "", live_url[HLS_URL_MAX] = "", live_identity[65] = "";
   bool parsed = false;
   if (provided) {
     if (!identity || strlen(identity) != 64)
@@ -2295,7 +2619,7 @@ static int run_asset_playlist(Download *d, const char *destination,
     if (!data)
       goto finish;
     char url[HLS_URL_MAX];
-    strcpy(url, d->url);
+    strcpy(url, queue_manager_media_url(d));
     for (int depth = 0; depth < 5; depth++) {
       HlsBody body = {
           .data = data, .limit = HLS_MAX_PLAYLIST_BYTES, .download = d};
@@ -2356,6 +2680,10 @@ static int run_asset_playlist(Download *d, const char *destination,
         result = -9;
         break;
       }
+      strcpy(live_url, url);
+      /* The leaf path binds live checkpoints to the selected media. */
+      if (!hash_layout(effective, (HlsByteRange){0}, &(HlsKey){0}, live_identity))
+        break;
       /* Manifest body and final base URL identify both the selected layout and
        * relative-resource resolution. Key identity is checked per item on
        * resume.
@@ -2382,12 +2710,7 @@ static int run_asset_playlist(Download *d, const char *destination,
     }
     free(data);
   }
-  if (!parsed || !playlist.end_list) {
-    LOG_WARN("HLS download %u requires a supported finite VOD playlist", d->id);
-    if (parsed && !playlist.end_list) {
-      queue_manager_set_site_error(d->id, "Live HLS playlist is unsupported");
-      result = -9;
-    }
+  if (!parsed) {
     hls_playlist_free(&playlist);
     goto finish;
   }
@@ -2429,8 +2752,25 @@ static int run_asset_playlist(Download *d, const char *destination,
                            .estimate = estimate_hls ? &estimate : NULL,
                            .count = count,
                            .parallel = parallel};
-  load_state(&queue);
-  bool all_ok = download_segments(&queue);
+  cJSON *state = read_state(&queue);
+  cJSON *journal_version = cJSON_GetObjectItemCaseSensitive(state, "version");
+  queue.live = !provided && (!playlist.end_list ||
+               (cJSON_IsNumber(journal_version) && journal_version->valueint == 2));
+  bool all_ok;
+  if (queue.live) {
+    queue.live_identity = live_identity;
+    result = capture_windows(&queue, &playlist, live_url, state, &partial);
+    all_ok = result == 0;
+    if (all_ok)
+      result = -1; /* publication must succeed before returning success */
+    saved = queue.saved;
+    count = queue.count;
+  } else {
+    resume_layout(&queue, provided ? queue_manager_media_url(d) : live_url);
+    load_state(&queue, state);
+    all_ok = download_segments(&queue);
+  }
+  cJSON_Delete(state);
   char concat[HLS_PATH_MAX];
 #ifdef _WIN32
   n = snprintf(concat, sizeof(concat), "%s", provided ? destination : "concat");
@@ -2449,8 +2789,18 @@ static int run_asset_playlist(Download *d, const char *destination,
 #endif
     all_ok = assembled != INVALID_FILE_HANDLE;
     uint64_t bytes = 0;
+    bool discontinuity = playlist.segment_count > 1 &&
+        playlist.segments[0].discontinuity_sequence !=
+        playlist.segments[playlist.segment_count - 1].discontinuity_sequence;
+    if (all_ok && discontinuity) {
+      all_ok = !caption_offset && join_discontinuities(&queue, &playlist, assembled, required_remux, &bytes);
+      if (!all_ok && !stopped(d)) {
+        queue_manager_set_site_error(d->id, "Could not join HLS discontinuity epochs");
+        result = -9;
+      }
+    }
     size_t previous_map = HLS_NO_MAP;
-    for (size_t i = 0; all_ok && i < playlist.segment_count; i++) {
+    for (size_t i = 0; all_ok && !discontinuity && i < playlist.segment_count; i++) {
       HlsSegment *segment = &playlist.segments[i];
       char path[HLS_PATH_MAX];
       if (segment->map_index != HLS_NO_MAP &&
@@ -2704,12 +3054,16 @@ finish:
   if (result == -2)
     unlink(destination);
 #endif
+  if (result == 0 && partial) {
+    queue_manager_set_site_error(d->id, "Partial HLS capture: live window advanced beyond verified segments");
+    return ENGINE_PARTIAL_CAPTURE;
+  }
   return result;
 }
 
 int hls_run_download(Download *d) {
   if (d->strict_stream) {
-    CurlStreamBudget budget = curl_stream_budget(d->url, &d->cancel_requested);
+    CurlStreamBudget budget = curl_stream_budget(queue_manager_media_url(d), &d->cancel_requested);
     const char *extension = hls_selection_extension(d->site_format_id);
     const char *suffix = strrchr(d->dest_path, '.');
     if (!suffix || strcmp(suffix, extension ? extension : ".mp4") != 0 ||
@@ -2725,7 +3079,7 @@ int hls_run_download(Download *d) {
   if (!stage)
     return -1;
   int result = run_asset_playlist(d, d->dest_path, NULL, NULL, NULL, true, NULL, stage);
-  media_close_assets(d, stage, result);
+  media_close_assets(d, stage, result == ENGINE_PARTIAL_CAPTURE ? 0 : result);
   return result;
 #else
   return run_asset_playlist(d, d->dest_path, NULL, NULL, NULL, true, NULL);
@@ -3294,12 +3648,12 @@ int hls_fetch_manifest(Download *d, unsigned char *buffer, size_t capacity,
       .auth_password = r && r->auth_password[0] ? r->auth_password : NULL,
       .sensitive = r && r->browser_context && !r->public_audio_context};
   if (d->strict_stream)
-    context = (RequestContext){.sensitive = true, .stream_origin = d->url};
+    context = (RequestContext){.sensitive = true, .stream_origin = queue_manager_media_url(d)};
   if (d->requires_browser_context && (!r || !r->browser_context))
     return -5;
   HlsBody body = {.data = buffer, .limit = capacity, .download = d};
   long http_status = 0;
-  if (!fetch_body(d, &context, d->url, &body, base, &http_status)) {
+  if (!fetch_body(d, &context, queue_manager_media_url(d), &body, base, &http_status)) {
     const char *error = manifest_http_error(http_status);
     if (error) {
       queue_manager_set_site_error(d->id, error);
@@ -3307,7 +3661,7 @@ int hls_fetch_manifest(Download *d, unsigned char *buffer, size_t capacity,
     }
     return -1;
   }
-  if (d->strict_stream && !stream_layout_matches(d->stream_layout, 0, buffer, body.size)) {
+  if (d->strict_stream && !dash_manifest_layout_matches(d->stream_layout, buffer, body.size, base, d->site_format_id)) {
     queue_manager_set_site_error(d->id, "Verified DASH layout changed");
     return -9;
   }

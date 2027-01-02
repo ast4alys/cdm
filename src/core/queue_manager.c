@@ -117,21 +117,34 @@ static bool request_options_present(const RequestOptions *opts) {
           opts->media_author[0] || opts->media_cover_base64[0]);
 }
 
+static void discard_session(RequestOptions *session) {
+  if (!session) return;
+  volatile unsigned char *bytes = (volatile unsigned char *)session;
+  for (size_t i = 0; i < sizeof(*session); i++) bytes[i] = 0;
+  free(session);
+}
+
 static void clear_browser_request(Download *download) {
   if (!download->request || !download->request->browser_context)
     return;
-  volatile unsigned char *bytes = (volatile unsigned char *)download->request;
-  for (size_t i = 0; i < sizeof(*download->request); i++) bytes[i] = 0;
-  free(download->request);
+  discard_session(download->request);
   download->request = NULL;
 }
 
+void queue_manager_discard_media_checkpoint(Download *download) {
+  if (download->media_checkpoint)
+    download->free_media_checkpoint(download->media_checkpoint);
+  download->media_checkpoint = NULL;
+}
+
 static void free_download(Download *download) {
+  queue_manager_discard_media_checkpoint(download);
 #ifndef CDM_WINDOWS_LIFECYCLE
   if (download->media_kind == DOWNLOAD_MEDIA_HLS)
     hls_discard_state(download->dest_path);
   if (download->media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(download->dest_path);
 #endif
+  discard_session(download->pending_media_request);
   clear_browser_request(download);
   curl_head_cache_release(download->head_cache);
   free(download->request);
@@ -883,6 +896,8 @@ bool queue_manager_cancel(uint32_t id) {
         was_active = true;
       } else {
         cur->status = DOWNLOAD_CANCELED;
+        if (!cur->worker_owned)
+          queue_manager_discard_media_checkpoint(cur);
         clear_browser_request(cur);
       }
       break;
@@ -902,6 +917,7 @@ void queue_manager_clear_resume_state(uint32_t id) {
     if (cur->media_kind == DOWNLOAD_MEDIA_HLS) hls_discard_state(cur->dest_path);
     if (cur->media_kind == DOWNLOAD_MEDIA_DASH) dash_discard_state(cur->dest_path);
 #endif
+    queue_manager_discard_media_checkpoint(cur);
     memset(cur->chunks, 0, sizeof(cur->chunks));
     cur->chunk_count = 0;
     cur->total_size = 0;
@@ -1128,12 +1144,96 @@ static bool address_refreshable(const Download *d) {
       (d->status == DOWNLOAD_PAUSED || d->status == DOWNLOAD_ERROR);
 }
 
+static bool session_refreshable(const Download *d) {
+  if (!d || d->site_grab || d->pending_media_request ||
+      atomic_load(&d->finishing) || atomic_load(&d->cancel_requested))
+    return false;
+  bool media = d->media_kind == DOWNLOAD_MEDIA_HLS ||
+               d->media_kind == DOWNLOAD_MEDIA_DASH ||
+               (d->media_kind == DOWNLOAD_MEDIA_VIDEO && d->site_format_id[0]);
+  return media && (d->status == DOWNLOAD_PAUSED || d->status == DOWNLOAD_ERROR ||
+                   d->status == DOWNLOAD_ACTIVE);
+}
+
+static bool install_media_request(Download *d, RequestOptions *request) {
+  if (db_resume_media_session(d->id) != 0)
+    return false;
+  discard_session(d->request);
+  d->request = request;
+  d->requires_browser_context = true;
+  d->browser_expected_size = request->browser_expected_size;
+  d->last_error[0] = 0;
+  d->schedule_paused = false;
+  d->retry_count = 0;
+  d->next_retry_at = 0;
+  atomic_store(&d->pause_requested, false);
+  d->status = DOWNLOAD_QUEUED;
+  return true;
+}
+
+void queue_manager_finish_media_refresh_locked(Download *d) {
+  RequestOptions *pending = d->pending_media_request;
+  d->pending_media_request = NULL;
+  if (pending && (d->status == DOWNLOAD_DONE || d->status == DOWNLOAD_CANCELED ||
+                  atomic_load(&d->cancel_requested) || !install_media_request(d, pending)))
+    discard_session(pending);
+}
+
+static int replace_media_session_locked(Download *d, const char *url,
+                                        const RequestOptions *session) {
+  if (session->media_kind != DOWNLOAD_MEDIA_NONE && session->media_kind != d->media_kind)
+    return IPC_RESULT_REJECTED;
+  if (d->media_kind == DOWNLOAD_MEDIA_VIDEO) {
+    if (!session->youtube_request_b64[0] || !session->youtube_sabr_url[0] ||
+        strcmp(d->url, url) || strcmp(d->site_format_id, session->site_format_id))
+      return IPC_RESULT_REJECTED;
+  }
+  RequestOptions *copy = malloc(sizeof(*copy));
+  if (!copy) return IPC_RESULT_ERROR;
+  *copy = d->request ? *d->request : (RequestOptions){0};
+  if (!d->request) {
+    IpcDownloadDetails details = {0};
+    if (db_get_download_details(d->id, &details) == 0)
+      memcpy(copy->expected_sha256, details.expected_sha256, sizeof(copy->expected_sha256));
+    volatile unsigned char *bytes = (volatile unsigned char *)&details;
+    for (size_t i = 0; i < sizeof(details); ++i)
+      bytes[i] = 0;
+  }
+  memcpy(copy->auth_user, session->auth_user, sizeof(copy->auth_user));
+  memcpy(copy->auth_password, session->auth_password, sizeof(copy->auth_password));
+  copy->negotiated_auth = session->negotiated_auth;
+  memcpy(copy->cookie, session->cookie, sizeof(copy->cookie));
+  memcpy(copy->referrer, session->referrer, sizeof(copy->referrer));
+  memcpy(copy->extra_headers, session->extra_headers, sizeof(copy->extra_headers));
+  memcpy(copy->user_agent, session->user_agent, sizeof(copy->user_agent));
+  memcpy(copy->youtube_sabr_url, session->youtube_sabr_url, sizeof(copy->youtube_sabr_url));
+  memcpy(copy->youtube_request_b64, session->youtube_request_b64, sizeof(copy->youtube_request_b64));
+  if (session->hls_audio_url[0])
+    memcpy(copy->hls_audio_url, session->hls_audio_url, sizeof(copy->hls_audio_url));
+  if (session->youtube_height)
+    copy->youtube_height = session->youtube_height;
+  if (session->browser_expected_size)
+    copy->browser_expected_size = session->browser_expected_size;
+  copy->browser_context = true;
+  copy->public_audio_context = false;
+  copy->media_kind = d->media_kind;
+  strcpy(copy->media_refresh_url, url);
+  if (d->worker_owned) {
+    d->pending_media_request = copy;
+    atomic_store(&d->pause_requested, true);
+  } else if (!install_media_request(d, copy)) {
+    discard_session(copy);
+    return IPC_RESULT_ERROR;
+  }
+  return IPC_RESULT_OK;
+}
+
 bool queue_manager_refresh_source(uint32_t id, char source[2049]) {
   ensure_mutex();
   dm_mutex_lock(&g_mutex);
   Download *d = g_head;
   while (d && d->id != id) d = d->next;
-  bool ok = address_refreshable(d);
+  bool ok = address_refreshable(d) || session_refreshable(d);
   if (ok) {
     if (d->source_page[0])
       snprintf(source, 2049, "%s", d->source_page);
@@ -1163,7 +1263,12 @@ int queue_manager_replace_address(uint32_t id, const char *url,
   dm_mutex_lock(&g_mutex);
   Download *d = g_head;
   while (d && d->id != id) d = d->next;
-  bool eligible = address_refreshable(d);
+  if (session_refreshable(d)) {
+    int result = replace_media_session_locked(d, normalized, session);
+    dm_mutex_unlock(&g_mutex);
+    return result;
+  }
+  bool eligible = address_refreshable(d) && !session->media_kind;
   dm_mutex_unlock(&g_mutex);
   if (!eligible)
     return IPC_RESULT_REJECTED;

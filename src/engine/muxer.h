@@ -12,7 +12,8 @@ typedef enum {
   MUXER_MP4,
   MUXER_MATROSKA,
   MUXER_WEBM,
-  MUXER_M4A
+  MUXER_M4A,
+  MUXER_MPEGTS
 } MuxerFormat;
 
 typedef enum {
@@ -50,5 +51,9 @@ typedef struct {
  * empty and private to the caller, which flushes and publishes it on success. */
 MuxerResult muxer_copy(const MuxerInput *inputs, size_t count, FILE *output,
                       const MuxerOptions *options);
+
+/* Join self-contained, compatible capture epochs in playback order. */
+MuxerResult muxer_join_epochs(FILE *const *epochs, size_t count, FILE *output,
+                              const MuxerOptions *options);
 
 #endif

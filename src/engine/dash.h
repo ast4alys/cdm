@@ -27,7 +27,7 @@ typedef struct {
 } DashSegment;
 typedef struct {
   bool present;
-  bool uses_template, external_index;
+  bool uses_template, external_index, numbered, uses_timeline;
   char representation_id[256];
   uint64_t bandwidth; /* bits/second */
   size_t catalog_ordinal; /* ordinal among representations of this media kind */
@@ -51,7 +51,11 @@ typedef struct {
   char codecs[256], language[64], mime_type[128];
 } DashRepresentation;
 
-typedef struct {
+typedef struct DashManifest {
+  struct DashManifest *next_period;
+  double period_start;
+  bool dynamic;
+  double minimum_update_period;
   double
       duration; /* finite period duration in seconds, or zero if unspecified */
   DashTrack video, audio, subtitle; /* selected tracks; automatic is highest, first tie */
@@ -83,10 +87,10 @@ DashResult dash_parse_selected(const char *text, size_t length,
                                size_t error_size);
 
 /* Pure bounded UTF-8 XML parser, HTTP(S) URLs only, no entity/network loading.
- * Static single-period MPDs; inherited BaseURL/SegmentTemplate/SegmentList
+ * Static and dynamic MPD snapshots, including consecutive periods; inherited BaseURL/SegmentTemplate/SegmentList
  * and self-contained SegmentBase. Supports byte ranges in explicit lists.
  * Supports Number/Time/RepresentationID/Bandwidth substitutions and timelines.
- * Dynamic, DRM, external indexes and multi-period layouts return a
+ * DRM and external indexes return a
  * clear unsupported error. Initialize out to zero/free before reuse; failure
  * zeros it. dash_parse() is the automatic-selection wrapper. Catalogs retain at
  * most 32 video, 16 audio and 16 text representations and return DASH_LIMIT on
@@ -102,6 +106,8 @@ typedef struct {
   char subtitle_codec[32], subtitle_language[64];
 } DashVerifiedChoice;
 
+bool dash_manifest_layout_matches(const char *layout, const unsigned char *xml,
+                                  size_t length, const char *base, const char *selection);
 bool dash_stream_layout_matches(struct CurlStreamBudget *budget, const char *layout);
 bool dash_preflight_read(struct CurlStreamBudget *budget, const char *selection,
                          DashVerifiedChoice *choice, HlsPreflightGet get,

@@ -322,6 +322,25 @@ Test(youtube_sabr, writes_ordered_tracks_and_rolls_back_bad_response) {
   cr_assert_eq(video.bytes, 3);
   cr_assert_eq(lseek(video.file, 0, SEEK_END), 3);
   cr_assert_eq(lseek(audio.file, 0, SEEK_END), 3);
+  /* A fresh session acknowledges the saved range and can replay its final
+   * segment while delivering the next one. Only the new bytes are appended. */
+  length = 0;
+  append_part(data, &length, 20, vh, sizeof(vh));
+  append_part(data, &length, 21, video_chunk, sizeof(video_chunk));
+  append_part(data, &length, 22, (const unsigned char *)"\x03", 1);
+  unsigned char next_header[sizeof(vh)];
+  memcpy(next_header, vh, sizeof(vh));
+  next_header[19] = 2;
+  append_part(data, &length, 20, next_header, sizeof(next_header));
+  append_part(data, &length, 21, bad_chunk, sizeof(bad_chunk));
+  append_part(data, &length, 22, (const unsigned char *)"\x03", 1);
+  cr_assert(youtube_process_ump(data, length, "fixture1234", &video, &audio));
+  cr_assert_eq(video.last_segment, 2);
+  cr_assert_eq(video.bytes, 6);
+  rewind(video_file);
+  char saved[6];
+  cr_assert_eq(fread(saved, 1, sizeof(saved), video_file), sizeof(saved));
+  cr_assert_arr_eq(saved, "vidbad", sizeof(saved));
   fclose(video_file);
   fclose(audio_file);
 }
@@ -357,4 +376,36 @@ Test(youtube_sabr, consumes_media_frames_larger_than_old_response_limit) {
   cr_assert_eq(lseek(video.file, 0, SEEK_END), video.bytes);
   fclose(vf); fclose(af);
   youtube_response_close(&response);
+}
+
+Test(youtube_sabr, checkpoint_identity_ignores_auth_but_requires_identical_track_versions) {
+  YoutubeSelection original = {.video_id = "fixture1234", .video_itag = 160,
+      .audio_itag = 140, .height = 144, .video_last_modified = 27,
+      .audio_last_modified = 42};
+  YoutubeSelection fresh = original;
+  strcpy(fresh.stream_url, "https://media.example/play?token=rotated");
+  fresh.config[0] = 42;
+  fresh.config_length = 1;
+  char first[65], second[65];
+  cr_assert(youtube_selection_identity(&original, first));
+  cr_assert(youtube_selection_identity(&fresh, second));
+  cr_assert_str_eq(first, second);
+  YoutubeTrackState video = {.itag = 160, .has_segment = true, .first_segment = 1,
+      .last_segment = 4, .end_ms = 8000, .bytes = 1234};
+  YoutubeTrackState audio = {.itag = 140, .has_segment = true, .first_segment = 1,
+      .last_segment = 3, .end_ms = 6000, .bytes = 567};
+  SabrFormatId formats[2] = {{.itag = 160}, {.itag = 140}};
+  SabrBufferedRange ranges[2];
+  cr_assert_eq(youtube_buffered_ranges(&video, &audio, formats, ranges), 2);
+  cr_assert_eq(ranges[0].end_segment, 4);
+  cr_assert_eq(ranges[1].end_segment, 3);
+  cr_assert_eq(ranges[1].end_ms, 6000);
+  fresh.audio_last_modified++;
+  cr_assert(youtube_selection_identity(&fresh, second));
+  cr_assert_str_neq(first, second);
+  fresh = original;
+  fresh.browser_capture.video_format[0] = 7;
+  fresh.browser_capture.video_format_length = 1;
+  cr_assert(youtube_selection_identity(&fresh, second));
+  cr_assert_str_neq(first, second);
 }

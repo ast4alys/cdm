@@ -10,7 +10,8 @@ extern "C" {
 
 struct Download;
 
-enum { ENGINE_PROXY_AUTH_REQUIRED = -11, ENGINE_ADDRESS_EXPIRED = -12 };
+enum { ENGINE_PROXY_AUTH_REQUIRED = -11, ENGINE_ADDRESS_EXPIRED = -12,
+       ENGINE_PARTIAL_CAPTURE = -13 };
 
 /**
  * Download a file using the parallel engine.

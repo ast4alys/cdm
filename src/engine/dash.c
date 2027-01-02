@@ -555,6 +555,8 @@ static bool fill_track(Parse *p, xmlNode **levels, const char *base,
     return fail(p, DASH_INVALID, "invalid timescale");
   if (selected == BASE)
     return fill_segment_base(p, nodes, count, resolved, base, track);
+  for (size_t i = 0; i < count; ++i)
+    track->numbered |= xmlHasProp(nodes[i], (const xmlChar *)"startNumber") != NULL;
   uint64_t start = 1, d = 0;
   if (!number(p, nodes, count, "startNumber", 1, &start) ||
       !number(p, nodes, count, "duration", 0, &d))
@@ -577,6 +579,7 @@ static bool fill_track(Parse *p, xmlNode **levels, const char *base,
   }
   if (p->result)
     return false;
+  track->uses_timeline = tl != NULL;
   if (tl && !timeline(p, tl, track, start, seconds))
     return false;
   if (selected == LIST) {
@@ -759,11 +762,192 @@ bool dash_subtitle_supported(const DashRepresentation *entry) {
 void dash_manifest_free(DashManifest *m) {
   if (!m)
     return;
+  if (m->next_period) {
+    dash_manifest_free(m->next_period);
+    free(m->next_period);
+  }
   free(m->video.segments);
   free(m->audio.segments);
   free(m->subtitle.segments);
   memset(m, 0, sizeof(*m));
 }
+static bool parse_period(Parse *p, xmlNode *root, xmlNode *period, const char *base,
+                         DashSelection requested, bool catalog_only, DashManifest *m) {
+  xmlNode *chosen_video = NULL, *chosen_audio = NULL, *video_set = NULL,
+          *audio_set = NULL, *chosen_subtitle = NULL, *subtitle_set = NULL;
+  size_t chosen_video_ordinal = SIZE_MAX, chosen_audio_ordinal = SIZE_MAX;
+  bool video_ordinal_found = false, audio_ordinal_found = false;
+  size_t adaptation_ordinal = 0;
+  for (xmlNode *set = period->children; set; set = set->next)
+    if (named(set, "AdaptationSet")) {
+      size_t representation_ordinal = 0;
+      for (xmlNode *rep = set->children; rep; rep = rep->next)
+        if (named(rep, "Representation")) {
+          xmlNode *anc[] = {rep, set};
+          char *kind = inherited(anc, 2, "contentType"),
+               *mime = inherited(anc, 2, "mimeType");
+          bool video = kind ? !strcmp(kind, "video")
+                            : mime && !strncmp(mime, "video/", 6);
+          bool audio = kind ? !strcmp(kind, "audio")
+                            : mime && !strncmp(mime, "audio/", 6);
+          bool text =
+              kind ? !strcmp(kind, "text")
+                   : mime && (!strncmp(mime, "text/", 5) ||
+                              !strcmp(mime, "application/ttml+xml") ||
+                              !strcmp(mime, "application/x-srt"));
+          xmlFree(kind);
+          xmlFree(mime);
+          DashRepresentation *entry = NULL;
+          size_t ordinal = 0;
+          if (video) {
+            if (m->video_catalog_count == DASH_MAX_VIDEO_REPRESENTATIONS) {
+              fail(p, DASH_LIMIT, "DASH video catalog limit exceeded");
+              return false;
+            }
+            ordinal = m->video_catalog_count;
+            entry = &m->video_catalog[ordinal];
+          } else if (audio) {
+            if (m->audio_catalog_count == DASH_MAX_AUDIO_REPRESENTATIONS) {
+              fail(p, DASH_LIMIT, "DASH audio catalog limit exceeded");
+              return false;
+            }
+            ordinal = m->audio_catalog_count;
+            entry = &m->audio_catalog[ordinal];
+          } else if (text) {
+            if (m->text_catalog_count == DASH_MAX_TEXT_REPRESENTATIONS) {
+              fail(p, DASH_LIMIT, "DASH text catalog limit exceeded");
+              return false;
+            }
+            ordinal = m->text_catalog_count;
+            entry = &m->text_catalog[ordinal];
+          }
+          if (entry) {
+            if (!catalog_entry(p, set, rep, adaptation_ordinal,
+                               representation_ordinal, entry))
+              return false;
+            if (video) {
+              m->video_catalog_count++;
+              if (requested.has_video) {
+                if (requested.video_ordinal == ordinal) {
+                  video_ordinal_found = true;
+                  if (requested.video_bandwidth == entry->bandwidth) {
+                    chosen_video = rep;
+                    video_set = set;
+                    chosen_video_ordinal = ordinal;
+                  }
+                }
+              } else if (!chosen_video ||
+                         entry->bandwidth >
+                             m->video_catalog[chosen_video_ordinal].bandwidth) {
+                chosen_video = rep;
+                video_set = set;
+                chosen_video_ordinal = ordinal;
+              }
+            } else if (audio) {
+              m->audio_catalog_count++;
+              if (requested.has_audio) {
+                if (requested.audio_ordinal == ordinal) {
+                  audio_ordinal_found = true;
+                  chosen_audio = rep;
+                  audio_set = set;
+                  chosen_audio_ordinal = ordinal;
+                }
+              } else if (!chosen_audio ||
+                         entry->bandwidth >
+                             m->audio_catalog[chosen_audio_ordinal].bandwidth) {
+                chosen_audio = rep;
+                audio_set = set;
+                chosen_audio_ordinal = ordinal;
+              }
+            } else {
+              m->text_catalog_count++;
+              if (requested.has_subtitles && requested.subtitle_ordinal == ordinal &&
+                  dash_subtitle_supported(entry)) {
+                chosen_subtitle = rep;
+                subtitle_set = set;
+              }
+            }
+          }
+          representation_ordinal++;
+        }
+      adaptation_ordinal++;
+    }
+  if (catalog_only)
+    return true;
+  if (requested.has_video && !video_ordinal_found) {
+    fail(p, DASH_INVALID, "unknown DASH video selection ID");
+    return false;
+  }
+  if (requested.has_video && !chosen_video) {
+    fail(p, DASH_INVALID,
+         "DASH video selection bandwidth is stale or incorrect");
+    return false;
+  }
+  if (requested.has_audio && !audio_ordinal_found) {
+    fail(p, DASH_INVALID, "unknown DASH audio selection ID");
+    return false;
+  }
+  if (!chosen_video && !chosen_audio) {
+    fail(p, DASH_UNSUPPORTED, "no audio/video representation");
+    return false;
+  }
+  if (requested.has_subtitles && !chosen_subtitle) {
+    fail(p, DASH_UNSUPPORTED, "DASH subtitle format or selection unsupported");
+    return false;
+  }
+  xmlNode *chosen[] = {chosen_video, chosen_audio, chosen_subtitle},
+          *sets[] = {video_set, audio_set, subtitle_set};
+  DashTrack *tracks[] = {&m->video, &m->audio, &m->subtitle};
+  DashRepresentation *catalogs[] = {m->video_catalog, m->audio_catalog, m->text_catalog};
+  size_t ordinals[] = {chosen_video_ordinal, chosen_audio_ordinal, requested.subtitle_ordinal};
+  for (size_t i = 0; i < sizeof(tracks) / sizeof(*tracks); i++)
+    if (chosen[i]) {
+      DashRepresentation *entry = &catalogs[i][ordinals[i]];
+      tracks[i]->bandwidth = entry->bandwidth;
+      tracks[i]->catalog_ordinal = ordinals[i];
+      tracks[i]->adaptation_ordinal = entry->adaptation_ordinal;
+      tracks[i]->representation_ordinal = entry->representation_ordinal;
+      strcpy(tracks[i]->representation_id, entry->representation_id);
+      xmlNode *levels[] = {root, period, sets[i], chosen[i]};
+      if (!fill_track(p, levels, base, m->duration, tracks[i]))
+        return false;
+    }
+  if (m->subtitle.present && (m->subtitle.initialization_url[0] || m->subtitle.segment_count != 1)) {
+    fail(p, DASH_UNSUPPORTED, "DASH subtitle selection requires one standalone text resource");
+    return false;
+  }
+  char video_id[40] = "", audio_id[24] = "", subtitle_id[24] = "";
+  if (m->video.present) {
+    int count = snprintf(video_id, sizeof(video_id), "v%llu.%llu",
+                         (unsigned long long)m->video.catalog_ordinal,
+                         (unsigned long long)m->video.bandwidth);
+    if (count < 0 || (size_t)count >= sizeof(video_id)) {
+      fail(p, DASH_LIMIT, "canonical DASH video selection is too long");
+      return false;
+    }
+  }
+  if (m->audio.present) {
+    int count = snprintf(audio_id, sizeof(audio_id), "a%llu",
+                         (unsigned long long)m->audio.catalog_ordinal);
+    if (count < 0 || (size_t)count >= sizeof(audio_id)) {
+      fail(p, DASH_LIMIT, "canonical DASH audio selection is too long");
+      return false;
+    }
+  }
+  if (m->subtitle.present)
+    snprintf(subtitle_id, sizeof(subtitle_id), "|s%zu", m->subtitle.catalog_ordinal);
+  int selection_length = snprintf(m->selection, sizeof(m->selection), "%s%s%s%s",
+                                  video_id,
+                                  m->video.present && m->audio.present ? "|" : "",
+                                  audio_id, subtitle_id);
+  if (selection_length < 0 ||
+      (size_t)selection_length >= sizeof(m->selection)) {
+    fail(p, DASH_LIMIT, "canonical DASH selection is too long");
+    return false;
+  }
+  return true;
+}
+
 static DashResult parse_manifest(const char *text, size_t length,
                                  const char *base, const char *selection,
                                  bool catalog_only, DashManifest *out,
@@ -816,204 +1000,75 @@ static DashResult parse_manifest(const char *text, size_t length,
     goto done;
   }
   char *type = property(root, "type");
-  bool live = type && strcmp(type, "static");
+  m.dynamic = type && strcmp(type, "dynamic") == 0;
+  bool known_type = !type || m.dynamic || strcmp(type, "static") == 0;
   xmlFree(type);
-  if (live) {
-    fail(&p, DASH_UNSUPPORTED, "dynamic MPD unsupported");
+  if (!known_type) {
+    fail(&p, DASH_UNSUPPORTED, "unknown MPD type");
     goto done;
   }
-  xmlNode *period = child(&p, root, "Period");
-  if (p.result) {
-    p.result = DASH_UNSUPPORTED;
-    p.message = "multi-period MPD unsupported";
+  double presentation = 0;
+  m.minimum_update_period = 5;
+  if (!duration(&p, root, "minimumUpdatePeriod", &m.minimum_update_period, true) ||
+      !duration(&p, root, "mediaPresentationDuration", &presentation, false))
     goto done;
+  DashManifest *current = &m;
+  size_t periods = 0, segments = 0;
+  double start = 0;
+  for (xmlNode *period = root->children; period; period = period->next) {
+    if (!named(period, "Period"))
+      continue;
+    if (++periods > 64) {
+      fail(&p, DASH_LIMIT, "too many DASH periods");
+      goto done;
+    }
+    double explicit_start = start;
+    if (!duration(&p, period, "start", &explicit_start, true))
+      goto done;
+    if (periods > 1 && fabs(explicit_start - start) > 0.000001) {
+      fail(&p, DASH_UNSUPPORTED, "noncontiguous DASH periods");
+      goto done;
+    }
+    current->period_start = explicit_start;
+    current->dynamic = m.dynamic;
+    xmlNode *next = period->next;
+    while (next && !named(next, "Period"))
+      next = next->next;
+    double end = next ? 0 : presentation;
+    if (next && !duration(&p, next, "start", &end, true))
+      goto done;
+    current->duration = end > explicit_start ? end - explicit_start : 0;
+    if (!duration(&p, period, "duration", &current->duration, false) ||
+        !parse_period(&p, root, period, base, requested, catalog_only, current))
+      goto done;
+    if (m.dynamic && !catalog_only &&
+        ((current->video.present && !current->video.numbered && !current->video.segments[0].duration) ||
+         (current->audio.present && !current->audio.numbered && !current->audio.segments[0].duration))) {
+      fail(&p, DASH_UNSUPPORTED, "dynamic MPD requires explicit numbering or segment timing");
+      goto done;
+    }
+    segments += current->video.segment_count + current->audio.segment_count +
+                current->subtitle.segment_count;
+    if (segments > 3 * DASH_MAX_SEGMENTS) {
+      fail(&p, DASH_LIMIT, "too many segments across DASH periods");
+      goto done;
+    }
+    if (!next)
+      break;
+    if (current->duration <= 0) {
+      fail(&p, DASH_UNSUPPORTED, "unknown DASH period transition time");
+      goto done;
+    }
+    start = explicit_start + current->duration;
+    current->next_period = calloc(1, sizeof(*current));
+    if (!(current = current->next_period)) {
+      fail(&p, DASH_NO_MEMORY, "period allocation failed");
+      goto done;
+    }
   }
-  if (!period) {
+  if (!periods)
     fail(&p, DASH_INVALID, "missing period");
-    goto done;
-  }
-  if (!duration(&p, root, "mediaPresentationDuration", &m.duration, false) ||
-      !duration(&p, period, "duration", &m.duration, false))
-    goto done;
-  double start_time = 0;
-  if (!duration(&p, period, "start", &start_time, true))
-    goto done;
-  if (start_time > 0) {
-    fail(&p, DASH_UNSUPPORTED, "nonzero period start unsupported");
-    goto done;
-  }
-  xmlNode *chosen_video = NULL, *chosen_audio = NULL, *video_set = NULL,
-          *audio_set = NULL, *chosen_subtitle = NULL, *subtitle_set = NULL;
-  size_t chosen_video_ordinal = SIZE_MAX, chosen_audio_ordinal = SIZE_MAX;
-  bool video_ordinal_found = false, audio_ordinal_found = false;
-  size_t adaptation_ordinal = 0;
-  for (xmlNode *set = period->children; set; set = set->next)
-    if (named(set, "AdaptationSet")) {
-      size_t representation_ordinal = 0;
-      for (xmlNode *rep = set->children; rep; rep = rep->next)
-        if (named(rep, "Representation")) {
-          xmlNode *anc[] = {rep, set};
-          char *kind = inherited(anc, 2, "contentType"),
-               *mime = inherited(anc, 2, "mimeType");
-          bool video = kind ? !strcmp(kind, "video")
-                            : mime && !strncmp(mime, "video/", 6);
-          bool audio = kind ? !strcmp(kind, "audio")
-                            : mime && !strncmp(mime, "audio/", 6);
-          bool text =
-              kind ? !strcmp(kind, "text")
-                   : mime && (!strncmp(mime, "text/", 5) ||
-                              !strcmp(mime, "application/ttml+xml") ||
-                              !strcmp(mime, "application/x-srt"));
-          xmlFree(kind);
-          xmlFree(mime);
-          DashRepresentation *entry = NULL;
-          size_t ordinal = 0;
-          if (video) {
-            if (m.video_catalog_count == DASH_MAX_VIDEO_REPRESENTATIONS) {
-              fail(&p, DASH_LIMIT, "DASH video catalog limit exceeded");
-              goto done;
-            }
-            ordinal = m.video_catalog_count;
-            entry = &m.video_catalog[ordinal];
-          } else if (audio) {
-            if (m.audio_catalog_count == DASH_MAX_AUDIO_REPRESENTATIONS) {
-              fail(&p, DASH_LIMIT, "DASH audio catalog limit exceeded");
-              goto done;
-            }
-            ordinal = m.audio_catalog_count;
-            entry = &m.audio_catalog[ordinal];
-          } else if (text) {
-            if (m.text_catalog_count == DASH_MAX_TEXT_REPRESENTATIONS) {
-              fail(&p, DASH_LIMIT, "DASH text catalog limit exceeded");
-              goto done;
-            }
-            ordinal = m.text_catalog_count;
-            entry = &m.text_catalog[ordinal];
-          }
-          if (entry) {
-            if (!catalog_entry(&p, set, rep, adaptation_ordinal,
-                               representation_ordinal, entry))
-              goto done;
-            if (video) {
-              m.video_catalog_count++;
-              if (requested.has_video) {
-                if (requested.video_ordinal == ordinal) {
-                  video_ordinal_found = true;
-                  if (requested.video_bandwidth == entry->bandwidth) {
-                    chosen_video = rep;
-                    video_set = set;
-                    chosen_video_ordinal = ordinal;
-                  }
-                }
-              } else if (!chosen_video ||
-                         entry->bandwidth >
-                             m.video_catalog[chosen_video_ordinal].bandwidth) {
-                chosen_video = rep;
-                video_set = set;
-                chosen_video_ordinal = ordinal;
-              }
-            } else if (audio) {
-              m.audio_catalog_count++;
-              if (requested.has_audio) {
-                if (requested.audio_ordinal == ordinal) {
-                  audio_ordinal_found = true;
-                  chosen_audio = rep;
-                  audio_set = set;
-                  chosen_audio_ordinal = ordinal;
-                }
-              } else if (!chosen_audio ||
-                         entry->bandwidth >
-                             m.audio_catalog[chosen_audio_ordinal].bandwidth) {
-                chosen_audio = rep;
-                audio_set = set;
-                chosen_audio_ordinal = ordinal;
-              }
-            } else {
-              m.text_catalog_count++;
-              if (requested.has_subtitles && requested.subtitle_ordinal == ordinal &&
-                  dash_subtitle_supported(entry)) {
-                chosen_subtitle = rep;
-                subtitle_set = set;
-              }
-            }
-          }
-          representation_ordinal++;
-        }
-      adaptation_ordinal++;
-    }
-  if (catalog_only)
-    goto done;
-  if (requested.has_video && !video_ordinal_found) {
-    fail(&p, DASH_INVALID, "unknown DASH video selection ID");
-    goto done;
-  }
-  if (requested.has_video && !chosen_video) {
-    fail(&p, DASH_INVALID,
-         "DASH video selection bandwidth is stale or incorrect");
-    goto done;
-  }
-  if (requested.has_audio && !audio_ordinal_found) {
-    fail(&p, DASH_INVALID, "unknown DASH audio selection ID");
-    goto done;
-  }
-  if (!chosen_video && !chosen_audio) {
-    fail(&p, DASH_UNSUPPORTED, "no audio/video representation");
-    goto done;
-  }
-  if (requested.has_subtitles && !chosen_subtitle) {
-    fail(&p, DASH_UNSUPPORTED, "DASH subtitle format or selection unsupported");
-    goto done;
-  }
-  xmlNode *chosen[] = {chosen_video, chosen_audio, chosen_subtitle},
-          *sets[] = {video_set, audio_set, subtitle_set};
-  DashTrack *tracks[] = {&m.video, &m.audio, &m.subtitle};
-  DashRepresentation *catalogs[] = {m.video_catalog, m.audio_catalog, m.text_catalog};
-  size_t ordinals[] = {chosen_video_ordinal, chosen_audio_ordinal, requested.subtitle_ordinal};
-  for (size_t i = 0; i < sizeof(tracks) / sizeof(*tracks); i++)
-    if (chosen[i]) {
-      DashRepresentation *entry = &catalogs[i][ordinals[i]];
-      tracks[i]->bandwidth = entry->bandwidth;
-      tracks[i]->catalog_ordinal = ordinals[i];
-      tracks[i]->adaptation_ordinal = entry->adaptation_ordinal;
-      tracks[i]->representation_ordinal = entry->representation_ordinal;
-      strcpy(tracks[i]->representation_id, entry->representation_id);
-      xmlNode *levels[] = {root, period, sets[i], chosen[i]};
-      if (!fill_track(&p, levels, base, m.duration, tracks[i]))
-        goto done;
-    }
-  if (m.subtitle.present && (m.subtitle.initialization_url[0] || m.subtitle.segment_count != 1)) {
-    fail(&p, DASH_UNSUPPORTED, "DASH subtitle selection requires one standalone text resource");
-    goto done;
-  }
-  char video_id[40] = "", audio_id[24] = "", subtitle_id[24] = "";
-  if (m.video.present) {
-    int count = snprintf(video_id, sizeof(video_id), "v%llu.%llu",
-                         (unsigned long long)m.video.catalog_ordinal,
-                         (unsigned long long)m.video.bandwidth);
-    if (count < 0 || (size_t)count >= sizeof(video_id)) {
-      fail(&p, DASH_LIMIT, "canonical DASH video selection is too long");
-      goto done;
-    }
-  }
-  if (m.audio.present) {
-    int count = snprintf(audio_id, sizeof(audio_id), "a%llu",
-                         (unsigned long long)m.audio.catalog_ordinal);
-    if (count < 0 || (size_t)count >= sizeof(audio_id)) {
-      fail(&p, DASH_LIMIT, "canonical DASH audio selection is too long");
-      goto done;
-    }
-  }
-  if (m.subtitle.present)
-    snprintf(subtitle_id, sizeof(subtitle_id), "|s%zu", m.subtitle.catalog_ordinal);
-  int selection_length = snprintf(m.selection, sizeof(m.selection), "%s%s%s%s",
-                                  video_id,
-                                  m.video.present && m.audio.present ? "|" : "",
-                                  audio_id, subtitle_id);
-  if (selection_length < 0 ||
-      (size_t)selection_length >= sizeof(m.selection)) {
-    fail(&p, DASH_LIMIT, "canonical DASH selection is too long");
-    goto done;
-  }
+
 done:
   xmlFreeDoc(doc);
   if (p.result == DASH_OK)
@@ -1054,6 +1109,8 @@ DashResult dash_parse(const char *text, size_t length, const char *base,
 #include "../utils/log.h"
 #include "../utils/path.h"
 #include "finalize.h"
+#include "engine_runner.h"
+#include <inttypes.h>
 #include "hls.h"
 #include <openssl/evp.h>
 #ifdef _WIN32
@@ -1118,7 +1175,7 @@ static bool reserve_track(const char *path) {
 
 static bool selected_fingerprint(const char root[65], const char *selection,
                                  char output[65]) {
-  char identity[192];
+  char identity[STREAM_LAYOUT_SIZE + 192];
   int count = snprintf(identity, sizeof(identity), "%s|%s", root,
                        selection ? selection : "");
   if (count < 0 || (size_t)count >= sizeof(identity))
@@ -1369,6 +1426,34 @@ static bool dash_default_choice(const PreflightReader *reader, const char *xml, 
   return best != SIZE_MAX;
 }
 
+/* A live proof binds the selected representations. Segment numbers and the
+ * list of available periods legitimately change on each reload. Each bounded
+ * epoch still goes through packet-level verification before publication. */
+static bool selected_layout(const DashManifest *m, char layout[STREAM_LAYOUT_SIZE]) {
+  stream_layout_init(layout);
+  const DashRepresentation *entries[] = {
+    m->video.present ? &m->video_catalog[m->video.catalog_ordinal] : NULL,
+    m->audio.present ? &m->audio_catalog[m->audio.catalog_ordinal] : NULL,
+    m->subtitle.present ? &m->text_catalog[m->subtitle.catalog_ordinal] : NULL
+  };
+  for (size_t i = 0; i < 3; i++)
+    if (entries[i] && !stream_layout_set(layout, (unsigned)i, entries[i], sizeof(*entries[i])))
+      return false;
+  return stream_layout_set(layout, 3, m->selection, strlen(m->selection));
+}
+
+bool dash_manifest_layout_matches(const char *layout, const unsigned char *xml,
+                                  size_t length, const char *base, const char *selection) {
+  if (stream_layout_matches(layout, 0, xml, length))
+    return true;
+  DashManifest m = {0};
+  char observed[STREAM_LAYOUT_SIZE];
+  bool ok = dash_parse_selected((const char *)xml, length, base, selection, &m, NULL, 0) == DASH_OK &&
+            selected_layout(&m, observed) && strcmp(layout, observed) == 0;
+  dash_manifest_free(&m);
+  return ok;
+}
+
 bool dash_preflight_read(CurlStreamBudget *budget, const char *selection,
                          DashVerifiedChoice *choice, HlsPreflightGet get, void *context) {
   if (!choice)
@@ -1400,7 +1485,12 @@ bool dash_preflight_read(CurlStreamBudget *budget, const char *selection,
   }
   if (ok) {
     stream_layout_init(verified.media.stream_layout);
-    ok = stream_layout_set(verified.media.stream_layout, 0, xml, length);
+    DashManifest manifest = {0};
+    ok = dash_parse_selected(xml, length, budget->manifest_url, verified.media.selection,
+                             &manifest, NULL, 0) == DASH_OK &&
+         (manifest.dynamic ? selected_layout(&manifest, verified.media.stream_layout)
+                           : stream_layout_set(verified.media.stream_layout, 0, xml, length));
+    dash_manifest_free(&manifest);
   }
   free(xml);
   free(reader.buffer);
@@ -1476,6 +1566,278 @@ static bool sync_parent(const char *path) {
 }
 #endif
 
+#define DASH_CAPTURE_EPOCHS 64
+
+typedef struct {
+  FILE *epochs[DASH_CAPTURE_EPOCHS];
+  size_t count;
+  double period_start, period_duration;
+  uint64_t next[3], timescales[3], bytes;
+  bool timed[3];
+  char layout[STREAM_LAYOUT_SIZE], origin[DASH_URL_MAX];
+  bool partial, live;
+} DashCapture;
+
+static void discard_capture(void *opaque) {
+  DashCapture *capture = opaque;
+  for (size_t i = 0; i < capture->count; ++i)
+    fclose(capture->epochs[i]);
+  free(capture);
+}
+
+static FILE *open_track(const char *path
+#ifdef _WIN32
+                        , MediaStage *stage
+#endif
+                        ) {
+#ifdef _WIN32
+  FileIdentity identity;
+  uint64_t size;
+  return media_asset_identity(stage, path, &identity)
+      ? media_stage_read_owned(stage, path, &identity, &size) : NULL;
+#else
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  FILE *stream = owned_file(fd) ? fdopen(fd, "rb") : NULL;
+  if (!stream && fd >= 0)
+    close(fd);
+  return stream;
+#endif
+}
+
+/* Download only the suffix after the cursor. Commit the cursor after every
+ * selected track has been downloaded and the epoch has a valid container. */
+static int capture_period(Download *d, DashCapture *capture, const DashManifest *period,
+                          const char *const paths[3], bool continued_window,
+                          const DownloadManagerConfig *config
+#ifdef _WIN32
+                          , MediaStage *stage
+#endif
+                          ) {
+  bool same = capture->count && period->period_start == capture->period_start;
+  if (capture->count && period->period_start < capture->period_start)
+    return 0;
+  if (capture->count && !same && continued_window &&
+      (capture->period_duration <= 0 ||
+       fabs(capture->period_start + capture->period_duration - period->period_start) > 0.000001))
+    return ENGINE_PARTIAL_CAPTURE;
+  const DashTrack *tracks[] = {&period->video, &period->audio, &period->subtitle};
+  DashTrack pending[3] = {0};
+  uint64_t next[3] = {0}, timescales[3] = {0};
+  bool timed[3] = {0};
+  size_t total_tracks = 0, new_tracks = 0;
+  for (size_t i = 0; i < 3; ++i) {
+    if (!tracks[i]->present)
+      continue;
+    ++total_tracks;
+    pending[i] = *tracks[i];
+    timed[i] = tracks[i]->uses_timeline;
+    timescales[i] = tracks[i]->timescale;
+    if (same) {
+      if (capture->timed[i] != timed[i] || (timed[i] && capture->timescales[i] != timescales[i]))
+        return -9;
+      while (pending[i].segment_count) {
+        const DashSegment *first = pending[i].segments;
+        uint64_t position = timed[i] ? first->time : first->number;
+        if (position >= capture->next[i]) {
+          if (position != capture->next[i])
+            return ENGINE_PARTIAL_CAPTURE;
+          break;
+        }
+        if (timed[i] && first->duration > capture->next[i] - position)
+          return -9;
+        ++pending[i].segments;
+        --pending[i].segment_count;
+      }
+    }
+    if (pending[i].segment_count) {
+      ++new_tracks;
+      const DashSegment *last = &pending[i].segments[pending[i].segment_count - 1];
+      uint64_t start = timed[i] ? last->time : last->number;
+      uint64_t duration = timed[i] ? last->duration : 1;
+      if (UINT64_MAX - start < duration)
+        return -9;
+      next[i] = start + duration;
+    }
+  }
+  if (!new_tracks)
+    return 0;
+  if (new_tracks != total_tracks)
+    return period->dynamic ? 0 : -9; /* wait for both tracks only while updates are expected */
+  if (capture->count == DASH_CAPTURE_EPOCHS) {
+    queue_manager_set_site_error(d->id, "DASH capture exceeded the supported window count");
+    return -9;
+  }
+  char layout[STREAM_LAYOUT_SIZE];
+  if (!selected_layout(period, layout) || (same && strcmp(layout, capture->layout))) {
+    queue_manager_set_site_error(d->id, "Selected DASH tracks changed during capture");
+    return -9;
+  }
+  char identity[65], cursor[128];
+  snprintf(cursor, sizeof(cursor), "%zu/%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+           capture->count, next[0], next[1], next[2]);
+  if (!selected_fingerprint(layout, cursor, identity))
+    return -1;
+  FILE *epoch = file_open_scratch(d->dest_path);
+  if (!epoch)
+    return -1;
+  MuxerInput inputs[3] = {0};
+  MediaSampleRole roles[3];
+  const MediaSampleRole track_roles[] = {SAMPLE_VIDEO, SAMPLE_AUDIO, SAMPLE_SUBTITLE};
+  size_t count = 0;
+  int rc = 0;
+  uint64_t bytes = capture->bytes;
+  for (size_t i = 0; i < 3 && rc == 0; ++i) {
+    if (!pending[i].present)
+      continue;
+    uint64_t size = 0;
+    rc = download_track(d, &pending[i], paths[i], identity, &size, false
+#ifdef _WIN32
+                        , stage
+#endif
+                        );
+    if (rc == 0) {
+      inputs[count].file = open_track(paths[i]
+#ifdef _WIN32
+                                      , stage
+#endif
+                                      );
+      roles[count++] = track_roles[i];
+      bytes += size;
+    }
+  }
+  if (rc == 0) {
+    MuxerOptions options = {.format = dash_output_format(period),
+        .cancel = &d->cancel_requested, .pause = &d->pause_requested,
+        .timeout_sec = config->transfer_timeout_sec};
+    MuxerResult result = media_mux_verified(inputs, roles, count, epoch, &options,
+                                            period->audio.present);
+    if (result != MUXER_OK || fseek(epoch, 0, SEEK_SET) != 0)
+      rc = result == MUXER_INTERRUPTED ? -1 : -9;
+  }
+  for (size_t i = 0; i < count; ++i)
+    if (inputs[i].file)
+      fclose(inputs[i].file);
+  if (rc != 0) {
+    fclose(epoch);
+    return rc;
+  }
+  capture->epochs[capture->count++] = epoch;
+  strcpy(capture->layout, layout);
+  capture->period_start = period->period_start;
+  capture->period_duration = period->duration;
+  memcpy(capture->next, next, sizeof(next));
+  memcpy(capture->timed, timed, sizeof(timed));
+  memcpy(capture->timescales, timescales, sizeof(timescales));
+  capture->bytes = bytes;
+  atomic_store(&d->bytes_downloaded, bytes);
+  return 0;
+}
+
+static int capture_mpd(Download *d, DashManifest *manifest, unsigned char *xml,
+                       const char *const paths[3], const char *output, bool *partial
+#ifdef _WIN32
+                       , MediaStage *stage
+#endif
+                       ) {
+  DashCapture *capture = d->media_checkpoint;
+  const char *url = queue_manager_media_url(d);
+  size_t origin_length = strcspn(url, "?#");
+  if (!capture) {
+    capture = calloc(1, sizeof(*capture));
+    if (!capture)
+      return -1;
+    if (!selected_layout(manifest, capture->layout) || origin_length >= sizeof(capture->origin)) {
+      free(capture);
+      return -9;
+    }
+    memcpy(capture->origin, url, origin_length);
+    d->media_checkpoint = capture;
+    d->free_media_checkpoint = discard_capture;
+  }
+  if (strlen(capture->origin) != origin_length || strncmp(url, capture->origin, origin_length)) {
+    queue_manager_set_site_error(d->id, "Replacement DASH manifest path changed");
+    return -9;
+  }
+  DownloadManagerConfig config;
+  config_get(&config);
+  const MuxerFormat format = dash_output_format(manifest);
+  char selection[DASH_SELECTION_MAX];
+  strcpy(selection, manifest->selection);
+  capture->live |= manifest->dynamic;
+  atomic_store(&d->bytes_downloaded, capture->bytes);
+  int rc = 0;
+  while (!capture->partial) {
+    for (DashManifest *period = manifest; period; period = period->next_period) {
+      rc = capture_period(d, capture, period, paths, capture->live, &config
+#ifdef _WIN32
+                          , stage
+#endif
+                          );
+      if (rc == ENGINE_PARTIAL_CAPTURE && capture->count) {
+        capture->partial = true;
+        break;
+      }
+      if (rc != 0)
+        return rc;
+    }
+    if (!manifest->dynamic || capture->partial)
+      break;
+    unsigned wait = (unsigned)(fmin(60, fmax(0.1, manifest->minimum_update_period)) * 1000);
+    for (unsigned ms = 0; ms < wait && !dash_stopped(d); ms += 100)
+      dm_thread_sleep_ms(wait - ms < 100 ? wait - ms : 100);
+    if (dash_stopped(d))
+      return -1;
+    char base[DASH_URL_MAX], fingerprint[65], error[128];
+    size_t length;
+    rc = hls_fetch_manifest(d, xml, DASH_MAX_MANIFEST_BYTES, &length, base, fingerprint);
+    if (rc != 0)
+      return rc;
+    dash_manifest_free(manifest);
+    if (dash_parse_selected((char *)xml, length, base, selection, manifest, error, sizeof(error)) != DASH_OK) {
+      queue_manager_set_site_error(d->id, error);
+      return -9;
+    }
+  }
+  if (!capture->count || dash_stopped(d))
+    return -1;
+  FILE *joined = file_open_scratch(d->dest_path);
+  if (!joined)
+    return -1;
+  for (size_t i = 0; i < capture->count; ++i)
+    rewind(capture->epochs[i]);
+  MuxerOptions options = {.format = format, .cancel = &d->cancel_requested,
+      .pause = &d->pause_requested, .timeout_sec = config.transfer_timeout_sec};
+  MuxerResult result = muxer_join_epochs(capture->epochs, capture->count, joined, &options);
+  rc = result == MUXER_OK ? -1 : result == MUXER_INTERRUPTED ? -1 : -9;
+  if (result == MUXER_OK && fseek(joined, 0, SEEK_SET) == 0) {
+#ifdef _WIN32
+    FileIdentity identity;
+    FileHandle out = media_asset_reset(stage, output, 0, &identity)
+        ? media_stage_open_owned(stage, output, &identity) : INVALID_FILE_HANDLE;
+#else
+    FileHandle out = open(output, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (!owned_file(out) || !file_handle_resize(out, 0)) {
+      file_close(out);
+      out = INVALID_FILE_HANDLE;
+    }
+#endif
+    if (out != INVALID_FILE_HANDLE) {
+      uint64_t offset = 0;
+      rc = media_write_stream(joined, out, &offset, d) ? 0 : -1;
+#ifdef _WIN32
+      if (rc == 0 && !file_download_flush(out))
+#else
+      if (rc == 0 && !file_handle_flush(out))
+#endif
+        rc = -1;
+      file_close(out);
+    }
+  }
+  fclose(joined);
+  *partial = capture->partial;
+  return rc;
+}
+
 int dash_run_download(Download *d) {
   if (d->requires_browser_context &&
       (!d->request || !d->request->browser_context))
@@ -1518,6 +1880,7 @@ int dash_run_download(Download *d) {
   }
 #endif
   int rc = -1;
+  bool partial = false;
   DashManifest manifest = {0};
   unsigned char *buffer = malloc(DASH_MAX_MANIFEST_BYTES + 1);
   char base[DASH_URL_MAX], fingerprint[65], error[128];
@@ -1551,6 +1914,23 @@ int dash_run_download(Download *d) {
       rc = -9;
       goto finish;
     }
+  }
+  bool muxed = false;
+  MuxerFormat format = dash_output_format(&manifest);
+  const char *primary = NULL;
+  if (manifest.dynamic || manifest.next_period || d->media_checkpoint) {
+    const char *paths[] = {video, audio, subtitle};
+    rc = capture_mpd(d, &manifest, buffer, paths, merged, &partial
+#ifdef _WIN32
+                     , stage
+#endif
+                     );
+    if (rc != 0)
+      goto finish;
+    atomic_store(&d->finishing, true);
+    primary = merged;
+    muxed = true;
+    goto verify_output;
   }
   char track_identity[65];
   if (!selected_fingerprint(fingerprint, manifest.selection, track_identity))
@@ -1603,12 +1983,7 @@ int dash_run_download(Download *d) {
     goto finish;
   }
   atomic_store(&d->finishing, true);
-  const char *primary = manifest.video.present ? video : audio;
-  bool video_webm = manifest.video.present &&
-      strcmp(manifest.video_catalog[manifest.video.catalog_ordinal].mime_type, "video/webm") == 0;
-  bool audio_webm = manifest.audio.present &&
-      strcmp(manifest.audio_catalog[manifest.audio.catalog_ordinal].mime_type, "audio/webm") == 0;
-  MuxerFormat format = dash_output_format(&manifest);
+  primary = manifest.video.present ? video : audio;
   const char *caption = manifest.subtitle.present ? subtitle : NULL;
   const char *language = caption ? manifest.text_catalog[manifest.subtitle.catalog_ordinal].language : NULL;
   const char *audio_input = manifest.video.present && manifest.audio.present ? audio : NULL;
@@ -1616,7 +1991,6 @@ int dash_run_download(Download *d) {
       ? manifest.audio_catalog[manifest.audio.catalog_ordinal].language : NULL;
   MuxerTrackMetadata renditions[2] = {{.language = audio_lang, .is_default = true}};
   const MuxerTrackMetadata *metadata = audio_lang && *audio_lang ? renditions : NULL;
-  bool muxed = false;
 #ifdef _WIN32
   int status = media_asset_remux(d, stage, primary, audio_input, caption, language,
                                  merged, format, metadata);
@@ -1654,6 +2028,12 @@ int dash_run_download(Download *d) {
     rc = -9;
     goto finish;
   }
+verify_output:
+  ;
+  bool video_webm_output = manifest.video.present &&
+      strcmp(manifest.video_catalog[manifest.video.catalog_ordinal].mime_type, "video/webm") == 0;
+  bool audio_webm_output = manifest.audio.present &&
+      strcmp(manifest.audio_catalog[manifest.audio.catalog_ordinal].mime_type, "audio/webm") == 0;
   if (d->request && d->request->expected_sha256[0]) {
 #ifdef _WIN32
     FileIdentity identity;
@@ -1670,9 +2050,9 @@ int dash_run_download(Download *d) {
   }
   const char *suffix = muxed ? (format == MUXER_WEBM ? ".webm" :
                                format == MUXER_MATROSKA ? ".mkv" : ".mp4") :
-      manifest.video.present ? (video_webm ? ".webm" : ".mp4") :
-      (audio_webm ? ".webm" : ".m4a");
-  const char *audio_suffix = audio_webm ? ".audio.webm" : ".audio.m4a";
+      manifest.video.present ? (video_webm_output ? ".webm" : ".mp4") :
+      (audio_webm_output ? ".webm" : ".m4a");
+  const char *audio_suffix = audio_webm_output ? ".audio.webm" : ".audio.m4a";
 #ifdef _WIN32
   char desired[IPC_MAX_PATH_LEN], companion[IPC_MAX_PATH_LEN];
   bool separate = !muxed && manifest.video.present && manifest.audio.present;
@@ -1754,6 +2134,8 @@ int dash_run_download(Download *d) {
   }
 #endif
 finish:
+  if (rc == 0 || rc == -2 || atomic_load(&d->cancel_requested))
+    queue_manager_discard_media_checkpoint(d);
   free(buffer);
   dash_manifest_free(&manifest);
 #ifdef _WIN32
@@ -1767,5 +2149,5 @@ finish:
   if (rc == -2)
     unlink(original);
 #endif
-  return rc;
+  return rc == 0 && partial ? ENGINE_PARTIAL_CAPTURE : rc;
 }

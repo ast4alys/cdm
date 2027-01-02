@@ -68,6 +68,18 @@ typedef struct {
   bool active, skip, initialization;
 } Pending;
 
+size_t youtube_buffered_ranges(const YoutubeTrackState *video, const YoutubeTrackState *audio,
+                               const SabrFormatId formats[2], SabrBufferedRange ranges[2]) {
+  const YoutubeTrackState *tracks[] = {video, audio};
+  size_t count = 0;
+  for (size_t i = 0; i < 2; ++i)
+    if (tracks[i]->has_segment)
+      ranges[count++] = (SabrBufferedRange){
+          .format = formats[i], .end_ms = tracks[i]->end_ms,
+          .start_segment = tracks[i]->first_segment, .end_segment = tracks[i]->last_segment};
+  return count;
+}
+
 static long double track_estimated_size(const YoutubeTrackState *track) {
   if (!track->has_end || !track->has_segment || !track->bytes ||
       track->last_segment < track->first_segment ||

@@ -13,6 +13,7 @@
 #include "media_assets.h"
 #include <curl/curl.h>
 #include <limits.h>
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,34 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+
+bool youtube_selection_identity(const YoutubeSelection *s, char hex[65]) {
+  if (!s || !hex || !s->video_id[0])
+    return false;
+  const SabrCapturedRequest *r = &s->browser_capture;
+  if (r->video_format_length > sizeof(r->video_format) ||
+      r->audio_format_length > sizeof(r->audio_format))
+    return false;
+  char layout[1400];
+  int length = snprintf(layout, sizeof(layout), "%s/%u/%u/%llu/%llu/%zu:%s/%zu:%s/%zu/%zu",
+      s->video_id, s->video_itag, s->audio_itag,
+      (unsigned long long)s->video_last_modified, (unsigned long long)s->audio_last_modified,
+      strlen(s->video_xtags), s->video_xtags, strlen(s->audio_xtags), s->audio_xtags,
+      r->video_format_length, r->audio_format_length);
+  unsigned char digest[32];
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  bool ok = ctx && length > 0 && (size_t)length < sizeof(layout) &&
+      EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+      EVP_DigestUpdate(ctx, layout, (size_t)length) == 1 &&
+      EVP_DigestUpdate(ctx, r->video_format, r->video_format_length) == 1 &&
+      EVP_DigestUpdate(ctx, r->audio_format, r->audio_format_length) == 1 &&
+      EVP_DigestFinal_ex(ctx, digest, NULL) == 1;
+  EVP_MD_CTX_free(ctx);
+  if (ok)
+    for (size_t i = 0; i < sizeof(digest); ++i)
+      snprintf(hex + 2*i, 3, "%02x", digest[i]);
+  return ok;
+}
 
 static const cJSON *item(const cJSON *parent, const char *key) {
   return cJSON_GetObjectItemCaseSensitive(parent, key);
@@ -563,17 +592,8 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
         video->last_segment >= video->end_segment &&
         audio->last_segment >= audio->end_segment) return 0;
     SabrBufferedRange ranges[2];
-    size_t range_count = 0;
-    if (video->has_segment)
-      ranges[range_count++] = (SabrBufferedRange){
-          .format = video_id, .end_ms = video->end_ms,
-          .end_segment = video->last_segment,
-          .start_segment = video->first_segment};
-    if (audio->has_segment)
-      ranges[range_count++] = (SabrBufferedRange){
-          .format = audio_id, .end_ms = audio->end_ms,
-          .end_segment = audio->last_segment,
-          .start_segment = audio->first_segment};
+    const SabrFormatId formats[] = {video_id, audio_id};
+    size_t range_count = youtube_buffered_ranges(video, audio, formats, ranges);
     uint64_t playback_ms = video->end_ms < audio->end_ms
                                ? video->end_ms : audio->end_ms;
     size_t request_length = 0;
@@ -645,8 +665,54 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
   return stopped(d) ? -1 : -9;
 }
 
+typedef struct {
+  char identity[65];
+  YoutubeTrackState video, audio;
 #ifdef _WIN32
-static int download_selected_windows(Download *d, YoutubeSelection *selection) {
+  FileIdentity video_id, audio_id;
+  bool staged;
+#else
+  char video_path[1100], audio_path[1100];
+#endif
+} YoutubeCheckpoint;
+
+static void discard_youtube_checkpoint(void *opaque) {
+  YoutubeCheckpoint *checkpoint = opaque;
+#ifndef _WIN32
+  file_close(checkpoint->video.file);
+  file_close(checkpoint->audio.file);
+  if (checkpoint->video_path[0])
+    unlink(checkpoint->video_path);
+  if (checkpoint->audio_path[0])
+    unlink(checkpoint->audio_path);
+#endif
+  free(checkpoint);
+}
+
+static YoutubeCheckpoint *youtube_checkpoint(Download *d, const YoutubeSelection *selection) {
+  char identity[65];
+  if (!youtube_selection_identity(selection, identity))
+    return NULL;
+  YoutubeCheckpoint *checkpoint = d->media_checkpoint;
+  if (checkpoint) {
+    if (strcmp(checkpoint->identity, identity))
+      return NULL;
+    return checkpoint;
+  }
+  checkpoint = calloc(1, sizeof(*checkpoint));
+  if (!checkpoint)
+    return NULL;
+  strcpy(checkpoint->identity, identity);
+  checkpoint->video = (YoutubeTrackState){.file = INVALID_FILE_HANDLE, .itag = selection->video_itag};
+  checkpoint->audio = (YoutubeTrackState){.file = INVALID_FILE_HANDLE, .itag = selection->audio_itag};
+  d->media_checkpoint = checkpoint;
+  d->free_media_checkpoint = discard_youtube_checkpoint;
+  return checkpoint;
+}
+
+#ifdef _WIN32
+static int download_selected_windows(Download *d, YoutubeSelection *selection,
+                                     YoutubeCheckpoint *checkpoint) {
   uint64_t reservation_size;
   if (!d->reserved_file || !d->has_file_identity ||
       !media_job_path_allowed(d->dest_path, DOWNLOAD_MEDIA_VIDEO) ||
@@ -660,19 +726,23 @@ static int download_selected_windows(Download *d, YoutubeSelection *selection) {
   bool copy_audio = selection->audio_itag == 140;
   const char *audio_name = copy_audio ? "yt-audio.m4a" : "yt-audio.webm";
   const char *merged_name = "yt-merged.mp4";
-  FileIdentity vi, ai;
   FileHandle vf = INVALID_FILE_HANDLE, af = INVALID_FILE_HANDLE;
   int result = -4;
-  if (media_asset_reset(stage, video_name, 0, &vi) &&
-      media_asset_reset(stage, audio_name, 0, &ai)) {
-    vf = media_stage_open_owned(stage, video_name, &vi);
-    af = media_stage_open_owned(stage, audio_name, &ai);
+  if (!checkpoint->staged)
+    checkpoint->staged = media_asset_reset(stage, video_name, 0, &checkpoint->video_id) &&
+                         media_asset_reset(stage, audio_name, 0, &checkpoint->audio_id);
+  if (checkpoint->staged) {
+    vf = media_stage_open_owned(stage, video_name, &checkpoint->video_id);
+    af = media_stage_open_owned(stage, audio_name, &checkpoint->audio_id);
   }
-  if (vf != INVALID_FILE_HANDLE && af != INVALID_FILE_HANDLE) {
-    YoutubeTrackState video = {.file = vf, .itag = selection->video_itag};
-    YoutubeTrackState audio = {.file = af, .itag = selection->audio_itag};
-    update_transfer_progress(d, 0, selection->expected_size, 0);
-    result = transfer_selected(d, selection, &video, &audio);
+  uint64_t vsize, asize;
+  if (vf != INVALID_FILE_HANDLE && af != INVALID_FILE_HANDLE &&
+      file_download_handle_size(vf, &vsize) && vsize == checkpoint->video.bytes &&
+      file_download_handle_size(af, &asize) && asize == checkpoint->audio.bytes) {
+    checkpoint->video.file = vf;
+    checkpoint->audio.file = af;
+    update_transfer_progress(d, vsize + asize, selection->expected_size, 0);
+    result = transfer_selected(d, selection, &checkpoint->video, &checkpoint->audio);
     if (result == 0) {
       atomic_store(&d->finishing, true);
       if (!file_download_flush(vf) || !file_download_flush(af))
@@ -699,10 +769,9 @@ static int download_selected_windows(Download *d, YoutubeSelection *selection) {
           : -4;
     }
   }
-  /* SABR restarts at byte zero. Keep assets while publication may need them
-   * for recovery. */
   DbMediaPublication publication;
-  if (result == 0 || db_load_media_publication(d->id, &publication) == 0)
+  if (result == 0 || (atomic_load(&d->cancel_requested) &&
+                      db_load_media_publication(d->id, &publication) == 0))
     media_discard_assets(stage);
   media_stage_close(stage);
   return result;
@@ -732,11 +801,16 @@ int youtube_run_download(Download *d) {
     goto done;
   }
   if (stopped(d)) goto done;
+  YoutubeCheckpoint *checkpoint = youtube_checkpoint(d, selection);
+  if (!checkpoint) {
+    queue_manager_set_site_error(d->id, "Could not verify the selected YouTube tracks against the checkpoint");
+    result = -9;
+    goto done;
+  }
 #ifdef _WIN32
-  result = download_selected_windows(d, selection);
+  result = download_selected_windows(d, selection, checkpoint);
 #else
-  char original[1024], video_path[1100] = "", audio_path[1100] = "",
-      merged_path[1100] = "", published[1024] = "", companion[1024] = "";
+  char original[1024], merged_path[1100] = "", published[1024] = "", companion[1024] = "";
   memcpy(original, d->dest_path, sizeof(original));
   int reserved = open(original, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   struct stat claim;
@@ -746,33 +820,34 @@ int youtube_run_download(Download *d) {
     result = -3;
     goto done;
   }
-  if (!stage_path(original, ".cdm-yt-video-XXXXXX", video_path,
-                  sizeof(video_path)) ||
-      !stage_path(original, ".cdm-yt-audio-XXXXXX", audio_path,
-                  sizeof(audio_path)) ||
-      !stage_path(original, ".cdm-yt-merged-XXXXXX", merged_path,
-                  sizeof(merged_path))) {
-    close(reserved);
-    goto done;
+  char *video_path = checkpoint->video_path, *audio_path = checkpoint->audio_path;
+  if (!stage_path(original, ".cdm-yt-merged-XXXXXX", merged_path, sizeof(merged_path)))
+    goto clean_stage;
+  if (checkpoint->video.file == INVALID_FILE_HANDLE) {
+    if (!stage_path(original, ".cdm-yt-video-XXXXXX", video_path, sizeof(checkpoint->video_path)) ||
+        !stage_path(original, ".cdm-yt-audio-XXXXXX", audio_path, sizeof(checkpoint->audio_path)))
+      goto failed_stage;
+    checkpoint->video.file = mkstemp(video_path);
+    checkpoint->audio.file = mkstemp(audio_path);
+    if (checkpoint->video.file == INVALID_FILE_HANDLE)
+      video_path[0] = 0;
+    if (checkpoint->audio.file == INVALID_FILE_HANDLE)
+      audio_path[0] = 0;
+    if (!video_path[0] || !audio_path[0] ||
+        fcntl(checkpoint->video.file, F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(checkpoint->audio.file, F_SETFD, FD_CLOEXEC) == -1)
+      goto failed_stage;
   }
-  int video_fd = mkstemp(video_path);
-  int audio_fd = mkstemp(audio_path);
-  if (video_fd < 0 || audio_fd < 0) {
-    if (video_fd >= 0) close(video_fd);
-    if (audio_fd >= 0) close(audio_fd);
-    if (video_fd >= 0) unlink(video_path);
-    if (audio_fd >= 0) unlink(audio_path);
-    close(reserved);
-    goto done;
-  }
-  YoutubeTrackState video = {.file = video_fd, .itag = selection->video_itag};
-  YoutubeTrackState audio = {.file = audio_fd, .itag = selection->audio_itag};
-  update_transfer_progress(d, 0, selection->expected_size, 0);
-  result = transfer_selected(d, selection, &video, &audio);
+  uint64_t vsize, asize;
+  if (!file_handle_size(checkpoint->video.file, &vsize) || vsize != checkpoint->video.bytes ||
+      !file_handle_size(checkpoint->audio.file, &asize) || asize != checkpoint->audio.bytes)
+    goto failed_stage;
+  update_transfer_progress(d, vsize + asize, selection->expected_size, 0);
+  result = transfer_selected(d, selection, &checkpoint->video, &checkpoint->audio);
   if (result == 0) atomic_store(&d->finishing, true);
-  if (result == 0 && (fsync(video_fd) != 0 || fsync(audio_fd) != 0)) result = -1;
-  close(video_fd);
-  close(audio_fd);
+  if (result == 0 && (!file_handle_flush(checkpoint->video.file) ||
+                      !file_handle_flush(checkpoint->audio.file)))
+    result = -1;
   if (result != 0 || stopped(d)) goto clean_stage;
   const char *primary = video_path;
   bool merged = false;
@@ -789,6 +864,7 @@ int youtube_run_download(Download *d) {
              st.st_size > 0 && fsync(fd) == 0;
     if (fd >= 0) close(fd);
   }
+  if (output_fd < 0) merged_path[0] = 0;
   if (merged) primary = merged_path;
   if (stopped(d)) { result = -1; goto clean_stage; }
   if (!merged)
@@ -839,14 +915,18 @@ int youtube_run_download(Download *d) {
     unlink(published);
     if (companion[0]) unlink(companion);
   }
+  goto clean_stage;
+failed_stage:
+  queue_manager_discard_media_checkpoint(d);
+  result = -1;
 clean_stage:
-  unlink(video_path);
-  unlink(audio_path);
-  unlink(merged_path);
+  if (merged_path[0])
+    unlink(merged_path);
   close(reserved);
 #endif
 done:
-  ;
+  if (result == 0 || atomic_load(&d->cancel_requested))
+    queue_manager_discard_media_checkpoint(d);
   volatile unsigned char *secret = (volatile unsigned char *)selection;
   for (size_t i = 0; i < sizeof(*selection); i++) secret[i] = 0;
   free(selection);
