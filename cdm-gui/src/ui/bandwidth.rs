@@ -54,10 +54,7 @@ impl Scope {
             (Self::Job, _) => "Set to 0 for unlimited. Caps this download within the global limit.",
             (Self::Global, false) => "Unlimited (uses full available bandwidth)",
             (Self::Global, true) => "Applies across all active downloads.",
-            (Self::Download, false) => {
-                "Unlimited for this download. The global limit still applies."
-            }
-            (Self::Download, true) => "Caps this download within the global bandwidth limit.",
+            (Self::Download, _) => "The overall speed limit still applies.",
         }
     }
 }
@@ -154,6 +151,13 @@ impl Render for BandwidthControl {
 
         let job = matches!(self.scope, Scope::Job);
         let global = matches!(self.scope, Scope::Global);
+        let download = matches!(self.scope, Scope::Download);
+        let hint_color = cx.theme().muted_foreground;
+        let hint = || {
+            Text::Help
+                .style(Label::new(self.scope.hint(draft.enabled)))
+                .text_color(hint_color)
+        };
         let toggle_speed = cx.listener(|this, checked: &bool, _, cx| {
             this.edit(cx, |draft| draft.enabled = *checked);
         });
@@ -175,12 +179,18 @@ impl Render for BandwidthControl {
             .gap(px(GAP))
             .when(!job, |form| {
                 form.child(
-                    div()
-                        .when(global, |toggle| {
-                            toggle.self_start().flex().items_center().min_h(px(CONTROL))
-                        })
-                        .debug_selector(|| "bandwidth-toggle".to_string())
-                        .child(toggle),
+                    h_flex()
+                        .gap(px(GAP))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .when(global, |toggle| {
+                                    toggle.flex().items_center().min_h(px(CONTROL))
+                                })
+                                .debug_selector(|| "bandwidth-toggle".to_string())
+                                .child(toggle),
+                        )
+                        .when(download, |row| row.child(hint())),
                 )
             })
             .when(job || draft.enabled, |form| {
@@ -228,10 +238,6 @@ impl Render for BandwidthControl {
                     )
                 },
             )
-            .child(
-                Text::Help
-                    .style(Label::new(self.scope.hint(draft.enabled)))
-                    .text_color(cx.theme().muted_foreground),
-            )
+            .when(!download, |form| form.child(hint()))
     }
 }

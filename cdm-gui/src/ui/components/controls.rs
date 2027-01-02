@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     select::{SearchableVec, Select, SelectState},
 };
 use gpui_kit::{App, Div, ElementId, Entity, Role, SharedString, div, prelude::*, px};
@@ -92,11 +92,16 @@ pub(in crate::ui) fn motion_fraction(
 }
 
 pub(in crate::ui) fn input(id: impl Into<ElementId>, state: &Entity<InputState>) -> Input {
-    Text::Body.style(
-        Styled::h(Input::new(state).id(id), px(CONTROL))
-            .px(px(GAP))
-            .bg(gpui_kit::transparent_black()),
-    )
+    text_input_style(Styled::h(Input::new(state).id(id), px(CONTROL)).px(px(GAP)))
+}
+
+pub(in crate::ui) fn textarea(state: &Entity<TextareaState>) -> Textarea {
+    text_input_style(Textarea::new(state))
+}
+
+fn text_input_style<T: Styled>(input: T) -> T {
+    // Input and Textarea share GPUI Kit's border, radius, and focus ring.
+    Text::Body.style(input.bg(gpui_kit::transparent_black()))
 }
 
 pub(in crate::ui) fn select(

@@ -15,26 +15,33 @@ use std::path::Path;
 use crate::ipc::{AddOptions, DownloadDetails};
 use crate::model::{AddDownloadDraft, Dialog, DraftError, is_http_url};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, IndexPath, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::ButtonVariants as _,
-    dialog::DialogFooter,
+    checkbox::Checkbox,
+    dialog::{DialogClose, DialogFooter},
     form::Field,
     h_flex,
-    input::{InputEvent, InputState, Textarea, TextareaState},
+    input::{InputEvent, InputState, TextareaState},
     label::Label,
     notification::Notification,
+    scroll::ScrollableElement as _,
     select::{SearchableVec, Select, SelectEvent, SelectState},
     v_flex,
 };
 use gpui_kit::{
-    App, Context, Div, Entity, FocusHandle, Focusable as _, Render, Subscription, WeakEntity,
-    Window, div, prelude::*, px,
+    App, Context, Div, Entity, FocusHandle, Focusable as _, Render, Stateful, Subscription,
+    WeakEntity, Window, div, prelude::*, px,
 };
 
 use super::bandwidth::{BandwidthControl, Scope};
 use super::components::format::{bytes as format_bytes, eta as format_eta};
 use super::forms::{input_widget, new_input, normalize, sync_input};
 use super::{RootView, components, forms, tokens::*};
+
+const ADD_BODY_MAX_HEIGHT: f32 = 560.;
+// Leave room for the header, a wrapping footer, and the window's frame.
+const ADD_BODY_VIEWPORT_INSET: f32 = 168.;
 
 /// `IPC_BROWSER_HAS_COOKIE` / `HAS_USER_AGENT` / `HAS_REFERER`.
 pub(crate) const BROWSER_HAS_COOKIE: u32 = 1;
@@ -199,32 +206,68 @@ impl RootView {
         let view =
             cx.new(|cx| AddDownloadDialog::new(root, &draft, queues, categories, window, cx));
         let url = view.read(cx).url.clone();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let weak = weak.clone();
             let cancel = weak.clone();
             let submit = view.clone();
+            let body = view.clone();
+            let can_download = weak
+                .read_with(cx, |root, _| {
+                    !root.model.downloads.dialogs.add.url.trim().is_empty()
+                })
+                .unwrap_or(false);
+            let border = cx.theme().border;
             let width =
                 px(FORM_WIDTH).min((window.viewport_size().width - px(SECTION)).max(px(0.)));
             dialog
                 .centered()
                 .w(width)
-                .px(px(FORM_INSET))
-                .py(px(INSET))
-                .title(Text::Title.style(div()).pt(px(GAP)).child("New download"))
-                .child(
-                    div()
-                        .id("add-form-scroll")
-                        .max_h((window.viewport_size().height - px(TOOLBAR * 3.)).max(px(0.)))
-                        .overflow_y_scroll()
-                        .child(view.clone()),
+                .p_0()
+                .gap_0()
+                .close_button(false)
+                .title(
+                    h_flex()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(border)
+                        .px(px(FORM_INSET))
+                        .py(px(GAP))
+                        .child(Text::Title.style(div()).child("New download"))
+                        .child(div().size(px(CONTROL)).flex_none().child(
+                            DialogClose::new().trigger(|button| {
+                                button
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .with_size(px(CONTROL))
+                                    .size_full()
+                                    .accessibility_label("Close")
+                            }),
+                        )),
                 )
+                .content(move |content, window, _| {
+                    let max_height = (window.viewport_size().height - px(ADD_BODY_VIEWPORT_INSET))
+                        .clamp(px(0.), px(ADD_BODY_MAX_HEIGHT));
+                    content.flex_none().px_0().child(
+                        div()
+                            .w_full()
+                            .max_h(max_height)
+                            .px(px(FORM_INSET))
+                            .pt(px(LABEL_GAP))
+                            .pb(px(INSET))
+                            .child(body.clone())
+                            .overflow_y_scrollbar()
+                            .id("add-form-scroll"),
+                    )
+                })
                 .footer(
-                    div()
-                        .pb(px(GAP))
-                        .flex()
+                    h_flex()
                         .flex_wrap()
                         .justify_between()
                         .gap(px(GAP))
+                        .border_t_1()
+                        .border_color(border)
+                        .px(px(FORM_INSET))
+                        .py(px(GAP))
                         .child(
                             div().debug_selector(|| "open-batch-add".into()).child(
                                 components::button("open-batch-add")
@@ -259,6 +302,7 @@ impl RootView {
                             div().debug_selector(|| "add-download-submit".into()).child(
                                 components::button("add-submit")
                                     .primary()
+                                    .disabled(!can_download)
                                     .caption("Download")
                                     .on_click(move |_, window, cx| {
                                         submit.update(cx, |form, cx| form.submit(window, cx))
@@ -272,7 +316,9 @@ impl RootView {
                     }
                 })
         });
-        window.on_next_frame(move |window, cx| url.update(cx, |input, cx| input.focus(window, cx)));
+        window.defer(cx, move |window, cx| {
+            url.update(cx, |input, cx| input.focus(window, cx));
+        });
         cx.notify();
     }
 
@@ -847,6 +893,7 @@ struct AddDownloadDialog {
     queue_rows: Vec<crate::model::Queue>,
     queue: Entity<SelectState<SearchableVec<String>>>,
     category: Entity<SelectState<SearchableVec<String>>>,
+    auth_expanded: bool,
     browse_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _root_subscription: Subscription,
@@ -1001,6 +1048,7 @@ impl AddDownloadDialog {
             queue_rows: queues,
             queue,
             category,
+            auth_expanded: false,
             browse_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             _root_subscription: root_subscription,
@@ -1044,6 +1092,20 @@ impl AddDownloadDialog {
         }
     }
 
+    fn paste_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.url.update(cx, |input, cx| {
+            input.replace_all(text.to_owned(), window, cx);
+            input.focus(window, cx);
+        });
+    }
+
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.upgrade() else {
             return;
@@ -1077,6 +1139,112 @@ impl AddDownloadDialog {
         {
             self.submit(window, cx);
         }
+    }
+
+    fn advanced_options(
+        &self,
+        draft: &AddDownloadDraft,
+        mirror_error: Option<DraftError>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let group = || v_flex().gap(px(GAP));
+        let heading = |label| Text::Section.style(div()).child(label);
+        let field = |label: &str, id: &'static str, state: &Entity<InputState>| {
+            components::field(
+                label,
+                div().debug_selector(move || id.to_string()).w_full().child(
+                    components::input(id, state)
+                        .aria_label(label.to_owned())
+                        .w_full(),
+                ),
+                None,
+                cx,
+            )
+        };
+
+        v_flex()
+            .id("add-advanced-options")
+            .gap(px(INSET))
+            .child(
+                group()
+                    .child(heading("Download options"))
+                    .child(self.speed.clone())
+                    .child(components::field(
+                        "Queue",
+                        div().debug_selector(|| "add-queue".into()).child(
+                            Select::new(&self.queue)
+                                .id("add-queue")
+                                .accessibility_label("Queue")
+                                .w_full(),
+                        ),
+                        None,
+                        cx,
+                    )),
+            )
+            .child(
+                group()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .pt(px(INSET))
+                    .child(heading("Mirrors & verification"))
+                    .child(field("Checksum", "add-sha256", &self.sha256))
+                    .child(components::field(
+                        "Mirror URLs (one per line, max 8)",
+                        div().debug_selector(|| "add-mirror-urls".into()).child(
+                            components::textarea(&self.mirrors)
+                                .aria_label("Mirror URLs (one per line, max 8)"),
+                        ),
+                        mirror_error.map(DraftError::message),
+                        cx,
+                    ))
+                    .child(
+                        Text::Help
+                            .style(div())
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Add a SHA-256 checksum to verify the file automatically. Only use mirrors you trust."),
+                    ),
+            )
+            .child(
+                group()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .pt(px(GAP))
+                    .child(
+                        components::disclosure(
+                            "add-toggle-auth",
+                            "Authentication & HTTP headers",
+                            self.auth_expanded,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.auth_expanded = !this.auth_expanded;
+                            cx.notify();
+                        })),
+                    )
+                    .when(self.auth_expanded, |auth| {
+                        auth.child(
+                            h_flex()
+                                .gap(px(GAP))
+                                .child(field("Username", "add-username", &self.username).flex_1().min_w_0())
+                                .child(field("Password", "add-password", &self.password).flex_1().min_w_0()),
+                        )
+                        .child(
+                            div().self_start().debug_selector(|| "add-negotiated-auth".into()).child(
+                                Checkbox::new("add-negotiated-auth")
+                                    .label("Use Digest, NTLM, or Kerberos")
+                                    .checked(draft.negotiated_auth)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        let _ = this.root.update(cx, |root, cx| {
+                                            root.model.downloads.dialogs.add.negotiated_auth = *checked;
+                                            cx.notify();
+                                        });
+                                    })),
+                            ),
+                        )
+                        .child(field("Cookie", "add-cookie", &self.cookie))
+                        .child(field("Referrer", "add-referrer", &self.referrer))
+                        .child(field("Extra headers", "add-headers", &self.headers))
+                    }),
+            )
     }
 }
 
@@ -1180,14 +1348,30 @@ impl Render for AddDownloadDialog {
                 .track_focus(&self.browse_focus)
                 .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
         );
-        let field = |label, id, state| components::field(label, input_widget(id, state), None, cx);
+        let url = div().debug_selector(|| "add-url".into()).child(
+            components::input("add-url", &self.url)
+                .aria_label("URL")
+                .w_full()
+                .suffix(
+                    div().debug_selector(|| "add-paste-url".into()).child(
+                        components::button("add-paste-url")
+                            .ghost()
+                            .caption("Paste")
+                            .h(px(INLINE))
+                            .px(px(GAP))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.paste_url(window, cx)),
+                            ),
+                    ),
+                ),
+        );
         div()
             .id("add-fields")
             .flex()
             .flex_col()
             .gap(px(INSET))
             .child(forms::download_fields(
-                input_widget("add-url", &self.url),
+                url,
                 forms::destination_controls(destination, browse, width < px(STACK_BROWSE_AT)),
                 url_error,
                 folder_error,
@@ -1217,58 +1401,8 @@ impl Render for AddDownloadDialog {
             )
             .when(advanced, |form| {
                 form.child(
-                    div()
-                        .id("add-advanced-options")
-                        .opacity(advanced_opacity)
-                        .flex()
-                        .flex_col()
-                        .gap(px(INSET))
-                        .child(self.speed.clone())
-                        .child(field("Username", "add-username", &self.username))
-                        .child(field("Password", "add-password", &self.password))
-                        .child(
-                            div()
-                                .self_start()
-                                .debug_selector(|| "add-negotiated-auth".into())
-                                .child(
-                                    gpui_kit::component::checkbox::Checkbox::new(
-                                        "add-negotiated-auth",
-                                    )
-                                    .label("Use Digest, NTLM, or Kerberos")
-                                    .checked(draft.negotiated_auth)
-                                    .on_change(cx.listener(
-                                        |this, checked, _, cx| {
-                                            let _ = this.root.update(cx, |root, cx| {
-                                                root.model.downloads.dialogs.add.negotiated_auth =
-                                                    *checked;
-                                                cx.notify();
-                                            });
-                                        },
-                                    )),
-                                ),
-                        )
-                        .child(field("Cookie", "add-cookie", &self.cookie))
-                        .child(field("Referrer", "add-referrer", &self.referrer))
-                        .child(field("Extra headers", "add-headers", &self.headers))
-                        .child(field("Checksum", "add-sha256", &self.sha256))
-                        .child(components::field(
-                            "Mirror URLs (one per line, max 8)",
-                            div().debug_selector(|| "add-mirror-urls".into()).child(Textarea::new(&self.mirrors)
-                                .aria_label("Mirror URLs (one per line, max 8)")),
-                            mirror_error.map(DraftError::message),
-                            cx,
-                        ))
-                        .child(Text::Help.style(div()).text_color(cx.theme().muted_foreground)
-                            .child("SHA-256 verifies the assembled file and retries from the primary URL on mismatch. Without SHA-256, use mirrors you trust. Matching lengths and validators cannot guarantee identical bytes across servers."))
-                        .child(components::field(
-                            "Queue",
-                            Select::new(&self.queue)
-                                .id("add-queue")
-                                .accessibility_label("Queue")
-                                .w_full(),
-                            None,
-                            cx,
-                        )),
+                    self.advanced_options(&draft, mirror_error, cx)
+                        .opacity(advanced_opacity),
                 )
             })
             .when_some(global_error, |form, error| {
@@ -1870,6 +2004,17 @@ mod tests {
         cx.simulate_click(bounds.center(), Modifiers::none());
     }
 
+    fn scroll_add_form_to_bottom(cx: &mut gpui_kit::VisualTestContext) {
+        let x = cx.debug_bounds("add-folder").unwrap().left() - px(LABEL_GAP);
+        let y = cx.debug_bounds("add-download-submit").unwrap().top() - px(CONTROL);
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(x, y),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), -px(ADD_BODY_MAX_HEIGHT))),
+            ..Default::default()
+        });
+        draw(cx);
+    }
+
     #[gpui_kit::test]
     fn escape_dismisses_speed_limit_editor(cx: &mut TestAppContext) {
         let (root, cx) = crate::ui::add_root_window(cx);
@@ -2017,6 +2162,68 @@ mod tests {
                 "https://example.com/pasted.zip"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn paste_button_enables_download_and_returns_focus_to_url(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
+        draw(cx);
+        cx.update(|window, _| assert_eq!(window.find("add-submit").disabled(), Some(true)));
+        cx.simulate_input("  ");
+        draw(cx);
+        cx.update(|window, _| assert_eq!(window.find("add-submit").disabled(), Some(true)));
+
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "  https://example.com/pasted.zip\n".to_owned(),
+        ));
+        click(cx, "add-paste-url");
+        draw(cx);
+        cx.update(|window, _| assert_ne!(window.find("add-submit").disabled(), Some(true)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.model.downloads.dialogs.add.url.clone()),
+            "https://example.com/pasted.zip"
+        );
+
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert!(!view.read_with(cx, |view, _| {
+            view.model.downloads.dialogs.is_open(Dialog::AddDownload)
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn expanded_add_dialog_scrolls_between_pinned_header_and_footer(cx: &mut TestAppContext) {
+        let (view, cx) = crate::ui::add_root_window(cx);
+        cx.simulate_resize(gpui_kit::size(px(1000.), px(720.)));
+        view.update_in(cx, |view, window, cx| view.open_add_download(window, cx));
+        draw(cx);
+        cx.update(|window, cx| window.click("add-toggle-advanced", cx));
+        draw(cx);
+        let close = cx.update(|window, _| window.find("close").bounds());
+        let footer = cx.debug_bounds("add-download-submit").unwrap();
+        let queue = cx.debug_bounds("add-queue").unwrap();
+        assert!(queue.bottom() < footer.top());
+        assert_eq!(
+            footer.center().y,
+            cx.debug_bounds("open-batch-add").unwrap().center().y,
+        );
+        assert!(cx.debug_bounds("add-username").is_none());
+
+        scroll_add_form_to_bottom(cx);
+        cx.update(|window, cx| window.click("add-toggle-auth", cx));
+        draw(cx);
+        let username = cx.debug_bounds("add-username").unwrap();
+        let password = cx.debug_bounds("add-password").unwrap();
+        assert_eq!(username.top(), password.top());
+        assert!(username.right() < password.left());
+
+        scroll_add_form_to_bottom(cx);
+        let headers = cx.debug_bounds("add-headers").unwrap();
+        assert!(headers.top() > close.bottom());
+        assert!(headers.bottom() < footer.top());
+        assert_eq!(close, cx.update(|window, _| window.find("close").bounds()));
+        assert_eq!(footer, cx.debug_bounds("add-download-submit").unwrap());
     }
 
     #[gpui_kit::test]
@@ -2170,6 +2377,10 @@ mod tests {
         );
 
         draw(cx);
+        scroll_add_form_to_bottom(cx);
+        cx.update(|window, cx| window.click("add-toggle-auth", cx));
+        draw(cx);
+        scroll_add_form_to_bottom(cx);
         click(cx, "add-username");
         cx.simulate_input("campus-user");
         click(cx, "add-password");
