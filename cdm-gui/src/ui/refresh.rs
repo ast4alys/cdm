@@ -13,10 +13,25 @@ use gpui_kit::component::{
 use gpui_kit::{Context, Entity, Render, Window, div, prelude::*, px};
 use std::time::Duration;
 
-pub(super) fn open_address_refresh<T: 'static>(id: u32, window: &mut Window, cx: &mut Context<T>) {
+pub(super) fn open_address_refresh<T: 'static>(
+    id: u32,
+    manifest: bool,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
     let view = cx.new(|cx| AddressForm {
         id,
-        url: new_input(window, cx, "", "https://example.com/file"),
+        manifest,
+        url: new_input(
+            window,
+            cx,
+            "",
+            if manifest {
+                "https://example.com/manifest"
+            } else {
+                "https://example.com/file"
+            },
+        ),
         headers: cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 4)
@@ -34,7 +49,11 @@ pub(super) fn open_address_refresh<T: 'static>(id: u32, window: &mut Window, cx:
         dialog
             .centered()
             .w(px(FORM_WIDTH))
-            .title("Refresh Download Address")
+            .title(if manifest {
+                "Refresh Manifest Address"
+            } else {
+                "Refresh Download Address"
+            })
             .child(view.clone())
             .on_close(move |_, _, cx| {
                 form.update(cx, |form, cx| form.close(cx));
@@ -44,6 +63,7 @@ pub(super) fn open_address_refresh<T: 'static>(id: u32, window: &mut Window, cx:
 
 struct AddressForm {
     id: u32,
+    manifest: bool,
     url: Entity<InputState>,
     headers: Entity<TextareaState>,
     message: String,
@@ -121,7 +141,11 @@ impl AddressForm {
                     Ok(RefreshOutcome::Resumed) => {
                         form.resumed = true;
                         form.browser = false;
-                        "Address verified. Download queued.".into()
+                        if form.manifest {
+                            "Manifest address accepted. The download will resume with its selected tracks."
+                        } else {
+                            "Address verified. Download queued."
+                        }.into()
                     }
                     Ok(RefreshOutcome::Mismatch) => {
                         form.mismatch = Some(candidate);
@@ -154,7 +178,11 @@ impl Render for AddressForm {
                         .caption("Refresh via Browser")
                         .on_click(cx.listener(|form, _, _, cx| form.request("start", cx))),
                 )
-                .child("Paste New URL")
+                .child(if self.manifest {
+                    "New manifest URL"
+                } else {
+                    "Paste New URL"
+                })
                 .child(input_widget("refresh-url", &self.url))
                 .child("Request headers (optional)")
                 .child(
@@ -165,7 +193,11 @@ impl Render for AddressForm {
                 .child(
                     components::button("submit-refresh")
                         .primary()
-                        .caption("Verify and Resume")
+                        .caption(if self.manifest {
+                            "Update and Resume"
+                        } else {
+                            "Verify and Resume"
+                        })
                         .on_click(cx.listener(|form, _, _, cx| form.request("paste", cx))),
                 )
             })
@@ -204,7 +236,7 @@ mod tests {
     fn recovery_dialog_validates_input_and_dismisses(cx: &mut gpui_kit::TestAppContext) {
         let (root, cx) = crate::ui::add_root_window(cx);
         root.update_in(cx, |_, window, cx| {
-            super::open_address_refresh(7, window, cx)
+            super::open_address_refresh(7, false, window, cx)
         });
         cx.update(|window, cx| window.render_frame(cx));
         assert!(cx.debug_bounds("refresh-url").is_some());

@@ -43,6 +43,41 @@ TestSuite(ipc, .init = setup_ipc, .fini = teardown_ipc);
 static atomic_bool browser_server_running;
 static int browser_server_thread(void *unused);
 
+Test(ipc, manifest_requests_reject_invalid_payloads_and_preserve_framing) {
+  cr_assert_eq(ipc_server_start(), 0);
+  atomic_store(&browser_server_running, true);
+  thrd_t server;
+  cr_assert_eq(thrd_create(&server, browser_server_thread, NULL), thrd_success);
+  IpcConnection client = ipc_client_connect_compatible(2000, NULL);
+  cr_assert(ipc_connection_valid(client));
+
+  const char invalid[] = "{\"url\":\"https://example.invalid/file.zip\"}";
+  MsgHeader header = {.length = sizeof(invalid) - 1, .type = (MsgType)98};
+  cr_assert_eq(ipc_write_exact(client, &header, sizeof(header)), 0);
+  cr_assert_eq(ipc_write_exact(client, invalid, header.length), 0);
+  uint32_t length = 0;
+  cr_assert_eq(ipc_read_exact(client, &length, sizeof(length)), 0);
+  cr_assert(length > 0 && length <= IPC_MAX_FRAME_SIZE);
+  char reply[IPC_MAX_FRAME_SIZE + 1] = {0};
+  cr_assert_eq(ipc_read_exact(client, reply, length), 0);
+  cr_assert_not_null(strstr(reply, "\"status\":\"error\""));
+
+  header.type = (MsgType)99;
+  cr_assert_eq(ipc_write_exact(client, &header, sizeof(header)), 0);
+  cr_assert_eq(ipc_write_exact(client, invalid, header.length), 0);
+  IpcAddResponse response;
+  cr_assert_eq(ipc_read_exact(client, &response, sizeof(response)), 0);
+  cr_assert_eq(response.result, IPC_RESULT_REJECTED);
+  cr_assert_eq(response.id, 0);
+  uint16_t version = 0;
+  cr_assert_eq(ipc_client_hello(client, &version), 0);
+  cr_assert_eq(version, IPC_PROTOCOL_VERSION);
+
+  ipc_client_disconnect(client);
+  atomic_store(&browser_server_running, false);
+  thrd_join(server, NULL);
+}
+
 Test(ipc, browser_media_metadata_preserves_raw_offer) {
   cr_assert_eq(ipc_server_start(), 0);
   atomic_store(&browser_server_running, true);

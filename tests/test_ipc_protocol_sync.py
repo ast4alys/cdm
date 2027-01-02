@@ -54,6 +54,8 @@ def main() -> int:
         ("MSG_QUEUE_LIST_V2", "QueueListV2", struct.pack("<II", 0, 90)),
         ("MSG_QUEUE_CREATE_V2", "QueueCreateV2", struct.pack("<II", 0, 91)),
         ("MSG_QUEUE_UPDATE_V2", "QueueUpdateV2", struct.pack("<II", 0, 92)),
+        ("MSG_MANIFEST_PROBE_V1", "ManifestProbeV1", struct.pack("<II", 0, 98)),
+        ("MSG_ADD_MANIFEST_V1", "AddManifestV1", struct.pack("<II", 0, 99)),
         ("MSG_HELLO", "Hello", b"\0\0\0\0\x29\0\0\0"),
         ("MSG_SUBSCRIBE_V2", "SubscribeV2", b"\0\0\0\0\x22\0\0\0"),
         ("MSG_BROWSER_CONFIRM_MEDIA_V1", "BrowserConfirmMediaV1", b"\0\0\0\0\x51\0\0\0"),

@@ -107,7 +107,8 @@ static int run_mirror(IpcConnection sock, int argc, char **argv) {
 
 static bool parse_add_options(int argc, char **argv, int first_opt_index,
                               char *headers_buf, size_t headers_capacity,
-                              IpcDownloadOptions *opts_out, bool *valid_out) {
+                              IpcDownloadOptions *opts_out, IpcManifestSelection *selection,
+                              bool *valid_out) {
   const char *user = NULL, *password = NULL;
   const char *mirrors[IPC_MAX_MIRRORS];
   unsigned mirror_count = 0;
@@ -152,6 +153,15 @@ static bool parse_add_options(int argc, char **argv, int first_opt_index,
     } else if (strcmp(argv[i], "--queue") == 0) {
       valid &= parse_id(argv[i + 1], &queue_id);
       has_options = true;
+    } else if (strcmp(argv[i], "--video") == 0) {
+      selection->video = argv[i + 1];
+      valid &= selection->video[0] != '\0';
+    } else if (strcmp(argv[i], "--audio") == 0) {
+      selection->audio = argv[i + 1];
+      valid &= selection->audio[0] != '\0';
+    } else if (strcmp(argv[i], "--subtitle") == 0) {
+      selection->subtitle = argv[i + 1];
+      valid &= selection->subtitle[0] != '\0';
     } else if (strcmp(argv[i], "--limit") == 0) {
       if (!parse_u64(argv[i + 1], &speed_limit)) {
         LOG_WARN("Invalid speed limit");
@@ -395,7 +405,8 @@ static int run_import(IpcConnection sock, uint16_t daemon_version, int argc,
 }
 
 static int submit_add(IpcConnection sock, uint16_t daemon_version, const char *url,
-                      const char *dest_dir, const IpcDownloadOptions *opts) {
+                      const char *dest_dir, const IpcDownloadOptions *opts,
+                      const IpcManifestSelection *selection) {
   IpcDownloadOptions selected_opts = opts ? *opts : (IpcDownloadOptions){0};
   selected_opts.auto_directory = !dest_dir || !dest_dir[0];
   char filename[512];
@@ -414,7 +425,16 @@ static int submit_add(IpcConnection sock, uint16_t daemon_version, const char *u
     return 1;
   }
   IpcAddResponse add = {0};
-  if (daemon_version >= 6) {
+  if (selection) {
+    if (ipc_add_manifest(sock, url, unique_path, &selected_opts, selection, &add) != 0) {
+      fputs("Manifest selection requires a daemon with direct manifest support.\n", stderr);
+      return 1;
+    }
+    if (!add.id) {
+      fputs("Could not queue the manifest with this track selection. Check the URL and run cdm probe again.\n", stderr);
+      return 1;
+    }
+  } else if (daemon_version >= 6) {
     if (ipc_send_add_download_v3(sock, url, unique_path, &selected_opts,
                                  true, &add) != 0)
       add.result = IPC_RESULT_ERROR;
@@ -435,6 +455,45 @@ static int submit_add(IpcConnection sock, uint16_t daemon_version, const char *u
     printf("%s %u%s %s%s\n", tr("cli.add.created"), add.id,
            tr("cli.add.initial_path"), unique_path,
            tr("cli.add.final_note"));
+  return 0;
+}
+
+static int run_manifest_probe(IpcConnection sock, const char *url,
+                              const IpcDownloadOptions *opts,
+                              const IpcManifestSelection *selection) {
+  char reply[IPC_MAX_FRAME_SIZE + 1];
+  if (ipc_probe_manifest(sock, url, opts, selection, reply) != 0) {
+    fputs("Manifest probing requires a daemon with direct manifest support.\n", stderr);
+    return 1;
+  }
+  cJSON *catalog = cJSON_Parse(reply);
+  const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(catalog, "status"));
+  if (!status || (strcmp(status, "ready") && strcmp(status, "automatic"))) {
+    const char *message = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(catalog, "error"));
+    fprintf(stderr, "%s\n", message ? message : "Could not probe the manifest.");
+    cJSON_Delete(catalog);
+    return 1;
+  }
+  if (strcmp(status, "automatic") == 0)
+    puts("This manifest has no selectable tracks. CDM will use the available stream.");
+  const char *groups[] = {"variants", "audio", "subtitles"};
+  const char *headings[] = {"Video", "Audio", "Subtitles"};
+  for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+    const cJSON *tracks = cJSON_GetObjectItemCaseSensitive(catalog, groups[i]);
+    if (cJSON_GetArraySize(tracks) == 0) continue;
+    puts(headings[i]);
+    const cJSON *track;
+    cJSON_ArrayForEach(track, tracks) {
+      const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(track, "id"));
+      const char *label = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(track, "label"));
+      if (!id || !label) continue;
+      printf("  %s\t", id);
+      for (const unsigned char *p = (const unsigned char *)label; *p; p++)
+        if (*p >= 32 && *p != 127) putchar(*p);
+      puts(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(track, "supported")) ? "" : " (unavailable)");
+    }
+  }
+  cJSON_Delete(catalog);
   return 0;
 }
 
@@ -485,7 +544,7 @@ static int run_batch_add(IpcConnection sock, uint16_t daemon_version, const char
       continue;
     printf("%s %lu: ", tr("cli.batch.line"), line_number);
     if (!batch_url_valid(url) ||
-        submit_add(sock, daemon_version, url, dest_dir, NULL) != 0) {
+        submit_add(sock, daemon_version, url, dest_dir, NULL, NULL) != 0) {
       puts(tr("cli.batch.failed"));
       result = 1;
     }
@@ -2152,6 +2211,8 @@ int run_cli(int argc, char **argv) {
     puts(tr("cli.usage.main"));
     puts(tr("cli.commands"));
     puts(tr("cli.help.add"));
+    puts("  probe URL [request options]          List HLS or DASH track IDs");
+    puts("  add URL [directory] [--video ID] [--audio ID] [--subtitle ID]");
     puts(tr("cli.help.queue"));
     puts(tr("cli.help.header"));
     puts(tr("cli.help.batch"));
@@ -2227,21 +2288,29 @@ int run_cli(int argc, char **argv) {
       ret = run_batch_add(sock, daemon_version, argv[3],
                           argc == 5 ? argv[4] : NULL);
 
-  } else if (strcmp(cmd, "add") == 0 && argc >= 3) {
+  } else if ((strcmp(cmd, "add") == 0 || strcmp(cmd, "probe") == 0) && argc >= 3) {
     const char *url = argv[2];
+    bool probe = strcmp(cmd, "probe") == 0;
     int first_opt_index = 3;
     const char *dest_dir = NULL;
 
-    if (argc >= 4 && strncmp(argv[3], "--", 2) != 0) {
+    if (!probe && argc >= 4 && strncmp(argv[3], "--", 2) != 0) {
       dest_dir = argv[3];
       first_opt_index = 4;
     }
     IpcDownloadOptions opts;
+    IpcManifestSelection selection = {0};
     char headers_buf[4096] = {0};
     bool valid_opts = false;
     bool has_opts =
         parse_add_options(argc, argv, first_opt_index, headers_buf,
-                          sizeof(headers_buf), &opts, &valid_opts);
+                          sizeof(headers_buf), &opts, &selection, &valid_opts);
+    bool selecting = selection.video || selection.audio || selection.subtitle;
+    if ((probe || selecting) && (daemon_version < 25 || opts.mirror_count)) {
+      fputs("Direct manifest track selection requires a compatible daemon and a single URL.\n", stderr);
+      ipc_client_disconnect(sock);
+      return 1;
+    }
     if (!valid_opts || (opts.mirror_count && daemon_version < 25) || (opts.expected_sha256 && strlen(opts.expected_sha256) != 64 && daemon_version < 24) ||
         (opts.queue_id && daemon_version < 5)) {
       fprintf(stderr, "%s\n", tr("cli.error.add_options"));
@@ -2249,8 +2318,11 @@ int run_cli(int argc, char **argv) {
       return 1;
     }
 
-    ret = submit_add(sock, daemon_version, url, dest_dir,
-                     has_opts ? &opts : NULL);
+    if (probe)
+      ret = run_manifest_probe(sock, url, has_opts ? &opts : NULL, selecting ? &selection : NULL);
+    else
+      ret = submit_add(sock, daemon_version, url, dest_dir, has_opts ? &opts : NULL,
+                       selecting ? &selection : NULL);
 
   } else if (strcmp(cmd, "set-speed-limit") == 0) {
     uint32_t id;

@@ -110,6 +110,12 @@ typedef struct {
   uint32_t id; // new ID, or existing ID when result is REJECTED
 } IpcAddResponse;
 
+typedef struct {
+  const char *video;
+  const char *audio;
+  const char *subtitle;
+} IpcManifestSelection;
+
 /* Server operations. */
 /* 0: acquired; 1: another daemon holds it; -1: error. */
 int ipc_daemon_lock_acquire(IpcDaemonLock *lock_out);
@@ -158,6 +164,12 @@ int ipc_send_add_download_v2(IpcConnection sock, const char *url, const char *de
 int ipc_send_add_download_v3(IpcConnection sock, const char *url, const char *dest_path,
                              const IpcDownloadOptions *options,
                              bool auto_filename, IpcAddResponse *out);
+int ipc_probe_manifest(IpcConnection sock, const char *url,
+                       const IpcDownloadOptions *options, const IpcManifestSelection *selection,
+                       char reply[IPC_MAX_FRAME_SIZE + 1]);
+int ipc_add_manifest(IpcConnection sock, const char *url, const char *dest_path,
+                     const IpcDownloadOptions *options, const IpcManifestSelection *selection,
+                     IpcAddResponse *out);
 int ipc_send_pause(IpcConnection sock, uint32_t id);
 int ipc_send_resume(IpcConnection sock, uint32_t id);
 int ipc_send_refresh_url(IpcConnection sock, uint32_t id);

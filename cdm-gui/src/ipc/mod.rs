@@ -178,6 +178,8 @@ pub enum MsgType {
     MirrorRemoveV1 = 95,
     MirrorListV1 = 96,
     GetDetailsV3 = 97,
+    ManifestProbeV1 = 98,
+    AddManifestV1 = 99,
 }
 
 impl TryFrom<u32> for MsgType {
@@ -267,6 +269,8 @@ impl TryFrom<u32> for MsgType {
             95 => MirrorRemoveV1,
             96 => MirrorListV1,
             97 => GetDetailsV3,
+            98 => ManifestProbeV1,
+            99 => AddManifestV1,
             other => return Err(IpcError::Protocol(format!("unknown message type {other}"))),
         })
     }
@@ -839,6 +843,14 @@ pub fn encode_add_download(
 }
 
 fn add_options_json(version: u16, options: &AddOptions, auto_filename: bool) -> String {
+    Value::Object(add_option_fields(version, options, auto_filename)).to_string()
+}
+
+fn add_option_fields(
+    version: u16,
+    options: &AddOptions,
+    auto_filename: bool,
+) -> Map<String, Value> {
     let mut map = Map::new();
 
     if !options.mirrors.is_empty() {
@@ -882,7 +894,7 @@ fn add_options_json(version: u16, options: &AddOptions, auto_filename: bool) -> 
         );
     }
 
-    Value::Object(map).to_string()
+    map
 }
 
 fn insert_optional(map: &mut Map<String, Value>, key: &str, value: &Option<String>) {
@@ -1991,7 +2003,7 @@ mod tests {
         assert!(decode_header(&[0u8; 7]).is_err());
 
         let mut unknown = [0u8; 8];
-        unknown[4..].copy_from_slice(&99u32.to_ne_bytes());
+        unknown[4..].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert!(matches!(
             decode_header(&unknown),
             Err(IpcError::Protocol(_))

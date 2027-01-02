@@ -23,6 +23,7 @@ pub(crate) mod bandwidth;
 pub(crate) mod batch;
 pub(crate) mod clipboard;
 pub(crate) mod telemetry;
+use crate::ipc::{AddOptions, browser::MediaSelection};
 use bandwidth::{BandwidthLimit, SpeedLimitError};
 
 use std::{collections::HashSet, fmt};
@@ -892,6 +893,29 @@ pub fn is_http_url(text: &str) -> bool {
         .any(|character| character.is_whitespace() || character.is_control())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestKind {
+    Hls,
+    Dash,
+}
+
+pub(crate) fn direct_manifest_kind(url: &str) -> Option<ManifestKind> {
+    if !is_http_url(url) {
+        return None;
+    }
+    let (_, rest) = url.split_once("://")?;
+    let address = rest.split(['?', '#']).next()?;
+    let (_, path) = address.split_once('/')?;
+    let (_, extension) = path.rsplit_once('.')?;
+    if extension.eq_ignore_ascii_case("m3u8") {
+        Some(ManifestKind::Hls)
+    } else if extension.eq_ignore_ascii_case("mpd") {
+        Some(ManifestKind::Dash)
+    } else {
+        None
+    }
+}
+
 /// Preserve the first spelling of each URL. Match the daemon's comparison
 /// of scheme, host, default port and fragment while retaining path case.
 pub fn parse_mirror_urls(text: &str, primary: &str) -> Result<Vec<String>, DraftError> {
@@ -1032,6 +1056,18 @@ impl fmt::Display for DraftError {
 
 impl std::error::Error for DraftError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManifestSource {
+    pub url: String,
+    pub options: AddOptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestChoice {
+    Probing,
+    Selected(MediaSelection),
+}
+
 /// Draft for the "new download" modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddDownloadDraft {
@@ -1052,6 +1088,7 @@ pub struct AddDownloadDraft {
     pub advanced: bool,
     /// Set once the user edits or picks the folder; disables auto-directory.
     pub folder_explicit: bool,
+    pub(crate) manifest_choice: Option<(ManifestSource, ManifestChoice)>,
 }
 
 impl AddDownloadDraft {
@@ -1072,7 +1109,34 @@ impl AddDownloadDraft {
             category_id: 0,
             advanced: false,
             folder_explicit: false,
+            manifest_choice: None,
         }
+    }
+
+    pub(crate) fn request_context(&self) -> AddOptions {
+        let optional = |value: &String| (!value.is_empty()).then(|| value.clone());
+        AddOptions {
+            auth_user: optional(&self.username),
+            auth_password: optional(&self.password),
+            negotiated_auth: self.negotiated_auth,
+            cookie: optional(&self.cookie),
+            referrer: optional(&self.referrer),
+            extra_headers: optional(&self.headers),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn manifest_source(&self) -> Option<ManifestSource> {
+        direct_manifest_kind(&self.url)?;
+        self.mirrors.trim().is_empty().then(|| ManifestSource {
+            url: self.url.clone(),
+            options: self.request_context(),
+        })
+    }
+
+    pub(crate) fn current_manifest_choice(&self) -> Option<&ManifestChoice> {
+        let (source, choice) = self.manifest_choice.as_ref()?;
+        (self.manifest_source().as_ref() == Some(source)).then_some(choice)
     }
 
     /// Returns the parsed speed limit, or the first validation error.
@@ -1122,6 +1186,7 @@ impl AddDownloadDraft {
         self.speed_limit = BandwidthLimit::default();
         self.queue_id = 0;
         self.advanced = false;
+        self.manifest_choice = None;
     }
 }
 

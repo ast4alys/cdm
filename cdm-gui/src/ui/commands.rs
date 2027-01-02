@@ -6,8 +6,8 @@
 //! so a command cannot be enabled in one surface and disabled in another.
 
 use super::dialogs::{destination_path, optional};
-use crate::ipc::AddOptions;
-use crate::model::{DownloadRow, DraftError, Status};
+use crate::ipc::{AddOptions, AddOutcome, IpcClient};
+use crate::model::{DownloadRow, DraftError, ManifestChoice, Status, direct_manifest_kind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{AppContext as _, Context, Window};
@@ -50,6 +50,7 @@ pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
     let done = row.status.is_done();
     let paused = row.status == Status::Paused;
     let active = row.status == Status::Active;
+    let manifest = direct_manifest_kind(&row.url).is_some();
     let removable = !active;
 
     let mut items = Vec::with_capacity(8);
@@ -101,9 +102,13 @@ pub(super) fn row_commands(row: &DownloadRow) -> Vec<RowCommandSpec> {
     ));
     items.push(command(
         RowCommand::RefreshUrl,
-        "Refresh Download Address…",
+        if manifest {
+            "Refresh Manifest Address…"
+        } else {
+            "Refresh Download Address…"
+        },
         IconName::RefreshCw,
-        paused || matches!(row.status, Status::Error | Status::Expired),
+        paused || matches!(row.status, Status::Error | Status::Expired) || (active && manifest),
     ));
     if row.can_pause() || paused {
         items.push(command(
@@ -176,67 +181,73 @@ impl RootView {
     /// Validates the draft, enqueues it through the daemon, then resets the
     /// form. In preview mode (no daemon) it falls back to a local row.
     pub(crate) fn submit_add_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .model
-            .downloads
-            .dialogs
-            .is_open(crate::model::Dialog::AddDownload)
+        if self.manifest_submission.is_some()
+            || !self
+                .model
+                .downloads
+                .dialogs
+                .is_open(crate::model::Dialog::AddDownload)
         {
             return;
         }
-        match self.model.downloads.dialogs.add.validate() {
+        let add = &self.model.downloads.dialogs.add;
+        let manifest_choice = add.current_manifest_choice();
+        if matches!(manifest_choice, Some(ManifestChoice::Probing)) {
+            return;
+        }
+        match add.validate() {
             Ok(speed_limit) => {
-                let add = &self.model.downloads.dialogs.add;
                 let url = add.url.clone();
                 let dest_path = destination_path(&add.folder, &url);
-                let auto = !add.folder_explicit;
                 let options = AddOptions {
                     mirrors: add.mirror_urls().expect("validated add draft"),
-                    auth_user: optional(&add.username),
-                    auth_password: optional(&add.password),
-                    negotiated_auth: add.negotiated_auth,
-                    cookie: optional(&add.cookie),
-                    referrer: optional(&add.referrer),
-                    extra_headers: optional(&add.headers),
                     expected_sha256: optional(&add.sha256),
                     speed_limit_bps: speed_limit,
                     queue_id: add.queue_id,
                     category_id: add.category_id,
-                    auto_directory: auto,
+                    auto_directory: !add.folder_explicit,
+                    ..add.request_context()
                 };
 
-                let outcome = self
-                    .daemon
-                    .as_mut()
-                    .map(|daemon| daemon.add_download(&url, &dest_path, &options, true));
-                match outcome {
-                    Some(Ok(outcome)) if outcome.is_duplicate() => {
-                        self.dialog_error =
-                            Some("This URL is already in the download queue.".to_string());
-                    }
-                    Some(Ok(outcome)) if outcome.result.is_ok() => {
-                        if outcome.id != 0 {
-                            self.show_new_download(outcome.id, url, dest_path, window, cx);
+                if let Some(ManifestChoice::Selected(selection)) = manifest_choice.cloned()
+                    && self.live
+                {
+                    self.dialog_error = None;
+                    let request = cx.background_spawn({
+                        let (url, dest_path) = (url.clone(), dest_path.clone());
+                        async move {
+                            IpcClient::connect_for_manifest()?
+                                .add_manifest(&url, &dest_path, &options, &selection)
                         }
-                        self.finish_add_success();
-                        window.close_dialog(cx);
-                    }
-                    Some(Ok(_)) => {
-                        self.dialog_error = Some("The daemon rejected the download.".to_string());
-                    }
-                    Some(Err(_)) => {
-                        self.model.connected = false;
-                        self.dialog_error = Some("Could not reach the daemon.".to_string());
-                    }
-                    None if self.live => {
-                        self.dialog_error = Some("Could not reach the daemon.".to_string());
-                    }
-                    None => {
-                        let id = self.next_local_id();
-                        self.show_new_download(id, url, dest_path, window, cx);
-                        self.finish_add_success();
-                        window.close_dialog(cx);
-                    }
+                    });
+                    self.manifest_submission = Some(cx.spawn_in(window, async move |root, cx| {
+                        let outcome = request.await;
+                        let _ = root.update_in(cx, |root, window, cx| {
+                            root.manifest_submission = None;
+                            match outcome {
+                                Ok(outcome) => {
+                                    root.complete_add(Some(outcome), url, dest_path, true, window, cx);
+                                }
+                                Err(_) => {
+                                    root.dialog_error = Some("Could not submit the manifest. Check the daemon connection and try again.".into());
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }));
+                } else {
+                    let outcome = match self.daemon.as_mut() {
+                        Some(daemon) => match daemon.add_download(&url, &dest_path, &options, true)
+                        {
+                            Ok(outcome) => Some(outcome),
+                            Err(_) => {
+                                self.model.connected = false;
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    self.complete_add(outcome, url, dest_path, false, window, cx);
                 }
             }
             Err(DraftError::InvalidSpeedLimit(_)) => {
@@ -245,6 +256,46 @@ impl RootView {
             }
             Err(error) => {
                 self.dialog_error = Some(error.message().to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn complete_add(
+        &mut self,
+        outcome: Option<AddOutcome>,
+        url: String,
+        dest_path: String,
+        manifest: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Some(outcome) if outcome.is_duplicate() => {
+                self.dialog_error = Some("This URL is already in the download queue.".into());
+            }
+            Some(outcome) if outcome.result.is_ok() => {
+                if outcome.id != 0 {
+                    self.show_new_download(outcome.id, url, dest_path, window, cx);
+                }
+                self.finish_add_success();
+                window.close_dialog(cx);
+            }
+            Some(_) => {
+                self.dialog_error = Some(if manifest {
+                    "Could not queue these tracks. Check the combination or probe the manifest again."
+                } else {
+                    "The daemon rejected the download."
+                }.into());
+            }
+            None if self.live => {
+                self.dialog_error = Some("Could not reach the daemon.".into());
+            }
+            None => {
+                let id = self.next_local_id();
+                self.show_new_download(id, url, dest_path, window, cx);
+                self.finish_add_success();
+                window.close_dialog(cx);
             }
         }
         cx.notify();
@@ -449,7 +500,12 @@ impl RootView {
                 self.request_control(row_id, crate::model::TransferControl::Cancel, window, cx)
             }
             RowCommand::Redownload => self.redownload(&row, window, cx),
-            RowCommand::RefreshUrl => super::refresh::open_address_refresh(row_id, window, cx),
+            RowCommand::RefreshUrl => super::refresh::open_address_refresh(
+                row_id,
+                direct_manifest_kind(&row.url).is_some(),
+                window,
+                cx,
+            ),
             RowCommand::Details => {
                 self.show_details(row_id, window, cx);
             }
@@ -551,6 +607,15 @@ mod tests {
         assert_eq!(items[4].label, "Cancel");
         assert!(items[4].separator_before);
         assert!(!items[5].enabled, "remove is disabled while active");
+    }
+
+    #[test]
+    fn active_manifest_rows_offer_address_refresh() {
+        let mut manifest = row(Status::Active);
+        manifest.url = "https://example.com/live.mpd?token=old".into();
+        assert!(command_enabled(Some(&manifest), RowCommand::RefreshUrl));
+        manifest.url = "https://example.com/file.zip?name=live.mpd".into();
+        assert!(!command_enabled(Some(&manifest), RowCommand::RefreshUrl));
     }
 
     #[test]

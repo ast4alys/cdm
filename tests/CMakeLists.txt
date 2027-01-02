@@ -113,6 +113,10 @@ if(UNIX AND NOT WIN32)
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_browser_media_selection.py
                          $<TARGET_FILE:cdm>)
+        add_test(NAME test_cli_manifest
+                 COMMAND ${Python3_EXECUTABLE} -B
+                         ${CMAKE_CURRENT_SOURCE_DIR}/test_browser_media_selection.py
+                         $<TARGET_FILE:cdm> --cli)
         add_test(NAME test_daemon_lifecycle
                  COMMAND ${Python3_EXECUTABLE} -B
                          ${CMAKE_CURRENT_SOURCE_DIR}/test_daemon_lifecycle.py

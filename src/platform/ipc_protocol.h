@@ -101,6 +101,8 @@ typedef enum {
   MSG_MIRROR_REMOVE_V1 = 95,
   MSG_MIRROR_LIST_V1 = 96,
   MSG_GET_DETAILS_V3 = 97,
+  MSG_MANIFEST_PROBE_V1 = 98, // direct URL + optional selection -> length-prefixed JSON
+  MSG_ADD_MANIFEST_V1 = 99, // direct URL, destination, and selection -> IpcAddResponse
 } MsgType;
 
 #define IPC_MAX_MIRRORS 8

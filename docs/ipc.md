@@ -104,6 +104,31 @@ The daemon closes the connection if a request payload exceeds `IPC_MAX_FRAME_SIZ
 | 94, 95 | `MSG_MIRROR_ADD_V1`, `MSG_MIRROR_REMOVE_V1` | Native uint32 job ID and raw URL bytes to the end of the frame → one byte `IpcResult`. |
 | 96 | `MSG_MIRROR_LIST_V1` | Native uint32 job ID → uint32 count, then length-prefixed URL, status and last-error strings for each mirror. Count UINT32_MAX indicates an error. |
 | 97 | `MSG_GET_DETAILS_V3` | Type 37 request and reply, followed on success by the type 96 mirror list. |
+| 98 | `MSG_MANIFEST_PROBE_V1` | JSON with a direct manifest `url` and optional `selection` and request options → length-prefixed media catalog JSON. |
+| 99 | `MSG_ADD_MANIFEST_V1` | JSON with `url`, `dest_path`, optional `selection`, and add options → `IpcAddResponse`. |
+
+### Direct manifest messages
+
+Types 98 and 99 are additive under the v25 handshake. Clients use a dedicated
+command connection because older v25 daemons reject these message types.
+Both take a single HTTP(S) URL whose path ends in `.m3u8` or `.mpd`
+(case-insensitive). Both accept `cookie`, `referrer`, `extra_headers`, and
+the same Basic or nested `negotiated_auth` credentials as type 85.
+
+Type 98 returns the type 79 catalog with `offer_id` and `offer_version` set to
+zero. Both messages accept `selection` as an object with `video`, `audio`,
+and `subtitle` IDs copied from that catalog. An empty or omitted ID requests
+automatic video or default audio selection, or no subtitles. Type 98 checks
+any supplied IDs and reports `ready`, `automatic` for a standalone HLS
+playlist, `unsupported`, or `error` in `status`. Successful replies include
+the requested selection in the existing catalog descriptor format.
+
+Type 99 also accepts type 85's `auto_filename`, `auto_directory`, `queue_id`,
+`category_id`, `expected_sha256`, and `speed_limit_bps` fields directly in the
+JSON object. The daemon fetches and validates the selected tracks before
+reserving a destination. Stale IDs and incompatible combinations return
+`REJECTED` with ID zero. A duplicate URL returns `REJECTED` with its existing
+ID. The selected track IDs are persisted with the queued media job.
 
 ### Update messages (v19)
 

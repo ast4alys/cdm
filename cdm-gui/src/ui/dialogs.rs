@@ -12,8 +12,13 @@
 use super::components::ButtonLabel as _;
 use std::path::Path;
 
-use crate::ipc::{AddOptions, DownloadDetails};
-use crate::model::{AddDownloadDraft, Dialog, DraftError, is_http_url};
+use crate::ipc::{
+    AddOptions, DownloadDetails, IpcClient, IpcError,
+    browser::{BrowserMediaInfo, MediaSelection, OfferTrack},
+};
+use crate::model::{
+    AddDownloadDraft, Dialog, DraftError, ManifestChoice, ManifestSource, is_http_url,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, StyledExt as _,
     WindowExt as _,
@@ -211,9 +216,17 @@ impl RootView {
             let cancel = weak.clone();
             let submit = view.clone();
             let body = view.clone();
+            let submitting = weak
+                .read_with(cx, |root, _| root.manifest_submission.is_some())
+                .unwrap_or(false);
             let can_download = weak
                 .read_with(cx, |root, _| {
-                    !root.model.downloads.dialogs.add.url.trim().is_empty()
+                    let draft = &root.model.downloads.dialogs.add;
+                    !draft.url.trim().is_empty()
+                        && !matches!(
+                            draft.current_manifest_choice(),
+                            Some(ManifestChoice::Probing)
+                        )
                 })
                 .unwrap_or(false);
             let border = cx.theme().border;
@@ -254,7 +267,8 @@ impl RootView {
                             .px(px(FORM_INSET))
                             .pt(px(LABEL_GAP))
                             .pb(px(INSET))
-                            .child(body.clone())
+                            .when(!submitting, |form| form.child(body.clone()))
+                            .when(submitting, |form| form.child("Checking selected tracks…"))
                             .overflow_y_scrollbar()
                             .id("add-form-scroll"),
                     )
@@ -272,6 +286,7 @@ impl RootView {
                             div().debug_selector(|| "open-batch-add".into()).child(
                                 components::button("open-batch-add")
                                     .ghost()
+                                    .disabled(submitting)
                                     .caption("Batch Add…")
                                     .on_click({
                                         let weak = weak.clone();
@@ -302,7 +317,7 @@ impl RootView {
                             div().debug_selector(|| "add-download-submit".into()).child(
                                 components::button("add-submit")
                                     .primary()
-                                    .disabled(!can_download)
+                                    .disabled(!can_download || submitting)
                                     .caption("Download")
                                     .on_click(move |_, window, cx| {
                                         submit.update(cx, |form, cx| form.submit(window, cx))
@@ -324,6 +339,8 @@ impl RootView {
 
     pub(crate) fn close_add_download(&mut self, cx: &mut Context<Self>) {
         self.model.downloads.dialogs.close();
+        self.model.downloads.dialogs.add.manifest_choice = None;
+        self.manifest_submission = None;
         self.dialog_error = None;
         cx.notify();
     }
@@ -895,8 +912,55 @@ struct AddDownloadDialog {
     category: Entity<SelectState<SearchableVec<String>>>,
     auth_expanded: bool,
     browse_focus: FocusHandle,
+    manifest_probe: Option<(ManifestSource, ManifestProbe)>,
+    _manifest_probe_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
     _root_subscription: Subscription,
+}
+
+enum ManifestProbe {
+    Loading,
+    Ready(Vec<ManifestTrackField>),
+    Failed(String),
+}
+
+struct ManifestTrackField {
+    label: &'static str,
+    id: &'static str,
+    select: Entity<SelectState<SearchableVec<String>>>,
+    _subscription: Subscription,
+}
+
+fn manifest_track_label(track: &OfferTrack) -> String {
+    let mut parts = vec![];
+    if track.height != 0 {
+        parts.push(format!("{}p", track.height));
+    } else if !track.language.is_empty() && track.bandwidth != 0 {
+        parts.push(track.language.clone());
+    } else if track.bandwidth == 0 {
+        parts.push(track.label.clone());
+        if !track.language.is_empty() && track.language != track.label {
+            parts.push(track.language.clone());
+        }
+    }
+    if track.bandwidth != 0 {
+        let rate = track.bandwidth as f64;
+        parts.push(if track.bandwidth >= 1_000_000 {
+            format!("{:.1} Mbps", rate / 1_000_000.)
+        } else if track.bandwidth >= 1_000 {
+            format!("{:.1} kbps", rate / 1_000.)
+        } else {
+            format!("{} bps", track.bandwidth)
+        });
+    }
+    if !track.codecs.is_empty() {
+        parts.push(track.codecs.clone());
+    }
+    if parts.is_empty() {
+        track.label.clone()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 impl AddDownloadDialog {
@@ -1050,8 +1114,217 @@ impl AddDownloadDialog {
             category,
             auth_expanded: false,
             browse_focus: cx.focus_handle(),
+            manifest_probe: None,
+            _manifest_probe_task: None,
             _subscriptions: subscriptions,
             _root_subscription: root_subscription,
+        }
+    }
+
+    fn probe_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let Some(source) = root.read(cx).model.downloads.dialogs.add.manifest_source() else {
+            return;
+        };
+        if matches!(&self.manifest_probe, Some((active, ManifestProbe::Loading)) if *active == source)
+        {
+            return;
+        }
+        root.update(cx, |root, cx| {
+            root.model.downloads.dialogs.add.manifest_choice =
+                Some((source.clone(), ManifestChoice::Probing));
+            root.dialog_error = None;
+            cx.notify();
+        });
+        self.manifest_probe = Some((source.clone(), ManifestProbe::Loading));
+        cx.notify();
+        let probe = cx.background_spawn({
+            let source = source.clone();
+            async move {
+                IpcClient::connect_for_manifest()?.probe_manifest(&source.url, &source.options)
+            }
+        });
+        self._manifest_probe_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let reply = probe.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.apply_manifest_probe(source, reply, window, cx);
+            });
+        }));
+    }
+
+    fn apply_manifest_probe(
+        &mut self,
+        source: ManifestSource,
+        reply: Result<BrowserMediaInfo, IpcError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let dialogs = &root.read(cx).model.downloads.dialogs;
+        if !dialogs.is_open(Dialog::AddDownload) {
+            return;
+        }
+        let current = dialogs.add.manifest_source();
+        if current.as_ref() != Some(&source) {
+            if matches!(&self.manifest_probe, Some((active, ManifestProbe::Loading)) if *active == source)
+            {
+                self.manifest_probe = None;
+                root.update(cx, |root, cx| {
+                    let choice = &mut root.model.downloads.dialogs.add.manifest_choice;
+                    if matches!(choice, Some((active, ManifestChoice::Probing)) if *active == source) {
+                        *choice = None;
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            return;
+        }
+        if !matches!(&self.manifest_probe, Some((active, ManifestProbe::Loading)) if *active == source)
+        {
+            return;
+        }
+        let state = match reply {
+            Ok(info) if matches!(info.status.as_str(), "ready" | "automatic") => {
+                let mut fields = Vec::new();
+                for (index, (id, label, automatic, tracks)) in [
+                    ("add-video-track", "Video", "Automatic", info.variants),
+                    ("add-audio-track", "Audio", "Default audio", info.audio),
+                    (
+                        "add-subtitle-track",
+                        "Subtitles",
+                        "No subtitles",
+                        info.subtitles,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let tracks = crate::offer::track_choices(&tracks, Some(automatic));
+                    if tracks.len() < 2 {
+                        continue;
+                    }
+                    let labels = tracks.iter().map(manifest_track_label).collect::<Vec<_>>();
+                    let select = cx.new(|cx| {
+                        SelectState::new(
+                            SearchableVec::new(labels),
+                            Some(IndexPath::new(0)),
+                            window,
+                            cx,
+                        )
+                    });
+                    let subscription = cx.subscribe(
+                        &select,
+                        move |view, select, event: &SelectEvent<SearchableVec<String>>, cx| {
+                            if matches!(event, SelectEvent::Confirm(_))
+                                && let Some(track) = select
+                                    .read(cx)
+                                    .selected_index(cx)
+                                    .and_then(|row| tracks.get(row.row))
+                                && let Some(root) = view.root.upgrade()
+                            {
+                                root.update(cx, |root, cx| {
+                                    let draft = &mut root.model.downloads.dialogs.add;
+                                    let current = draft.manifest_source();
+                                    if let Some((source, ManifestChoice::Selected(selection))) =
+                                        draft.manifest_choice.as_mut()
+                                        && current.as_ref() == Some(source)
+                                    {
+                                        match index {
+                                            0 => selection.video.clone_from(&track.id),
+                                            1 => selection.audio.clone_from(&track.id),
+                                            _ => selection.subtitle.clone_from(&track.id),
+                                        }
+                                        root.dialog_error = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                    fields.push(ManifestTrackField {
+                        label,
+                        id,
+                        select,
+                        _subscription: subscription,
+                    });
+                }
+                ManifestProbe::Ready(fields)
+            }
+            Err(IpcError::Protocol(message)) => ManifestProbe::Failed(message),
+            _ => ManifestProbe::Failed(
+                "Could not probe the manifest. Check the daemon connection and try again.".into(),
+            ),
+        };
+        root.update(cx, |root, cx| {
+            root.model.downloads.dialogs.add.manifest_choice =
+                matches!(state, ManifestProbe::Ready(_)).then(|| {
+                    (
+                        source.clone(),
+                        ManifestChoice::Selected(MediaSelection::default()),
+                    )
+                });
+            cx.notify();
+        });
+        self.manifest_probe = Some((source, state));
+        cx.notify();
+    }
+
+    fn manifest_fields(&self, source: &ManifestSource, cx: &mut Context<Self>) -> Div {
+        let state = self
+            .manifest_probe
+            .as_ref()
+            .filter(|(active, _)| active == source)
+            .map(|(_, state)| state);
+        let loading = matches!(state, Some(ManifestProbe::Loading));
+        let caption = if loading {
+            "Probing manifest…"
+        } else if state.is_some() {
+            "Probe again"
+        } else {
+            "Probe tracks"
+        };
+        let section = v_flex().items_start().gap(px(GAP)).child(
+            div().debug_selector(|| "add-probe-manifest".into()).child(
+                components::button("add-probe-manifest")
+                    .outline()
+                    .small()
+                    .caption(caption)
+                    .disabled(loading)
+                    .on_click(cx.listener(|view, _, window, cx| view.probe_manifest(window, cx))),
+            ),
+        );
+        match state {
+            Some(ManifestProbe::Ready(fields)) if fields.is_empty() => section.child(
+                Text::Help
+                    .style(div())
+                    .text_color(cx.theme().muted_foreground)
+                    .child("CDM will use the available stream."),
+            ),
+            Some(ManifestProbe::Ready(fields)) => section.children(fields.iter().map(|field| {
+                components::field(
+                    field.label,
+                    Select::new(&field.select)
+                        .id(field.id)
+                        .accessibility_label(field.label)
+                        .small()
+                        .w_full(),
+                    None,
+                    cx,
+                )
+                .w_full()
+            })),
+            Some(ManifestProbe::Failed(message)) => section.child(
+                Text::Help
+                    .style(div())
+                    .text_color(cx.theme().danger)
+                    .child(message.clone()),
+            ),
+            _ => section,
         }
     }
 
@@ -1377,6 +1650,9 @@ impl Render for AddDownloadDialog {
                 folder_error,
                 cx,
             ))
+            .when_some(draft.manifest_source(), |form, source| {
+                form.child(self.manifest_fields(&source, cx))
+            })
             .child(components::field(
                 "Category",
                 Select::new(&self.category)
@@ -2078,6 +2354,80 @@ mod tests {
                 view.model.downloads.dialogs.add.url,
                 "https://example.com/a.zip"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn new_download_offers_manifest_probe_for_pasted_manifest_urls(cx: &mut TestAppContext) {
+        let (root, cx) = crate::ui::add_root_window(cx);
+        root.update_in(cx, |root, window, cx| root.open_add_download(window, cx));
+        draw(cx);
+        assert!(cx.debug_bounds("add-probe-manifest").is_none());
+        cx.simulate_input("https://example.com/movie.M3U8?token=query#player");
+        draw(cx);
+        assert!(cx.debug_bounds("add-probe-manifest").is_some());
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("https://example.com/file.zip?name=movie.mpd");
+        draw(cx);
+        assert!(cx.debug_bounds("add-probe-manifest").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn new_download_keeps_track_ids_bound_to_the_probed_request(cx: &mut TestAppContext) {
+        let (root, cx) = crate::ui::add_root_window(cx);
+        let (form, source) = root.update_in(cx, |root_view, window, cx| {
+            let dialogs = &mut root_view.model.downloads.dialogs;
+            dialogs.open(Dialog::AddDownload);
+            dialogs.add.url = "https://example.com/episode.mpd?token=1".into();
+            let draft = dialogs.add.clone();
+            let source = draft.manifest_source().unwrap();
+            let root = cx.entity();
+            let form =
+                cx.new(|cx| AddDownloadDialog::new(root, &draft, vec![], vec![], window, cx));
+            let body = form.clone();
+            window.open_dialog(cx, move |dialog, _, _| dialog.child(body.clone()));
+            (form, source)
+        });
+        form.update_in(cx, |form, window, cx| {
+            form.manifest_probe = Some((source.clone(), ManifestProbe::Loading));
+            form.apply_manifest_probe(
+                source,
+                Ok(BrowserMediaInfo {
+                    status: "ready".into(),
+                    variants: vec![OfferTrack {
+                        id: "v2.1500000".into(),
+                        height: 720,
+                        bandwidth: 1_500_000,
+                        supported: true,
+                        ..OfferTrack::default()
+                    }],
+                    ..BrowserMediaInfo::default()
+                }),
+                window,
+                cx,
+            );
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("add-probe-manifest").is_some());
+        form.update_in(cx, |form, window, cx| {
+            let Some((_, ManifestProbe::Ready(fields))) = &form.manifest_probe else {
+                panic!("Expected a video picker");
+            };
+            assert_eq!(fields[0].id, "add-video-track");
+            fields[0].select.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(1)), window, cx);
+                cx.emit(SelectEvent::Confirm(Some("720p · 1.5 Mbps".into())));
+            });
+        });
+        root.update_in(cx, |root, _, cx| {
+            let draft = &mut root.model.downloads.dialogs.add;
+            let Some(ManifestChoice::Selected(selection)) = draft.current_manifest_choice() else {
+                panic!("Expected a selected video track");
+            };
+            assert_eq!(selection.video, "v2.1500000");
+            draft.headers = "X-Token: changed".into();
+            assert!(draft.current_manifest_choice().is_none());
+            cx.notify();
         });
     }
 

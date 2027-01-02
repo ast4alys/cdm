@@ -930,7 +930,16 @@ impl OfferView {
                     .caption("Refresh Download Address…")
                     .loading(self.model.submitting)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        super::refresh::open_address_refresh(this.model.download_id, window, cx)
+                        let manifest = matches!(
+                            this.model.media_kind,
+                            BrowserMediaKind::Hls | BrowserMediaKind::Dash
+                        );
+                        super::refresh::open_address_refresh(
+                            this.model.download_id,
+                            manifest,
+                            window,
+                            cx,
+                        )
                     })),
             );
         } else if !canceled && !self.model.is_done() {

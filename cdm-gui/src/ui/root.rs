@@ -50,6 +50,7 @@ pub struct RootView {
     pub(super) drawer_trigger: FocusHandle,
     _search_subscription: Subscription,
     pub(crate) dialog_error: Option<String>,
+    pub(super) manifest_submission: Option<gpui_kit::Task<()>>,
     pub(crate) settings: crate::config::UiSettings,
     /// Version of the settings snapshot last seen from the daemon; sent back
     /// with saves so a concurrent edit is rejected instead of overwritten.
@@ -144,6 +145,7 @@ impl RootView {
             drawer_trigger: cx.focus_handle(),
             _search_subscription: search_subscription,
             dialog_error: None,
+            manifest_submission: None,
             settings,
             config_version,
             settings_open: false,

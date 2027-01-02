@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{
-    AddOutcome, EventProgressV2, IpcClient, IpcError, IpcResult, MsgType, Result,
+    AddOptions, AddOutcome, EventProgressV2, IpcClient, IpcError, IpcResult, MsgType, Result,
     decode_progress_v2,
 };
 
@@ -163,6 +163,16 @@ pub struct MediaSelection {
     pub video: String,
     pub audio: String,
     pub subtitle: String,
+}
+
+impl MediaSelection {
+    fn json(&self) -> Value {
+        serde_json::json!({
+            "video": self.video,
+            "audio": self.audio,
+            "subtitle": self.subtitle,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -510,11 +520,7 @@ impl IpcClient {
         let request = serde_json::json!({
             "offer_id": offer_id,
             "dest_path": dest_path,
-            "selection": {
-                "video": selection.video,
-                "audio": selection.audio,
-                "subtitle": selection.subtitle,
-            }
+            "selection": selection.json(),
         });
         let payload = serde_json::to_vec(&request)
             .map_err(|error| IpcError::Protocol(format!("media confirmation: {error}")))?;
@@ -546,6 +552,71 @@ impl IpcClient {
         ))?;
         let value = self.read_json_reply()?;
         BrowserMediaInfo::from_json(&value)
+    }
+
+    /// Direct manifest requests use a dedicated connection. A daemon built
+    /// before they were added may close it even when it advertises v25.
+    pub fn connect_for_manifest() -> Result<Self> {
+        Self::connect_with_timeout(OFFER_METADATA_TIMEOUT)
+    }
+
+    pub fn probe_manifest(&mut self, url: &str, options: &AddOptions) -> Result<BrowserMediaInfo> {
+        self.send_manifest(MsgType::ManifestProbeV1, url, options, None)?;
+        let value = self.read_json_reply()?;
+        if let Some(error) = value["error"].as_str() {
+            return Err(IpcError::Protocol(error.into()));
+        }
+        BrowserMediaInfo::from_json(&value)
+    }
+
+    pub fn add_manifest(
+        &mut self,
+        url: &str,
+        dest_path: &str,
+        options: &AddOptions,
+        selection: &MediaSelection,
+    ) -> Result<AddOutcome> {
+        self.send_manifest(
+            MsgType::AddManifestV1,
+            url,
+            options,
+            Some((dest_path, selection)),
+        )?;
+        let result = IpcResult::try_from(super::read_u32(&mut self.stream)?)?;
+        let id = super::read_u32(&mut self.stream)?;
+        Ok(AddOutcome { result, id })
+    }
+
+    fn send_manifest(
+        &mut self,
+        kind: MsgType,
+        url: &str,
+        options: &AddOptions,
+        add: Option<(&str, &MediaSelection)>,
+    ) -> Result<()> {
+        if self.version < 25 {
+            return Err(IpcError::Unsupported {
+                feature: "direct manifest track selection",
+                required: 25,
+                daemon: self.version,
+            });
+        }
+        if !options.mirrors.is_empty() || url.is_empty() || url.len() >= super::MAX_URL_LEN {
+            return Err(IpcError::Protocol("Enter a single manifest URL.".into()));
+        }
+        let mut fields = super::add_option_fields(self.version, options, add.is_some());
+        fields.insert("url".into(), url.into());
+        if let Some((dest_path, selection)) = add {
+            if dest_path.is_empty() || dest_path.len() >= super::MAX_PATH_LEN {
+                return Err(IpcError::Protocol("Invalid manifest destination.".into()));
+            }
+            fields.insert("dest_path".into(), dest_path.into());
+            fields.insert("selection".into(), selection.json());
+        }
+        self.send(&super::frame(
+            kind,
+            Value::Object(fields).to_string().into_bytes(),
+        )?)
     }
 
     pub fn browser_subscribe_progress(&mut self, download_id: u32) -> Result<BrowserProgress> {

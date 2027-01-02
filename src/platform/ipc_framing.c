@@ -15,6 +15,8 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   switch (header->type) {
   case MSG_REPLACE_ADDRESS_V1:
   case MSG_REFRESH_WAIT_V1:
+  case MSG_MANIFEST_PROBE_V1:
+  case MSG_ADD_MANIFEST_V1:
     return header->length >= 2;
   case MSG_ADD_DOWNLOAD:
   case MSG_ADD_DOWNLOAD_AUTO:

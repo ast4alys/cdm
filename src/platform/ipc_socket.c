@@ -1257,12 +1257,22 @@ static IpcAddResponse confirm_browser_offer(uint32_t offer_id, const char *dest,
   return response;
 }
 
-typedef struct {
+typedef struct MediaInfoJob {
   IpcConnection client_fd;
   uint32_t offer_id, offer_version, media_kind;
   char url[IPC_MAX_URL_LEN];
   RequestOptions context;
+  char dest[IPC_MAX_PATH_LEN];
+  bool auto_filename, auto_directory;
+  bool selection_valid;
+  unsigned generation;
+  struct MediaInfoJob *next;
 } MediaInfoJob;
+
+/* The IPC poll thread owns queue admission. Workers only fetch and validate. */
+static MediaInfoJob *g_manifest_add_completed;
+static unsigned g_manifest_generation; // protected by g_client_mutex
+static atomic_uint g_manifest_workers;
 
 static cJSON *media_info_envelope(uint32_t offer_id, uint32_t offer_version,
                                   const char *status) {
@@ -1322,12 +1332,18 @@ static void media_info_json_reply(IpcConnection client_fd, cJSON *root) {
   cJSON_Delete(root);
 }
 
+static cJSON *media_info_status(uint32_t offer_id, uint32_t offer_version,
+                               const char *status, const char *error) {
+  cJSON *root = media_info_envelope(offer_id, offer_version, status);
+  if (root && error) cJSON_AddStringToObject(root, "error", error);
+  return root;
+}
+
 static void media_info_simple(IpcConnection client_fd, uint32_t offer_id,
                               uint32_t offer_version, const char *status,
                               const char *error) {
-  cJSON *root = media_info_envelope(offer_id, offer_version, status);
-  if (root && error) cJSON_AddStringToObject(root, "error", error);
-  media_info_json_reply(client_fd, root);
+  media_info_json_reply(client_fd,
+                        media_info_status(offer_id, offer_version, status, error));
 }
 
 static void media_info_hls(cJSON *root, const HlsPlaylist *playlist) {
@@ -1414,90 +1430,160 @@ static void media_info_dash(cJSON *root, const DashManifest *manifest) {
   }
 }
 
-static int media_info_worker(void *argument) {
-  MediaInfoJob *job = argument;
-  unsigned char *buffer = NULL;
-  buffer = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
-  if (!buffer) {
-    media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                      "error", "out of memory");
-    goto finished;
-  }
+static cJSON *load_media_catalog(MediaInfoJob *job) {
+  unsigned char *buffer = malloc(HLS_MAX_PLAYLIST_BYTES + 1);
+  if (!buffer)
+    return NULL;
+
+  bool direct = job->offer_id == 0;
+  const char *selection = job->context.site_format_id;
+  const char *status = "ready";
+  const char *message = NULL;
   Download download = {0};
   download.request = &job->context;
   download.requires_browser_context = job->context.browser_context;
   snprintf(download.url, sizeof(download.url), "%s", job->url);
-  char base[HLS_URL_MAX], fingerprint[65], error[128];
+  char base[HLS_URL_MAX], fingerprint[65];
   size_t length = 0;
   int fetched = hls_fetch_manifest(&download, buffer, HLS_MAX_PLAYLIST_BYTES,
                                    &length, base, fingerprint);
+
+  cJSON *root = NULL;
   if (fetched != 0) {
-    media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                      "error", fetched == -10
-                          ? "The video server refused the request. Reload the video and try again."
-                          : "Could not load the video. Keep it playing and try again.");
-    goto finished;
-  }
-  if (job->media_kind == IPC_BROWSER_MEDIA_HLS) {
+    status = "error";
+    message = direct ? "Could not load the manifest. Check the URL and request options."
+        : fetched == -10
+            ? "The video server refused the request. Reload the video and try again."
+            : "Could not load the video. Keep it playing and try again.";
+  } else if (job->media_kind == IPC_BROWSER_MEDIA_HLS) {
     HlsPlaylist playlist = {0};
-    HlsResult parsed = hls_parse((char *)buffer, length, base, &playlist,
-                                 error, sizeof(error));
+    HlsResult parsed = hls_parse((char *)buffer, length, base, &playlist, NULL, 0);
     if (parsed != HLS_OK) {
-      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                        parsed == HLS_UNSUPPORTED ? "unsupported" : "error",
-                        "HLS catalog is unsupported");
-      hls_playlist_free(&playlist);
-      goto finished;
-    }
-    const char *selection = job->context.site_format_id;
-    if (!playlist.is_master && !playlist.end_list) {
-      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                        "unsupported", "Live HLS downloads are unsupported");
-    } else if (*selection && hls_select_variant(&playlist, selection, error,
-                                                sizeof(error)) != HLS_OK) {
-      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                        "error", "The selected video quality is no longer available");
+      status = parsed == HLS_UNSUPPORTED ? "unsupported" : "error";
+      message = "HLS catalog is unsupported";
+    } else if (!direct && !playlist.is_master && !playlist.end_list) {
+      status = "unsupported";
+      message = "Live HLS downloads are unsupported";
+    } else if (*selection && hls_select_variant(&playlist, selection, NULL, 0) != HLS_OK) {
+      status = "error";
+      message = direct ? "The selected HLS tracks are unavailable together."
+                       : "The selected video quality is no longer available";
     } else {
-      cJSON *root = media_info_envelope(job->offer_id, job->offer_version,
-                                        playlist.is_master ? "ready" : "automatic");
+      status = playlist.is_master ? "ready" : "automatic";
+      root = media_info_envelope(job->offer_id, job->offer_version, status);
       if (root) {
-        cJSON_AddStringToObject(root, "selection", selection);
         cJSON_AddBoolToObject(root, "mp4_output", true);
         media_info_hls(root, &playlist);
       }
-      media_info_json_reply(job->client_fd, root);
     }
     hls_playlist_free(&playlist);
   } else {
     DashManifest manifest = {0};
     DashResult parsed = dash_parse_selected((char *)buffer, length, base,
-                                            job->context.site_format_id,
-                                            &manifest, error, sizeof(error));
+                                            selection, &manifest, NULL, 0);
     if (parsed != DASH_OK) {
-      media_info_simple(job->client_fd, job->offer_id, job->offer_version,
-                        parsed == DASH_UNSUPPORTED ? "unsupported" : "error",
-                        "DASH catalog is unsupported");
-      dash_manifest_free(&manifest);
-      goto finished;
+      status = parsed == DASH_UNSUPPORTED ? "unsupported" : "error";
+      message = direct && *selection ? "The selected DASH tracks are unavailable or unsupported."
+                                     : "DASH catalog is unsupported";
+    } else {
+      root = media_info_envelope(job->offer_id, job->offer_version, status);
+      if (root) {
+        media_info_dash(root, &manifest);
+        if (direct) {
+          cJSON *capabilities = cJSON_GetObjectItemCaseSensitive(root, "capabilities");
+          cJSON_SetBoolValue(cJSON_GetObjectItemCaseSensitive(capabilities, "alternate_audio"),
+                            manifest.audio_catalog_count != 0);
+        }
+      }
     }
-    cJSON *root = media_info_envelope(job->offer_id, job->offer_version, "ready");
-    if (root) {
-      cJSON_AddStringToObject(root, "selection", job->context.site_format_id);
-      media_info_dash(root, &manifest);
-    }
-    media_info_json_reply(job->client_fd, root);
     dash_manifest_free(&manifest);
   }
-finished:
-  browser_clear(&job->context, sizeof(job->context));
-  if (buffer) {
-    browser_clear(buffer, HLS_MAX_PLAYLIST_BYTES + 1);
-    free(buffer);
-  }
+  browser_clear(buffer, HLS_MAX_PLAYLIST_BYTES + 1);
+  free(buffer);
+  if (message)
+    return media_info_status(job->offer_id, job->offer_version, status, message);
+  if (root)
+    cJSON_AddStringToObject(root, "selection", selection);
+  return root;
+}
+
+static int media_info_worker(void *argument) {
+  MediaInfoJob *job = argument;
+  media_info_json_reply(job->client_fd, load_media_catalog(job));
   ipc_client_disconnect(job->client_fd);
   browser_clear(job, sizeof(*job));
   free(job);
   return 0;
+}
+
+static void free_manifest_job(MediaInfoJob *job) {
+  ipc_client_disconnect(job->client_fd);
+  browser_clear(job, sizeof(*job));
+  free(job);
+  atomic_fetch_sub(&g_manifest_workers, 1);
+}
+
+static int direct_manifest_worker(void *argument) {
+  MediaInfoJob *job = argument;
+  cJSON *catalog = load_media_catalog(job);
+  if (!job->dest[0]) {
+    media_info_json_reply(job->client_fd, catalog);
+  } else {
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(catalog, "status"));
+    job->selection_valid = status && (!strcmp(status, "ready") || !strcmp(status, "automatic"));
+    cJSON_Delete(catalog);
+    dm_mutex_lock(&g_client_mutex);
+    if (job->generation == g_manifest_generation) {
+      /* Keep admissions in completion order. The list is bounded by MAX_CLIENTS. */
+      MediaInfoJob **tail = &g_manifest_add_completed;
+      while (*tail) tail = &(*tail)->next;
+      *tail = job;
+      dm_mutex_unlock(&g_client_mutex);
+      return 0;
+    }
+    dm_mutex_unlock(&g_client_mutex);
+  }
+  free_manifest_job(job);
+  return 0;
+}
+
+static void complete_manifest_adds(void) {
+  dm_mutex_lock(&g_client_mutex);
+  MediaInfoJob *job = g_manifest_add_completed;
+  g_manifest_add_completed = NULL;
+  dm_mutex_unlock(&g_client_mutex);
+  while (job) {
+    MediaInfoJob *next = job->next;
+    IpcAddResponse response = {.result = IPC_RESULT_REJECTED};
+    RequestOptions *opts = &job->context;
+    Queue queue;
+    char normalized[IPC_MAX_URL_LEN];
+    if (job->selection_valid && (!opts->queue_id || queue_get(opts->queue_id, &queue) == 0) &&
+        url_normalize(job->url, normalized, sizeof(normalized)) &&
+        db_find_active_by_url(normalized, &response.id) == 0) {
+      const char *ext = opts->media_kind == DOWNLOAD_MEDIA_HLS
+          ? hls_selection_extension(opts->site_format_id) : NULL;
+      bool destination_valid = true;
+      if (ext) {
+        const char *leaf = path_last_component(job->dest);
+        const char *dot = strrchr(leaf, '.');
+        size_t stem = dot && dot != leaf ? (size_t)(dot - job->dest) : strlen(job->dest);
+        destination_valid = stem + strlen(ext) < sizeof(job->dest);
+        if (destination_valid)
+          strcpy(job->dest + stem, ext);
+      }
+      char routed[IPC_MAX_PATH_LEN];
+      const char *requested;
+      if (destination_valid && prepare_category_destination(job->dest, opts, job->auto_directory,
+                                                            false, routed, sizeof(routed), &requested)) {
+        response.id = reserve_download(job->url, requested, opts, job->auto_filename);
+        response.result = response.id ? IPC_RESULT_OK : IPC_RESULT_ERROR;
+      }
+    }
+    ipc_write_exact(job->client_fd, &response, sizeof(response));
+    free_manifest_job(job);
+    job = next;
+  }
 }
 
 static void send_media_info(IpcConnection client_fd, uint32_t offer_id) {
@@ -1625,6 +1711,116 @@ static bool refresh_headers_valid(const char *headers) {
   return true;
 }
 
+static DownloadMediaKind direct_manifest_kind(const char *url) {
+  const char *path = strstr(url, "://");
+  if (!path) return DOWNLOAD_MEDIA_NONE;
+  path += 3;
+  path += strcspn(path, "/?#");
+  size_t length = strcspn(path, "?#");
+  if (length >= 5 && !strncasecmp(path + length - 5, ".m3u8", 5))
+    return DOWNLOAD_MEDIA_HLS;
+  if (length >= 4 && !strncasecmp(path + length - 4, ".mpd", 4))
+    return DOWNLOAD_MEDIA_DASH;
+  return DOWNLOAD_MEDIA_NONE;
+}
+
+static bool manifest_request_options(const cJSON *root, RequestOptions *opts) {
+  const cJSON *credentials = cJSON_GetObjectItemCaseSensitive(root, "negotiated_auth");
+  const cJSON *speed = cJSON_GetObjectItemCaseSensitive(root, "speed_limit_bps");
+  const cJSON *queue = cJSON_GetObjectItemCaseSensitive(root, "queue_id");
+  opts->negotiated_auth = credentials != NULL;
+  if (credentials && !cJSON_IsObject(credentials)) return false;
+  if (!credentials) credentials = root;
+  if (speed) {
+    if (!cJSON_IsNumber(speed) || speed->valuedouble < 0 ||
+        speed->valuedouble >= (double)INT64_MAX ||
+        speed->valuedouble != (double)(uint64_t)speed->valuedouble) return false;
+    opts->speed_limit_bps = (uint64_t)speed->valuedouble;
+  }
+  if (queue) {
+    if (!cJSON_IsNumber(queue) || queue->valuedouble < 1 || queue->valuedouble > UINT32_MAX ||
+        queue->valuedouble != (double)(uint32_t)queue->valuedouble) return false;
+    opts->queue_id = (uint32_t)queue->valuedouble;
+  }
+  if (!browser_json_string(root, "expected_sha256", opts->expected_sha256,
+                           sizeof(opts->expected_sha256), false)) return false;
+  size_t checksum = strlen(opts->expected_sha256);
+  if ((checksum && checksum != 32 && checksum != 40 && checksum != 64 && checksum != 128) ||
+      strspn(opts->expected_sha256, "0123456789abcdefABCDEF") != checksum) return false;
+
+  return !cJSON_GetObjectItemCaseSensitive(root, "mirrors") &&
+      optional_category_id(root, &opts->category_id) &&
+      browser_selection_json(root, opts->site_format_id) &&
+      browser_json_string(root, "cookie", opts->cookie, sizeof(opts->cookie), false) &&
+      browser_json_string(root, "referrer", opts->referrer, sizeof(opts->referrer), false) &&
+      browser_json_string(root, "extra_headers", opts->extra_headers, sizeof(opts->extra_headers), false) &&
+      browser_json_string(credentials, "auth_user", opts->auth_user, sizeof(opts->auth_user), false) &&
+      browser_json_string(credentials, "auth_password", opts->auth_password, sizeof(opts->auth_password), false) &&
+      browser_header_valid(opts->cookie) && browser_header_valid(opts->referrer) &&
+      refresh_headers_valid(opts->extra_headers);
+}
+
+static void handle_direct_manifest(IpcConnection client, const MsgHeader *hdr) {
+  char json[IPC_MAX_FRAME_SIZE + 1];
+  if (ipc_read_exact(client, json, hdr->length) != 0) return;
+  json[hdr->length] = 0;
+  cJSON *root = !memchr(json, 0, hdr->length) && !strstr(json, "\\u0000")
+      ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
+  bool adding = hdr->type == MSG_ADD_MANIFEST_V1;
+  bool accepted = false;
+  IpcResult result = IPC_RESULT_REJECTED;
+  const char *error = "Enter an HTTP or HTTPS manifest URL ending in .m3u8 or .mpd with valid request options.";
+  MediaInfoJob *job = calloc(1, sizeof(*job));
+  char normalized[IPC_MAX_URL_LEN];
+  if (!job) {
+    result = IPC_RESULT_ERROR;
+    error = "Out of memory.";
+  } else if (cJSON_IsObject(root) && browser_json_string(root, "url", job->url, sizeof(job->url), true) &&
+      url_normalize(job->url, normalized, sizeof(normalized)) &&
+      (job->context.media_kind = direct_manifest_kind(normalized)) != DOWNLOAD_MEDIA_NONE &&
+      manifest_request_options(root, &job->context) &&
+      (!adding || browser_json_string(root, "dest_path", job->dest, sizeof(job->dest), true))) {
+    const cJSON *rename = cJSON_GetObjectItemCaseSensitive(root, "auto_filename");
+    const cJSON *route = cJSON_GetObjectItemCaseSensitive(root, "auto_directory");
+    job->auto_filename = cJSON_IsTrue(rename);
+    job->auto_directory = cJSON_IsTrue(route);
+    if ((!rename || cJSON_IsBool(rename)) && (!route || cJSON_IsBool(route)) &&
+        (!job->auto_directory || job->auto_filename)) {
+      result = IPC_RESULT_ERROR;
+      error = "Manifest discovery is busy. Try again.";
+      if (atomic_load(&g_manifest_workers) < MAX_CLIENTS) {
+        job->media_kind = job->context.media_kind;
+        job->generation = g_manifest_generation;
+        job->client_fd = retain_connection(client);
+        if (ipc_connection_valid(job->client_fd)) {
+          dm_thread_t thread;
+          atomic_fetch_add(&g_manifest_workers, 1);
+          if (dm_thread_create(&thread, direct_manifest_worker, job) == 0) {
+            accepted = true;
+            dm_thread_detach(&thread);
+          } else {
+            ipc_client_disconnect(job->client_fd);
+            atomic_fetch_sub(&g_manifest_workers, 1);
+          }
+        }
+      }
+    }
+  }
+  cJSON_Delete(root);
+  browser_clear(json, sizeof(json));
+  if (accepted) return;
+  if (job) {
+    browser_clear(job, sizeof(*job));
+    free(job);
+  }
+  if (adding) {
+    IpcAddResponse response = {.result = result};
+    ipc_write_exact(client, &response, sizeof(response));
+  } else {
+    media_info_simple(client, 0, 0, "error", error);
+  }
+}
+
 static void handle_refresh(IpcConnection client, MsgHeader *hdr) {
   char json[IPC_MAX_FRAME_SIZE + 1];
   if (ipc_read_exact(client, json, hdr->length) != 0) return;
@@ -1692,6 +1888,10 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     return;
 #endif
   switch (hdr->type) {
+  case MSG_MANIFEST_PROBE_V1:
+  case MSG_ADD_MANIFEST_V1:
+    handle_direct_manifest(client_fd, hdr);
+    break;
   case MSG_REPLACE_ADDRESS_V1:
   case MSG_REFRESH_WAIT_V1:
     handle_refresh(client_fd, hdr);
@@ -2949,6 +3149,7 @@ static bool poll_windows_clients(void) {
 #endif
 
 void ipc_server_poll(int timeout_ms) {
+  complete_manifest_adds();
   int64_t restart_at = atomic_load(&g_update_restart_at);
   if (restart_at && dm_monotonic_ms() >= restart_at) {
     atomic_store(&g_update_restart_at, 0);
@@ -3060,12 +3261,20 @@ void ipc_server_stop(void) {
 #endif
   call_once(&g_client_mutex_once, initialize_client_mutex);
   dm_mutex_lock(&g_client_mutex);
+  g_manifest_generation++;
+  MediaInfoJob *pending = g_manifest_add_completed;
+  g_manifest_add_completed = NULL;
   for (int i = 0; i < g_client_count; i++)
     ipc_client_disconnect(g_client_fds[i]);
   g_client_count = 0;
   ipc_client_disconnect(g_listen_fd);
   g_listen_fd = IPC_INVALID_CONNECTION;
   dm_mutex_unlock(&g_client_mutex);
+  while (pending) {
+    MediaInfoJob *next = pending->next;
+    free_manifest_job(pending);
+    pending = next;
+  }
 
 #ifndef _WIN32
   char socket_path[1024];
@@ -3115,6 +3324,104 @@ int ipc_client_try_read(IpcConnection sock, void *buf, size_t len) {
 
 /* High‑level request / response */
 
+static cJSON *add_options_json(MsgType type, const IpcDownloadOptions *options,
+                               bool auto_filename) {
+  bool with_mirrors = type == MSG_ADD_DOWNLOAD_MIRRORS_V1;
+  bool directory = with_mirrors || type == MSG_ADD_DOWNLOAD_V3 || type == MSG_ADD_MANIFEST_V1;
+  bool structured = directory || type == MSG_ADD_DOWNLOAD_V2;
+  cJSON *root = cJSON_CreateObject();
+  if (!root)
+    return NULL;
+  if (structured)
+    cJSON_AddBoolToObject(root, "auto_filename", auto_filename);
+  if (with_mirrors) {
+    cJSON *array = cJSON_AddArrayToObject(root, "mirrors");
+    for (unsigned i = 0; i < options->mirror_count; ++i)
+      if (!cJSON_AddItemToArray(array, cJSON_CreateString(options->mirrors[i]))) {
+        cJSON_Delete(root);
+        return NULL;
+      }
+  }
+  if (directory)
+    cJSON_AddBoolToObject(root, "auto_directory",
+                          options && options->auto_directory);
+  if (options && options->cookie && options->cookie[0])
+    cJSON_AddStringToObject(root, "cookie", options->cookie);
+  if (options && options->referrer && options->referrer[0])
+    cJSON_AddStringToObject(root, "referrer", options->referrer);
+  if (options && options->extra_headers && options->extra_headers[0])
+    cJSON_AddStringToObject(root, "extra_headers", options->extra_headers);
+  if (options && options->expected_sha256 && options->expected_sha256[0])
+    cJSON_AddStringToObject(root, "expected_sha256",
+                            options->expected_sha256);
+  if (options && options->speed_limit_bps > 0)
+    cJSON_AddNumberToObject(root, "speed_limit_bps",
+                            (double)options->speed_limit_bps);
+  cJSON *credentials = root;
+  if (options && options->negotiated_auth) {
+    credentials = cJSON_AddObjectToObject(root, "negotiated_auth");
+    if (!credentials) {
+      cJSON_Delete(root);
+      return NULL;
+    }
+  }
+  if (options && options->auth_user && options->auth_user[0])
+    cJSON_AddStringToObject(credentials, "auth_user", options->auth_user);
+  if (options && options->auth_password && options->auth_password[0])
+    cJSON_AddStringToObject(credentials, "auth_password", options->auth_password);
+  if (structured && options && options->queue_id)
+    cJSON_AddNumberToObject(root, "queue_id", options->queue_id);
+  return root;
+}
+
+static int send_manifest_request(IpcConnection sock, const char *url, const char *dest_path,
+                                 const IpcDownloadOptions *options,
+                                 const IpcManifestSelection *selection) {
+  MsgType type = dest_path ? MSG_ADD_MANIFEST_V1 : MSG_MANIFEST_PROBE_V1;
+  if (!ipc_connection_valid(sock) || !url || (options && options->mirror_count)) return -1;
+  cJSON *root = add_options_json(type, options, dest_path != NULL);
+  if (!root) return -1;
+  bool encoded = cJSON_AddStringToObject(root, "url", url) &&
+      (!dest_path || cJSON_AddStringToObject(root, "dest_path", dest_path));
+  if (encoded && selection) {
+    cJSON *tracks = cJSON_AddObjectToObject(root, "selection");
+    encoded = tracks &&
+        (!selection->video || cJSON_AddStringToObject(tracks, "video", selection->video)) &&
+        (!selection->audio || cJSON_AddStringToObject(tracks, "audio", selection->audio)) &&
+        (!selection->subtitle || cJSON_AddStringToObject(tracks, "subtitle", selection->subtitle));
+  }
+  char *json = encoded ? cJSON_PrintUnformatted(root) : NULL;
+  cJSON_Delete(root);
+  if (!json) return -1;
+  size_t length = strlen(json);
+  MsgHeader header = {.length = (uint32_t)length, .type = type};
+  bool sent = length <= IPC_MAX_FRAME_SIZE &&
+      ipc_write_exact(sock, &header, sizeof(header)) == 0 &&
+      ipc_write_exact(sock, json, length) == 0;
+  browser_clear(json, length);
+  cJSON_free(json);
+  return sent ? 0 : -1;
+}
+
+int ipc_probe_manifest(IpcConnection sock, const char *url,
+                       const IpcDownloadOptions *options, const IpcManifestSelection *selection,
+                       char reply[IPC_MAX_FRAME_SIZE + 1]) {
+  uint32_t size;
+  if (send_manifest_request(sock, url, NULL, options, selection) != 0 ||
+      ipc_read_exact(sock, &size, sizeof(size)) != 0 || size == 0 || size > IPC_MAX_FRAME_SIZE ||
+      ipc_read_exact(sock, reply, size) != 0) return -1;
+  reply[size] = 0;
+  return 0;
+}
+
+int ipc_add_manifest(IpcConnection sock, const char *url, const char *dest_path,
+                     const IpcDownloadOptions *options, const IpcManifestSelection *selection,
+                     IpcAddResponse *out) {
+  if (!dest_path || !out || send_manifest_request(sock, url, dest_path, options, selection) != 0)
+    return -1;
+  return ipc_read_exact(sock, out, sizeof(*out));
+}
+
 static int send_add_download(IpcConnection sock, MsgType type, const char *url,
                              const char *dest_path,
                              const IpcDownloadOptions *options,
@@ -3127,49 +3434,8 @@ static int send_add_download(IpcConnection sock, MsgType type, const char *url,
     return -1;
   char *options_json = NULL;
   if (options || type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root)
-      return -1;
-    if (with_mirrors || type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3)
-      cJSON_AddBoolToObject(root, "auto_filename", auto_filename);
-    if (with_mirrors) {
-      cJSON *array = cJSON_AddArrayToObject(root, "mirrors");
-      for (unsigned i = 0; i < options->mirror_count; ++i)
-        if (!cJSON_AddItemToArray(array, cJSON_CreateString(options->mirrors[i]))) {
-          cJSON_Delete(root);
-          return -1;
-        }
-    }
-    if (with_mirrors || type == MSG_ADD_DOWNLOAD_V3)
-      cJSON_AddBoolToObject(root, "auto_directory",
-                            options && options->auto_directory);
-    if (options && options->cookie && options->cookie[0])
-      cJSON_AddStringToObject(root, "cookie", options->cookie);
-    if (options && options->referrer && options->referrer[0])
-      cJSON_AddStringToObject(root, "referrer", options->referrer);
-    if (options && options->extra_headers && options->extra_headers[0])
-      cJSON_AddStringToObject(root, "extra_headers", options->extra_headers);
-    if (options && options->expected_sha256 && options->expected_sha256[0])
-      cJSON_AddStringToObject(root, "expected_sha256",
-                              options->expected_sha256);
-    if (options && options->speed_limit_bps > 0)
-      cJSON_AddNumberToObject(root, "speed_limit_bps",
-                              (double)options->speed_limit_bps);
-    cJSON *credentials = root;
-    if (options && options->negotiated_auth) {
-      credentials = cJSON_AddObjectToObject(root, "negotiated_auth");
-      if (!credentials) {
-        cJSON_Delete(root);
-        return -1;
-      }
-    }
-    if (options && options->auth_user && options->auth_user[0])
-      cJSON_AddStringToObject(credentials, "auth_user", options->auth_user);
-    if (options && options->auth_password && options->auth_password[0])
-      cJSON_AddStringToObject(credentials, "auth_password", options->auth_password);
-    if ((with_mirrors || type == MSG_ADD_DOWNLOAD_V2 || type == MSG_ADD_DOWNLOAD_V3) &&
-        options && options->queue_id)
-      cJSON_AddNumberToObject(root, "queue_id", options->queue_id);
+    cJSON *root = add_options_json(type, options, auto_filename);
+    if (!root) return -1;
     options_json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!options_json)

@@ -52,9 +52,23 @@ MPD = b"""<?xml version=\"1.0\" encoding=\"UTF-8\"?>
   <Representation id=\"audio\" bandwidth=\"128000\" codecs=\"mp4a.40.2\">
    <SegmentTemplate timescale=\"1\" duration=\"1\" initialization=\"/audio-init.mp4\" media=\"/audio-$Number$.m4s\"/>
   </Representation>
+ </AdaptationSet><AdaptationSet contentType="text" mimeType="text/vtt" lang="fr">
+  <Representation id="captions" bandwidth="100"><BaseURL>/captions.vtt</BaseURL><SegmentBase/></Representation>
  </AdaptationSet></Period>
 </MPD>
 """
+CLI_MPD = b"""<MPD type="static" mediaPresentationDuration="PT1S"><Period>
+  <AdaptationSet mimeType="video/mp4">
+    <Representation bandwidth="1000"><SegmentList><SegmentURL media="/selected.mp4"/></SegmentList></Representation>
+    <Representation bandwidth="2000"><SegmentList><SegmentURL media="/other.mp4"/></SegmentList></Representation>
+  </AdaptationSet>
+  <AdaptationSet mimeType="audio/mp4" lang="en">
+    <Representation bandwidth="128000"><SegmentList><SegmentURL media="/selected.m4a"/></SegmentList></Representation>
+  </AdaptationSet>
+  <AdaptationSet mimeType="application/x-srt" lang="fr">
+    <Representation bandwidth="100"><SegmentList><SegmentURL media="/captions.srt"/></SegmentList></Representation>
+  </AdaptationSet>
+</Period></MPD>"""
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -86,6 +100,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path.startswith("/cli.mpd") and self.headers.get("X-Manifest-Test") != "allowed":
+            self.send_error(403)
+            return
         if self.path == "/embedded.m3u8":
             if self.headers.get("Referer") != "https://geo.dailymotion.com/":
                 self.send_error(403)
@@ -151,12 +168,91 @@ def offer(peer, url, request_id, cookie, video="", referrer="", audio_url=""):
 
 def media_info(peer, offer_id):
     request(peer, 79, struct.pack("=I", offer_id))
+    return json_reply(peer)
+
+
+def json_reply(peer):
     length = struct.unpack("=I", exact(peer, 4))[0]
     assert 0 < length <= 32768
     return json.loads(exact(peer, length))
 
 
-def main(cdm):
+def check_direct_manifest(runtime, base, root_path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(15)
+        peer.connect(str(runtime / "cdm.sock"))
+        url = base + "/manifest.mpd?direct=1#player"
+        request(peer, 98, json.dumps({"url": url}).encode())
+        info = json_reply(peer)
+        assert info["status"] == "ready", info
+        assert [track["id"] for track in info["variants"]] == ["v0.1000", "v1.2000"], info
+        assert [track["id"] for track in info["audio"]] == ["a0"], info
+        assert [track["id"] for track in info["subtitles"]] == ["s0"], info
+        assert "-init.mp4" not in json.dumps(info), info
+
+        selected = {"video": info["variants"][0]["id"], "audio": info["audio"][0]["id"],
+                    "subtitle": info["subtitles"][0]["id"]}
+        request(peer, 98, json.dumps({"url": url, "selection": selected}).encode())
+        validated = json_reply(peer)
+        assert validated["status"] == "ready", validated
+        assert validated["selection"] == "v0.1000|a0|s0", validated
+
+        destination = root_path / "invalid-selection.mkv"
+        request(peer, 99, json.dumps({"url": url, "dest_path": str(destination),
+                "selection": {**selected, "video": "v0.999"}}).encode())
+        assert struct.unpack("=II", exact(peer, 8)) == (2, 0)
+        assert not destination.exists()
+
+
+def check_cli_manifest(cdm, environment, base, root_path):
+    def cli(*args):
+        return subprocess.run([cdm, "cli", *args], env=environment, text=True,
+                              capture_output=True, timeout=15)
+
+    url = base + "/master.m3u8?cli=1"
+    probe = cli("probe", url)
+    assert probe.returncode == 0, probe.stderr
+    assert "v0.1000" in probe.stdout and "v1.2000" in probe.stdout, probe.stdout
+    bad = cli("add", url, str(root_path), "--video", "v0.999")
+    assert bad.returncode != 0, bad.stdout
+    assert "selection" in bad.stderr.lower(), bad.stderr
+    assert not list(root_path.glob("master.*"))
+
+    outcome = cli("add", url, str(root_path), "--video", "v0.1000")
+    assert outcome.returncode == 0, outcome.stderr
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if any(path.read_bytes() == LOW * 2 for path in root_path.glob("master.*")
+               if path.is_file()):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"Selected HLS video never completed: {REQUESTS}")
+    assert "/high.m3u8" not in REQUESTS and "/high.ts" not in REQUESTS, REQUESTS
+
+    fixtures = Path(__file__).parent / "fixtures" / "sabr"
+    PAIRED.update({"/cli.mpd": CLI_MPD, "/selected.mp4": (fixtures / "video.mp4").read_bytes(),
+                   "/selected.m4a": (fixtures / "audio.m4a").read_bytes(),
+                   "/captions.srt": b"1\n00:00:00,000 --> 00:00:00,200\nCaption fixture\n"})
+    dash = base + "/cli.mpd"
+    headers = ("--header", "X-Manifest-Test: allowed")
+    assert cli("probe", dash).returncode != 0
+    probe = cli("probe", dash, *headers)
+    assert probe.returncode == 0, probe.stderr
+    assert all(track_id in probe.stdout for track_id in ("v0.1000", "a0", "s0")), probe.stdout
+    outcome = cli("add", dash, str(root_path), *headers,
+                  "--video", "v0.1000", "--audio", "a0", "--subtitle", "s0")
+    assert outcome.returncode == 0, outcome.stderr
+    deadline = time.monotonic() + 15
+    output = root_path / "cli.mkv"
+    while not output.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert output.read_bytes().startswith(b"\x1a\x45\xdf\xa3"), REQUESTS
+    assert all(path in REQUESTS for path in ("/selected.mp4", "/selected.m4a", "/captions.srt")), REQUESTS
+    assert "/other.mp4" not in REQUESTS, REQUESTS
+
+
+def main(cdm, cli_only=False):
     with tempfile.TemporaryDirectory(prefix="cdm-media-selection-") as root:
         root_path = Path(root)
         runtime = root_path / "runtime"
@@ -177,6 +273,10 @@ def main(cdm):
                 assert daemon.poll() is None, "daemon exited"
                 time.sleep(0.05)
             base = f"http://127.0.0.1:{server.server_port}"
+            if cli_only:
+                check_cli_manifest(cdm, environment, base, root_path)
+                return
+            check_direct_manifest(runtime, base, root_path)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 peer.settimeout(15)
                 peer.connect(str(runtime / "cdm.sock"))
@@ -302,4 +402,4 @@ def main(cdm):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2:] == ["--cli"])
