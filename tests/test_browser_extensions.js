@@ -29,6 +29,7 @@ async function verify(directory, globalName, expectedBrowser) {
   let uniqueIds = false;
   let mediaSequence = 0;
   let youtubeProbes = 0;
+  let playbackAfterNudge;
   const manifests = new Map();
   let activeTabId = 7;
   let activeTabUrl = "https://example.invalid/video";
@@ -140,6 +141,10 @@ async function verify(directory, globalName, expectedBrowser) {
         assert.equal(target.tabId, 7);
         assert.deepEqual(Array.from(target.frameIds), [0]);
         assert.equal(typeof func, "function");
+        if (func.name === "playbackNudge" && playbackAfterNudge) {
+          youtubeRequestListener(playbackAfterNudge);
+          return Promise.resolve([{result: {videoId: args[0], nudged: true}}]);
+        }
         youtubeProbes++;
         return Promise.resolve([{result: {videoId: "fixture123", title: "Fixture video",
           audioSizes: [[251, 192], [140, 96]],
@@ -594,7 +599,35 @@ async function verify(directory, globalName, expectedBrowser) {
   assert.equal(messages.at(-1).url, youtubePage);
   assert.equal(messages.at(-1).filename, "Fixture video 2160p.mp4");
   assert.equal(messages.at(-1).total_bytes, 4096);
+  const sabrOfferId = messages.at(-1).request_id;
+  const nextBody = new Uint8Array([...sabrBody, 0x1a, 3, 4, 5, 6]);
+  nextBody[2] = 9; // updated ustreamer config
+  nextBody[sabrBody.length - 1] = 8; // rotated playback token
+  nextBody[19] += 5; // playback cookie in the streamer context
+  const refreshedUrl = "https://rr2.googlevideo.com/videoplayback?sabr=1";
+  youtubeRequestListener({...playback, frameId: 0, documentUrl: undefined,
+    url: refreshedUrl, requestBody: {raw: [{bytes: nextBody.buffer}]}});
+  nativeListener({type: "youtube_context_needed", request_id: sabrOfferId, challenge: 42});
+  await new Promise(setImmediate);
+  assert.equal(messages.at(-1).type, "youtube_context");
+  assert.equal(messages.at(-1).challenge, 42);
+  assert.equal(messages.at(-1).youtube_sabr_url, refreshedUrl);
+  assert.equal(messages.at(-1).youtube_request, btoa(String.fromCharCode(...nextBody)));
+  playbackAfterNudge = {...playback, frameId: 0,
+    url: "https://rr3.googlevideo.com/videoplayback?sabr=1",
+    requestBody: {raw: [{bytes: nextBody.buffer}]}};
+  nativeListener({type: "youtube_context_needed", request_id: sabrOfferId, challenge: 43});
+  await new Promise(setImmediate);
+  assert.equal(messages.at(-1).challenge, 43);
+  assert.equal(messages.at(-1).youtube_sabr_url, playbackAfterNudge.url,
+    "request a new player capture when the cache has already been used");
+  playbackAfterNudge = undefined;
   tabUpdatedListener(7, {url: "https://www.youtube.com/watch?v=another1234"});
+  nativeListener({type: "youtube_context_needed", request_id: sabrOfferId, challenge: 44});
+  await new Promise(setImmediate);
+  assert.equal(messages.at(-1).challenge, 44);
+  assert.equal(messages.at(-1).youtube_request, undefined,
+    "never provide playback authorization after leaving the original frame");
   const afterNavigation = await listMedia();
   assert.equal(afterNavigation.length, 2,
     "adaptive metadata stays visible after navigation without reusing authorization");

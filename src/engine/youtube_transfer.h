@@ -9,16 +9,13 @@
 #include "../platform/file_io.h"
 #include "youtube_sabr.h"
 
+#define YOUTUBE_CONTEXT_ERROR "YouTube requested fresh playback context; play the video and offer it again"
+
 /* One bounded server response, backed by private temporary storage. */
 typedef struct {
   FILE *file;
   const unsigned char *data;
   size_t length;
-  uint64_t media_bytes;
-  unsigned char prefix[10];
-  size_t prefix_length;
-  uint32_t part_type, remaining;
-  bool skip_media_id, invalid_prefix;
 } YoutubeResponseFile;
 bool youtube_response_open(YoutubeResponseFile *response, const char *destination);
 bool youtube_response_append(YoutubeResponseFile *response, const void *data,
@@ -42,12 +39,14 @@ uint64_t youtube_estimate_total_size(const YoutubeTrackState *video,
                                      const YoutubeTrackState *audio);
 
 /* Append only complete, ordered media segments. On malformed or incomplete
- * responses, both files and state roll back to their starting offsets. */
+ * responses, both files and state roll back to their starting offsets. A
+ * context reload retains segments completed before the control frame. */
 bool youtube_process_ump(const unsigned char *data, size_t length,
                          const char *video_id, YoutubeTrackState *video,
                          YoutubeTrackState *audio);
 bool youtube_process_ump_ex(const unsigned char *data, size_t length,
                             const char *video_id, YoutubeTrackState *video,
-                            YoutubeTrackState *audio, const char **error);
+                            YoutubeTrackState *audio, const char **error,
+                            uint32_t *context_part);
 
 #endif

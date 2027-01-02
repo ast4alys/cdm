@@ -103,7 +103,15 @@ typedef enum {
   MSG_GET_DETAILS_V3 = 97,
   MSG_MANIFEST_PROBE_V1 = 98, // direct URL + optional selection -> length-prefixed JSON
   MSG_ADD_MANIFEST_V1 = 99, // direct URL, destination, and selection -> IpcAddResponse
+  MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1 = 100, // opt-in native host subscription
+  MSG_YOUTUBE_CONTEXT_NEEDED_V1 = 101, // event: IpcYoutubeContextChallenge
+  MSG_YOUTUBE_CONTEXT_V1 = 102, // JSON reply to a live challenge, memory only
 } MsgType;
+
+typedef struct {
+  uint32_t download_id;
+  uint32_t challenge;
+} IpcYoutubeContextChallenge;
 
 #define IPC_MAX_MIRRORS 8
 

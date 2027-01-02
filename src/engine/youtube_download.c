@@ -4,6 +4,7 @@
 #include "youtube_transfer.h"
 #include "../core/queue_manager.h"
 #include "../persistence/db.h"
+#include "engine_runner.h"
 #include "media_remux.h"
 #include "../platform/thread.h"
 #include "../utils/config.h"
@@ -207,7 +208,6 @@ typedef struct {
   YoutubeResponseFile spool;
   Download *download;
   int64_t last_receive_us;
-  uint64_t base_bytes;
 } ResponseBuffer;
 
 static void response_release(ResponseBuffer *response) {
@@ -224,15 +224,6 @@ static int response_progress(void *userdata, curl_off_t total,
   Download *d = buffer->download;
   if (d && dm_monotonic_us() - buffer->last_receive_us > 30000000)
     return 1;
-  if (d) {
-    dm_mutex_t *mutex = queue_manager_get_mutex();
-    dm_mutex_lock(mutex);
-    if (d->total_size) {
-      double fraction = (double)atomic_load(&d->bytes_downloaded) / d->total_size;
-      d->progress = fraction > 0.99 ? 0.99f : (float)fraction;
-    }
-    dm_mutex_unlock(mutex);
-  }
   return d && (atomic_load(&d->cancel_requested) ||
                atomic_load(&d->pause_requested));
 }
@@ -249,9 +240,6 @@ static size_t response_write(char *data, size_t unit, size_t count,
     buffer->last_receive_us = dm_monotonic_us();
     if (!youtube_response_append(&buffer->spool, data, amount)) return 0;
     buffer->length = buffer->spool.length;
-    if (buffer->download)
-      atomic_store(&buffer->download->bytes_downloaded,
-                   buffer->base_bytes + buffer->spool.media_bytes);
     return amount;
   }
   if (amount > buffer->limit - buffer->length) return 0;
@@ -286,8 +274,7 @@ static bool https_get_or_post(const char *url, const void *body,
       headers = next;
     }
   }
-  ResponseBuffer received = {.limit = limit, .download = download,
-      .base_bytes = download ? atomic_load(&download->bytes_downloaded) : 0};
+  ResponseBuffer received = {.limit = limit, .download = download};
   if (download && !youtube_response_open(&received.spool, download->dest_path)) {
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -332,7 +319,6 @@ static bool https_get_or_post(const char *url, const void *body,
   if (code != CURLE_OK || http_status != 200 || !received.bytes) {
     LOG_WARN("YouTube request failed: curl=%d HTTP=%ld bytes=%zu",
              (int)code, http_status, received.length);
-    if (download) atomic_store(&download->bytes_downloaded, received.base_bytes);
     response_release(&received);
     return false;
   }
@@ -453,20 +439,27 @@ static bool fetch_selection(const char *video_id, uint32_t itag,
   return valid;
 }
 
-static bool parse_browser_capture(const RequestOptions *request, uint32_t itag,
-                                  SabrCapturedRequest *capture) {
-  if (!request || !request->browser_context ||
-      !request->youtube_sabr_url[0] ||
-      !request->youtube_request_b64[0] ||
-      request->youtube_height < 1 || request->youtube_height > 4320 ||
-      !googlevideo_url(request->youtube_sabr_url)) return false;
+static void clear_playback_data(void *data, size_t length) {
+  volatile unsigned char *secret = data;
+  for (size_t i = 0; i < length; ++i) secret[i] = 0;
+}
+
+static bool parse_capture(const char *url, const char *base64, uint32_t itag,
+                          SabrCapturedRequest *capture) {
+  if (!googlevideo_url(url)) return false;
   unsigned char raw[16000];
   size_t raw_length = 0;
-  bool valid = decode_config(request->youtube_request_b64, raw, sizeof(raw), &raw_length) &&
+  bool valid = decode_config(base64, raw, sizeof(raw), &raw_length) &&
                sabr_parse_captured_request(raw, raw_length, itag, capture);
-  volatile unsigned char *secret = raw;
-  for (size_t i = 0; i < sizeof(raw); ++i) secret[i] = 0;
+  clear_playback_data(raw, sizeof(raw));
   return valid;
+}
+
+static bool parse_browser_capture(const RequestOptions *request, uint32_t itag,
+                                  SabrCapturedRequest *capture) {
+  return request && request->browser_context && request->youtube_height >= 1 &&
+      request->youtube_height <= 4320 && parse_capture(request->youtube_sabr_url,
+          request->youtube_request_b64, itag, capture);
 }
 
 #ifdef _WIN32
@@ -509,6 +502,78 @@ static bool browser_selection(const RequestOptions *request,
 
 static bool stopped(const Download *d) {
   return atomic_load(&d->cancel_requested) || atomic_load(&d->pause_requested);
+}
+
+typedef struct YoutubeContextWait {
+  IpcYoutubeContextChallenge request;
+  struct YoutubeContextWait *next;
+  bool received;
+  char url[2048], base64[22000];
+} YoutubeContextWait;
+
+/* Stack-owned by each waiting worker. The queue mutex also guards replies. */
+static YoutubeContextWait *context_waiters;
+static uint32_t context_challenge;
+
+void youtube_submit_context(uint32_t download_id, uint32_t challenge,
+                            const char *url, const char *request) {
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  for (YoutubeContextWait *wait = context_waiters; wait; wait = wait->next) {
+    if (wait->request.download_id == download_id &&
+        wait->request.challenge == challenge && !wait->received) {
+      if (strlen(url) < sizeof(wait->url) && strlen(request) < sizeof(wait->base64)) {
+        strcpy(wait->url, url);
+        strcpy(wait->base64, request);
+        wait->received = true;
+      }
+      break;
+    }
+  }
+  dm_mutex_unlock(mutex);
+}
+
+static bool refresh_browser_selection(Download *d, YoutubeSelection *selection) {
+  if (!selection->from_browser || stopped(d)) return false;
+  dm_mutex_t *mutex = queue_manager_get_mutex();
+  dm_mutex_lock(mutex);
+  if (++context_challenge == 0) ++context_challenge;
+  YoutubeContextWait wait = {.request = {d->id, context_challenge}, .next = context_waiters};
+  context_waiters = &wait;
+  dm_mutex_unlock(mutex);
+
+  bool sent = ipc_request_youtube_context(&wait.request);
+  int64_t deadline = dm_monotonic_ms() + 12000;
+  dm_mutex_lock(mutex);
+  while (sent && !wait.received && !stopped(d) && dm_monotonic_ms() < deadline) {
+    dm_mutex_unlock(mutex);
+    dm_thread_sleep_ms(50);
+    dm_mutex_lock(mutex);
+  }
+  YoutubeContextWait **link = &context_waiters;
+  while (*link != &wait) link = &(*link)->next;
+  *link = wait.next;
+  dm_mutex_unlock(mutex);
+
+  YoutubeSelection next = *selection;
+  char current_identity[65], next_identity[65];
+  bool valid = wait.received && !stopped(d) &&
+      parse_capture(wait.url, wait.base64, selection->video_itag, &next.browser_capture);
+  if (valid) {
+    next.audio_itag = next.browser_capture.audio_itag;
+    valid = youtube_selection_identity(selection, current_identity) &&
+            youtube_selection_identity(&next, next_identity) &&
+            strcmp(current_identity, next_identity) == 0;
+  }
+  if (valid) {
+    strcpy(next.stream_url, wait.url);
+    next.config_length = next.browser_capture.config_length;
+    memcpy(next.config, next.browser_capture.config, next.config_length);
+    *selection = next;
+  }
+  clear_playback_data(&next, sizeof(next));
+  clear_playback_data(&wait, sizeof(wait));
+  return valid;
 }
 
 static bool stage_path(const char *base, const char *suffix, char *out,
@@ -584,9 +649,9 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
     audio_id.raw_length = selection->browser_capture.audio_format_length;
   }
   unsigned char request[40000];
-  unsigned stalled = 0;
+  unsigned stalled = 0, refreshes = 0, sequence = 0;
   bool authorized = false;
-  for (unsigned sequence = 0; sequence < 4096 && !stopped(d); sequence++) {
+  for (unsigned attempt = 0; attempt < 4096 && !stopped(d); attempt++) {
     if (video->has_end && audio->has_end &&
         video->has_segment && audio->has_segment &&
         video->last_segment >= video->end_segment &&
@@ -604,7 +669,7 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
             selection->from_browser ? selection->browser_capture.context_length : 0,
             request, sizeof(request), &request_length)) return -9;
     char url[2100];
-    if (!youtube_sequence_url(selection->stream_url, sequence,
+    if (!youtube_sequence_url(selection->stream_url, sequence++,
                               url, sizeof(url))) return -9;
     ResponseBuffer response = {0};
     bool fetched = https_get_or_post(url, request, request_length,
@@ -617,36 +682,54 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
     uint64_t before_audio = audio->bytes;
     int protection = fetched ? sabr_protection_status(
         (const unsigned char *)response.bytes, response.length) : -1;
-    if (fetched && (protection == 2 || protection == 3 ||
-                    (protection == 0 && !authorized))) {
-      queue_manager_set_site_error(d->id,
-          "YouTube rejected browser playback authorization");
-      response_release(&response);
-      return -9;
-    }
     if (protection == 1) authorized = true;
-    bool context_valid = !selection->from_browser ||
-        (fetched && sabr_update_playback_context(
-            &selection->browser_capture,
-            (const unsigned char *)response.bytes, response.length));
-    const char *parse_error = "Unsupported YouTube playback context";
-    bool accepted = fetched && context_valid && youtube_process_ump_ex(
-        (const unsigned char *)response.bytes, response.length,
-        selection->video_id, video, audio, &parse_error);
-    if (fetched && !accepted)
+    const unsigned char *ump = (const unsigned char *)response.bytes;
+    const char *parse_error = protection < 0 ? "Invalid YouTube media response"
+                                            : "YouTube rejected browser playback authorization";
+    bool accepted = false;
+    uint32_t context_part = 0;
+    if (fetched && protection >= 0 && protection <= 1 && authorized) {
+      parse_error = "Unsupported YouTube playback context";
+      if (!selection->from_browser || sabr_update_playback_context(
+              &selection->browser_capture, ump, response.length))
+        accepted = youtube_process_ump_ex(ump, response.length,
+            selection->video_id, video, audio, &parse_error, &context_part);
+    } else if (fetched && protection >= 0) {
+      /* A reload can arrive before authorization. Never append its media. */
+      SabrPart part;
+      for (size_t offset = 0; !context_part &&
+           sabr_read_part(ump, response.length, &offset, &part) == 1;)
+        if (sabr_part_requests_context(part.type)) context_part = part.type;
+      if (context_part) parse_error = YOUTUBE_CONTEXT_ERROR;
+    }
+    if (context_part)
+      LOG_DEBUG("YouTube download %u received context control part %u", d->id, context_part);
+    else if (fetched && !accepted)
       LOG_WARN("YouTube UMP response rejected for download %u (%zu bytes): %s",
                d->id, response.length, parse_error);
     response_release(&response);
-    atomic_store(&d->bytes_downloaded, video->bytes + audio->bytes);
+    bool advanced = video->bytes != before_video || audio->bytes != before_audio;
+    if (advanced) {
+      stalled = refreshes = 0;
+      uint64_t estimated = selection->expected_size ? 0
+          : youtube_estimate_total_size(video, audio);
+      update_transfer_progress(d, video->bytes + audio->bytes,
+                               selection->expected_size, estimated);
+    }
+    if (context_part && ++refreshes <= 2 && refresh_browser_selection(d, selection)) {
+      sequence = 0;
+      authorized = false;
+      continue;
+    }
+    if (stopped(d)) return -1;
     if (fetched && !accepted) {
       queue_manager_set_site_error(d->id, parse_error);
-      return -9;
+      return context_part ? ENGINE_YOUTUBE_CONTEXT_REQUIRED : -9;
     }
-    if (!accepted || (video->bytes == before_video &&
-                      audio->bytes == before_audio)) {
+    if (!accepted || !advanced) {
       if (accepted)
         LOG_WARN("YouTube stream stalled for download %u at request %u",
-                 d->id, sequence);
+                 d->id, sequence - 1);
       if (++stalled >= 3) {
         if (!fetched) return -1;
         queue_manager_set_site_error(d->id,
@@ -656,11 +739,6 @@ static int transfer_selected(Download *d, YoutubeSelection *selection,
       dm_thread_sleep_ms(500u << (stalled - 1));
       continue;
     }
-    stalled = 0;
-    uint64_t estimated = selection->expected_size ? 0
-        : youtube_estimate_total_size(video, audio);
-    update_transfer_progress(d, video->bytes + audio->bytes,
-                             selection->expected_size, estimated);
   }
   return stopped(d) ? -1 : -9;
 }
@@ -927,8 +1005,7 @@ clean_stage:
 done:
   if (result == 0 || atomic_load(&d->cancel_requested))
     queue_manager_discard_media_checkpoint(d);
-  volatile unsigned char *secret = (volatile unsigned char *)selection;
-  for (size_t i = 0; i < sizeof(*selection); i++) secret[i] = 0;
+  clear_playback_data(selection, sizeof(*selection));
   free(selection);
   return result;
 }

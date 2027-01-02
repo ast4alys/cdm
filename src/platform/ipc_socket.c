@@ -298,6 +298,7 @@ static int g_client_count = 0;
 static bool g_client_subscribed[MAX_CLIENTS];
 static bool g_client_v2_subscribed[MAX_CLIENTS];
 static bool g_client_offers_subscribed[MAX_CLIENTS];
+static bool g_client_youtube_subscribed[MAX_CLIENTS];
 static uint32_t g_client_browser_download[MAX_CLIENTS];
 static unsigned char g_client_header[MAX_CLIENTS][sizeof(MsgHeader)];
 static size_t g_client_header_bytes[MAX_CLIENTS];
@@ -787,6 +788,7 @@ static void remove_client(int index) {
     g_client_subscribed[i] = g_client_subscribed[i + 1];
     g_client_v2_subscribed[i] = g_client_v2_subscribed[i + 1];
     g_client_offers_subscribed[i] = g_client_offers_subscribed[i + 1];
+    g_client_youtube_subscribed[i] = g_client_youtube_subscribed[i + 1];
     g_client_browser_download[i] = g_client_browser_download[i + 1];
     g_client_header_bytes[i] = g_client_header_bytes[i + 1];
     memcpy(g_client_header[i], g_client_header[i + 1], sizeof(MsgHeader));
@@ -795,6 +797,7 @@ static void remove_client(int index) {
   g_client_subscribed[g_client_count - 1] = false;
   g_client_v2_subscribed[g_client_count - 1] = false;
   g_client_offers_subscribed[g_client_count - 1] = false;
+  g_client_youtube_subscribed[g_client_count - 1] = false;
   g_client_browser_download[g_client_count - 1] = 0;
   g_client_header_bytes[g_client_count - 1] = 0;
   g_client_count--;
@@ -1821,16 +1824,20 @@ static void handle_direct_manifest(IpcConnection client, const MsgHeader *hdr) {
   }
 }
 
+static uint32_t positive_json_id(const cJSON *root, const char *key) {
+  const cJSON *number = cJSON_GetObjectItemCaseSensitive(root, key);
+  uint32_t id = cJSON_IsNumber(number) && number->valuedouble >= 1 &&
+      number->valuedouble <= UINT32_MAX ? (uint32_t)number->valuedouble : 0;
+  return id && id == number->valuedouble ? id : 0;
+}
+
 static void handle_refresh(IpcConnection client, MsgHeader *hdr) {
   char json[IPC_MAX_FRAME_SIZE + 1];
   if (ipc_read_exact(client, json, hdr->length) != 0) return;
   json[hdr->length] = 0;
   cJSON *root = !memchr(json, 0, hdr->length) && !strstr(json, "\\u0000")
       ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
-  const cJSON *number = cJSON_GetObjectItemCaseSensitive(root, "id");
-  uint32_t id = cJSON_IsNumber(number) && number->valuedouble >= 1 &&
-      number->valuedouble <= UINT32_MAX ? (uint32_t)number->valuedouble : 0;
-  if (id && id != number->valuedouble) id = 0;
+  uint32_t id = positive_json_id(root, "id");
   if (hdr->type == MSG_REPLACE_ADDRESS_V1) {
     RequestOptions options = {0};
     char url[2048];
@@ -1881,6 +1888,28 @@ static void handle_refresh(IpcConnection client, MsgHeader *hdr) {
   browser_clear(json, sizeof(json));
 }
 
+static void receive_youtube_context(IpcConnection client, const MsgHeader *hdr) {
+  char json[IPC_MAX_FRAME_SIZE + 1];
+  if (ipc_read_exact(client, json, hdr->length) != 0) return;
+  json[hdr->length] = 0;
+  cJSON *root = !memchr(json, 0, hdr->length) && !strstr(json, "\\u0000")
+      ? cJSON_ParseWithOpts(json, NULL, true) : NULL;
+  uint32_t id = positive_json_id(root, "download_id");
+  uint32_t challenge = positive_json_id(root, "challenge");
+  char url[2048], request[22000];
+  if (id && challenge &&
+      browser_json_string(root, "youtube_sabr_url", url, sizeof(url), false) &&
+      browser_json_string(root, "youtube_request", request, sizeof(request), false))
+    youtube_submit_context(id, challenge, url, request);
+  browser_clear(url, sizeof(url));
+  browser_clear(request, sizeof(request));
+  browser_clear(json, sizeof(json));
+  cJSON *field;
+  cJSON_ArrayForEach(field, root)
+    if (cJSON_IsString(field)) browser_clear(field->valuestring, strlen(field->valuestring));
+  cJSON_Delete(root);
+}
+
 /** Dispatch an incoming message. */
 static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
 #ifdef CDM_WINDOWS_LIFECYCLE
@@ -1888,6 +1917,9 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     return;
 #endif
   switch (hdr->type) {
+  case MSG_YOUTUBE_CONTEXT_V1:
+    receive_youtube_context(client_fd, hdr);
+    break;
   case MSG_MANIFEST_PROBE_V1:
   case MSG_ADD_MANIFEST_V1:
     handle_direct_manifest(client_fd, hdr);
@@ -2882,11 +2914,19 @@ static void handle_message(IpcConnection client_fd, MsgHeader *hdr) {
     }
     break;
   }
+  case MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1:
   case MSG_BROWSER_OFFER_SUBSCRIBE_V1: {
+    if (hdr->type == MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1) {
+      uint8_t ready = IPC_RESULT_OK;
+      if (ipc_write_exact(client_fd, &ready, sizeof(ready)) != 0) break;
+    }
     dm_mutex_lock(&g_client_mutex);
     for (int i = 0; i < g_client_count; i++)
       if (g_client_fds[i] == client_fd) {
-        g_client_offers_subscribed[i] = true;
+        if (hdr->type == MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1)
+          g_client_youtube_subscribed[i] = true;
+        else
+          g_client_offers_subscribed[i] = true;
         break;
       }
     dm_mutex_unlock(&g_client_mutex);
@@ -3078,6 +3118,7 @@ static void accept_client(IpcConnection connection) {
     g_client_subscribed[g_client_count] = false;
     g_client_v2_subscribed[g_client_count] = false;
     g_client_offers_subscribed[g_client_count] = false;
+    g_client_youtube_subscribed[g_client_count] = false;
     g_client_browser_download[g_client_count] = 0;
     g_client_header_bytes[g_client_count] = 0;
     g_client_fds[g_client_count++] = connection;
@@ -4120,6 +4161,23 @@ int ipc_browser_subscribe_progress(IpcConnection sock, uint32_t download_id,
 }
 
 /* Broadcast */
+bool ipc_request_youtube_context(const IpcYoutubeContextChallenge *request) {
+  unsigned char frame[sizeof(MsgHeader) + sizeof(*request)];
+  MsgHeader header = {.length = sizeof(*request), .type = MSG_YOUTUBE_CONTEXT_NEEDED_V1};
+  memcpy(frame, &header, sizeof(header));
+  memcpy(frame + sizeof(header), request, sizeof(*request));
+  bool sent = false;
+  call_once(&g_client_mutex_once, initialize_client_mutex);
+  dm_mutex_lock(&g_client_mutex);
+  for (int i = 0; i < g_client_count; i++) {
+    if (!g_client_youtube_subscribed[i]) continue;
+    if (send_event(g_client_fds[i], frame, sizeof(frame))) sent = true;
+    else remove_client(i--);
+  }
+  dm_mutex_unlock(&g_client_mutex);
+  return sent;
+}
+
 static void browser_broadcast_offer(const IpcBrowserOffer *offer) {
   if (!offer || !offer->offer_id) return;
   unsigned char frame[sizeof(MsgHeader) + sizeof(*offer)];

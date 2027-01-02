@@ -30,6 +30,8 @@ bool youtube_sequence_url(const char *base, unsigned sequence,
 
 struct Download;
 int youtube_run_download(struct Download *download);
+void youtube_submit_context(uint32_t download_id, uint32_t challenge,
+                            const char *url, const char *request);
 #ifdef _WIN32
 struct RequestOptions;
 bool youtube_browser_offer_valid(const char *url, uint32_t itag,

@@ -17,6 +17,7 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_REFRESH_WAIT_V1:
   case MSG_MANIFEST_PROBE_V1:
   case MSG_ADD_MANIFEST_V1:
+  case MSG_YOUTUBE_CONTEXT_V1:
     return header->length >= 2;
   case MSG_ADD_DOWNLOAD:
   case MSG_ADD_DOWNLOAD_AUTO:
@@ -104,6 +105,7 @@ bool ipc_request_header_valid(const MsgHeader *header) {
   case MSG_CATEGORY_LIST_V1:
   case MSG_CONFIG_GET_V1:
   case MSG_BROWSER_OFFER_SUBSCRIBE_V1:
+  case MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1:
     return header->length == 0;
   case MSG_CONFIG_SET_V1:
     return header->length >= 2 && header->length <= IPC_MAX_FRAME_SIZE;

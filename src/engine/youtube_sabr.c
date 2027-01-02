@@ -35,7 +35,7 @@ static bool ump_number(const unsigned char *data, size_t length,
   return true;
 }
 
-int sabr_read_part_prefix(const unsigned char *data, size_t length,
+static int read_part_prefix(const unsigned char *data, size_t length,
                           size_t *offset, uint32_t *type, uint32_t *size) {
   if (!data || !offset || !type || !size || *offset > length) return -1;
   size_t position = *offset;
@@ -52,7 +52,7 @@ int sabr_read_part(const unsigned char *data, size_t length, size_t *offset,
   if (!offset || !out) return -1;
   size_t position = *offset;
   uint32_t type, size;
-  int result = sabr_read_part_prefix(data, length, &position, &type, &size);
+  int result = read_part_prefix(data, length, &position, &type, &size);
   if (result != 1) return result;
   if (size > length - position) return 0;
   *out = (SabrPart){.type = type, .data = data + position, .length = size};
@@ -73,6 +73,12 @@ int sabr_protection_status(const unsigned char *ump, size_t length) {
     status = part.data[1];
   }
   return status;
+}
+
+bool sabr_part_requests_context(uint32_t type) {
+  enum { SABR_REDIRECT = 43, SABR_ERROR = 44, RELOAD_PLAYER_RESPONSE = 46 };
+  return type == SABR_REDIRECT || type == SABR_ERROR ||
+         type == RELOAD_PLAYER_RESPONSE;
 }
 
 static bool pb_number(const unsigned char *data, size_t length,

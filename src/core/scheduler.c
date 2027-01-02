@@ -169,7 +169,8 @@ static int download_thread_fn(void *arg) {
   }
 
   if (rc == -3 || rc == -4 || rc == -5 || rc == -6 || rc == -8 || rc == -9 ||
-      rc == -10 || rc == ENGINE_ADDRESS_EXPIRED || rc == ENGINE_PROXY_AUTH_REQUIRED) {
+      rc == -10 || rc == ENGINE_ADDRESS_EXPIRED || rc == ENGINE_PROXY_AUTH_REQUIRED ||
+      rc == ENGINE_YOUTUBE_CONTEXT_REQUIRED) {
     dl->retry_count = 0;
     dl->next_retry_at = 0;
     if (rc == ENGINE_ADDRESS_EXPIRED) {
@@ -208,6 +209,7 @@ static int download_thread_fn(void *arg) {
              rc == ENGINE_ADDRESS_EXPIRED ? "address expired" :
              rc == ENGINE_PROXY_AUTH_REQUIRED ? "proxy authentication required" :
              rc == -10 ? "manifest unavailable" :
+             rc == ENGINE_YOUTUBE_CONTEXT_REQUIRED ? "fresh YouTube playback context required" :
              rc == -9 ? "unsupported media manifest" :
              rc == -8 ? "external site downloads are unsupported" :
              rc == -6 ? "blocked by scanner" :

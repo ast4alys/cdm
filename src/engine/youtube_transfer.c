@@ -18,32 +18,6 @@ bool youtube_response_append(YoutubeResponseFile *response, const void *data,
     return false;
   if (fwrite(data, 1, length, response->file) != length) return false;
   response->length += length;
-  const unsigned char *bytes = data;
-  for (size_t offset = 0; offset < length && !response->invalid_prefix;) {
-    if (!response->remaining) {
-      if (response->prefix_length == sizeof(response->prefix)) {
-        response->invalid_prefix = true;
-        break;
-      }
-      response->prefix[response->prefix_length++] = bytes[offset++];
-      size_t consumed = 0;
-      int rc = sabr_read_part_prefix(response->prefix, response->prefix_length,
-          &consumed, &response->part_type, &response->remaining);
-      if (rc < 0) response->invalid_prefix = true;
-      if (rc != 1) continue;
-      response->prefix_length = 0;
-      response->skip_media_id = response->part_type == 21;
-    } else {
-      size_t count = length - offset;
-      if (count > response->remaining) count = response->remaining;
-      if (response->part_type == 21) {
-        response->media_bytes += count - (response->skip_media_id ? 1 : 0);
-        response->skip_media_id = false;
-      }
-      response->remaining -= (uint32_t)count;
-      offset += count;
-    }
-  }
   return true;
 }
 
@@ -100,7 +74,9 @@ uint64_t youtube_estimate_total_size(const YoutubeTrackState *video,
 
 bool youtube_process_ump_ex(const unsigned char *data, size_t length,
                          const char *video_id, YoutubeTrackState *video,
-                         YoutubeTrackState *audio, const char **error) {
+                         YoutubeTrackState *audio, const char **error,
+                         uint32_t *context_part) {
+  if (context_part) *context_part = 0;
   if (error) *error = "Invalid YouTube media response";
   if (!data || !video_id || !video || !audio ||
       video->file == INVALID_FILE_HANDLE || audio->file == INVALID_FILE_HANDLE ||
@@ -120,6 +96,7 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
   Pending pending[256] = {0};
   Pending *video_writer = NULL, *audio_writer = NULL;
   bool valid = true;
+  uint32_t reload = 0;
   for (size_t offset = 0; valid && offset < length;) {
     SabrPart part;
     if (sabr_read_part(data, length, &offset, &part) != 1) {
@@ -127,9 +104,10 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
       valid = false;
       break;
     }
-    if (part.type == 44 || part.type == 46 || part.type == 43) {
-      if (error) *error = "YouTube requested fresh playback context; play the video and offer it again";
-      valid = false; // server error, reload, or redirect needs a fresh player response
+    if (sabr_part_requests_context(part.type)) {
+      if (error) *error = YOUTUBE_CONTEXT_ERROR;
+      reload = part.type;
+      valid = false;
     } else if (part.type == 42) {
       SabrFormatMetadata metadata;
       if (!sabr_decode_format_metadata(part.data, part.length, &metadata) ||
@@ -226,6 +204,17 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
       valid = false;
     }
   if (!valid) {
+    if (reload) {
+      /* Only MEDIA_END advances bytes. Discard the open segment on each track. */
+      uint64_t video_complete = video_start + (video->bytes - saved_video.bytes);
+      uint64_t audio_complete = audio_start + (audio->bytes - saved_audio.bytes);
+      if (file_handle_resize(video->file, video_complete) &&
+          file_handle_resize(audio->file, audio_complete)) {
+        if (context_part) *context_part = reload;
+        return false;
+      }
+      if (error) *error = "Cannot roll back YouTube track files";
+    }
     bool video_restored = file_handle_resize(video->file, video_start);
     bool audio_restored = file_handle_resize(audio->file, audio_start);
     memcpy(video, &saved_video, sizeof(*video));
@@ -239,5 +228,5 @@ bool youtube_process_ump_ex(const unsigned char *data, size_t length,
 bool youtube_process_ump(const unsigned char *data, size_t length,
                          const char *video_id, YoutubeTrackState *video,
                          YoutubeTrackState *audio) {
-  return youtube_process_ump_ex(data, length, video_id, video, audio, NULL);
+  return youtube_process_ump_ex(data, length, video_id, video, audio, NULL, NULL);
 }

@@ -43,6 +43,43 @@ TestSuite(ipc, .init = setup_ipc, .fini = teardown_ipc);
 static atomic_bool browser_server_running;
 static int browser_server_thread(void *unused);
 
+Test(ipc, youtube_context_events_use_an_opt_in_subscription) {
+  cr_assert_eq(ipc_server_start(), 0);
+  atomic_store(&browser_server_running, true);
+  thrd_t server;
+  cr_assert_eq(thrd_create(&server, browser_server_thread, NULL), thrd_success);
+  IpcConnection client = ipc_client_connect_compatible(2000, NULL);
+  cr_assert(ipc_connection_valid(client));
+  IpcYoutubeContextChallenge request = {.download_id = 7, .challenge = 42};
+  cr_assert(!ipc_request_youtube_context(&request));
+  MsgHeader header = {.type = MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1};
+  cr_assert_eq(ipc_write_exact(client, &header, sizeof(header)), 0);
+  uint8_t result;
+  cr_assert_eq(ipc_read_exact(client, &result, sizeof(result)), 0);
+  cr_assert_eq(result, IPC_RESULT_OK);
+  /* Synchronize with the dispatcher after the subscription acknowledgment. */
+  uint16_t version;
+  cr_assert_eq(ipc_client_hello(client, &version), 0);
+  cr_assert(ipc_request_youtube_context(&request));
+  cr_assert_eq(ipc_read_exact(client, &header, sizeof(header)), 0);
+  cr_assert_eq(header.type, MSG_YOUTUBE_CONTEXT_NEEDED_V1);
+  cr_assert_eq(header.length, sizeof(request));
+  IpcYoutubeContextChallenge received;
+  cr_assert_eq(ipc_read_exact(client, &received, sizeof(received)), 0);
+  cr_assert_eq(received.download_id, 7);
+  cr_assert_eq(received.challenge, 42);
+
+  const char reply[] = "{\"download_id\":7,\"challenge\":42}";
+  header = (MsgHeader){.type = MSG_YOUTUBE_CONTEXT_V1, .length = sizeof(reply) - 1};
+  cr_assert_eq(ipc_write_exact(client, &header, sizeof(header)), 0);
+  cr_assert_eq(ipc_write_exact(client, reply, header.length), 0);
+  cr_assert_eq(ipc_client_hello(client, &version), 0);
+  cr_assert_eq(version, IPC_PROTOCOL_VERSION);
+  ipc_client_disconnect(client);
+  atomic_store(&browser_server_running, false);
+  thrd_join(server, NULL);
+}
+
 Test(ipc, manifest_requests_reject_invalid_payloads_and_preserve_framing) {
   cr_assert_eq(ipc_server_start(), 0);
   atomic_store(&browser_server_running, true);

@@ -233,6 +233,7 @@ int ipc_browser_confirm_site_v1(IpcConnection sock, uint32_t offer_id,
 int ipc_browser_dismiss(IpcConnection sock, uint32_t offer_id);
 int ipc_browser_subscribe_progress(IpcConnection sock, uint32_t download_id,
                                    IpcBrowserProgress *initial);
+bool ipc_request_youtube_context(const IpcYoutubeContextChallenge *request);
 
 /* Low-level I/O for external event listeners. */
 int ipc_read_exact(IpcConnection sock, void *buf, size_t len);

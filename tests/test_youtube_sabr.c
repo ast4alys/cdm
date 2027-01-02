@@ -8,6 +8,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef CDM_TEST_SABR_TRANSFER
+#include "../src/core/queue_manager.h"
+#include "../src/engine/engine_runner.h"
+#include "../src/persistence/db.h"
+#include "../src/platform/ipc_socket.h"
+#include <curl/curl.h>
+#include <openssl/evp.h>
+#include <stdarg.h>
+#endif
+
 static bool contains_bytes(const unsigned char *haystack, size_t length,
                            const unsigned char *needle, size_t needle_length) {
   for (size_t i = 0; i + needle_length <= length; i++)
@@ -363,8 +373,6 @@ Test(youtube_sabr, consumes_media_frames_larger_than_old_response_limit) {
     cr_assert(youtube_response_append(&response, data, sizeof(data)));
   const unsigned char end[] = {22,1,3};
   cr_assert(youtube_response_append(&response, end, sizeof(end)));
-  cr_assert_eq(response.media_bytes, 20u * 1024 * 1024,
-    "live progress must exclude UMP headers even across curl chunk boundaries");
   cr_assert(youtube_response_map(&response));
   FILE *vf = tmpfile(), *af = tmpfile();
   cr_assert(vf && af);
@@ -377,6 +385,236 @@ Test(youtube_sabr, consumes_media_frames_larger_than_old_response_limit) {
   fclose(vf); fclose(af);
   youtube_response_close(&response);
 }
+
+Test(youtube_sabr, reload_keeps_complete_segments_and_resumes_without_duplicates) {
+  FILE *vf = tmpfile(), *af = tmpfile();
+  cr_assert(vf && af);
+  YoutubeTrackState video = {.file = fileno(vf), .itag = 160};
+  YoutubeTrackState audio = {.file = fileno(af), .itag = 140};
+  const size_t media_size = 3u * 1024 * 1024;
+  unsigned char *data = malloc(media_size + 128);
+  cr_assert_not_null(data);
+  unsigned char header[] = {8,3,18,11,'f','i','x','t','u','r','e','1','2','3','4',
+      24,160,1,72,1,96,232,7};
+  size_t length = 0;
+  append_part(data, &length, 20, header, sizeof(header));
+  const unsigned char media_prefix[] = {21,0xf0,1,0,0x30,0,3};
+  memcpy(data + length, media_prefix, sizeof(media_prefix));
+  length += sizeof(media_prefix);
+  memset(data + length, 'v', media_size);
+  length += media_size;
+  append_part(data, &length, 22, (const unsigned char *)"\x03", 1);
+  header[19] = 2;
+  append_part(data, &length, 20, header, sizeof(header));
+  const unsigned char next_media[] = {3, 'n'};
+  append_part(data, &length, 21, next_media, sizeof(next_media));
+  size_t second_segment = length;
+  data[length++] = 46;
+  data[length++] = 0;
+
+  const char *error = NULL;
+  uint32_t context_part = 0;
+  cr_assert(!youtube_process_ump_ex(data, length, "fixture1234", &video, &audio, &error, &context_part));
+  cr_assert(strstr(error, "fresh playback context"));
+  cr_assert_eq(context_part, 46);
+  cr_assert_eq(video.bytes, media_size, "preserve the completed segment on reload");
+  cr_assert_eq(lseek(video.file, 0, SEEK_END), media_size,
+               "remove the incomplete second segment");
+  const SabrFormatId formats[] = {{.itag = 160}, {.itag = 140}};
+  SabrBufferedRange ranges[2];
+  cr_assert_eq(youtube_buffered_ranges(&video, &audio, formats, ranges), 1);
+  cr_assert_eq(ranges[0].end_segment, 1);
+  cr_assert_eq(ranges[0].end_ms, 1000);
+
+  /* The refreshed session replays segment 1 and delivers a complete segment 2. */
+  length = second_segment;
+  append_part(data, &length, 22, (const unsigned char *)"\x03", 1);
+  cr_assert(youtube_process_ump(data, length, "fixture1234", &video, &audio));
+  cr_assert_eq(video.last_segment, 2);
+  cr_assert_eq(video.bytes, media_size + 1);
+  cr_assert_eq(lseek(video.file, 0, SEEK_END), media_size + 1);
+  free(data);
+  fclose(vf);
+  fclose(af);
+}
+
+#ifdef CDM_TEST_SABR_TRANSFER
+/* Use real SABR requests, response spooling and checkpoints with a scripted
+ * CDN and browser at the two external transport boundaries. */
+static struct {
+  Download *job;
+  unsigned calls, challenges;
+  bool refresh_available;
+  curl_write_callback write;
+  void *write_data;
+  const unsigned char *body;
+  size_t length;
+  char url[2100];
+} transfer_fixture;
+static const size_t transfer_bytes = 3u * 1024 * 1024;
+static const char renewed_url[] = "https://rr2.googlevideo.com/videoplayback?sabr=1";
+
+static void encode_capture(char *encoded, unsigned char config, unsigned char token) {
+  unsigned char body[] = {0x2a,1,config,0x82,1,3,8,140,1,0x8a,1,3,8,160,1,
+      0x9a,1,39,0x12,32,[52] = 0x1a,3,'n','e','w'};
+  memset(body + 20, token, 32);
+  EVP_EncodeBlock((unsigned char *)encoded, body, sizeof(body));
+}
+
+CURLcode __wrap_curl_easy_setopt(CURL *curl, CURLoption option, ...) {
+  (void)curl;
+  va_list args;
+  va_start(args, option);
+  switch (option) {
+  case CURLOPT_URL:
+    snprintf(transfer_fixture.url, sizeof(transfer_fixture.url), "%s", va_arg(args, const char *));
+    break;
+  case CURLOPT_POSTFIELDS: transfer_fixture.body = va_arg(args, const void *); break;
+  case CURLOPT_POSTFIELDSIZE_LARGE: transfer_fixture.length = (size_t)va_arg(args, curl_off_t); break;
+  case CURLOPT_WRITEFUNCTION: transfer_fixture.write = va_arg(args, curl_write_callback); break;
+  case CURLOPT_WRITEDATA: transfer_fixture.write_data = va_arg(args, void *); break;
+  default: break;
+  }
+  va_end(args);
+  return CURLE_OK;
+}
+
+CURLcode __wrap_curl_easy_getinfo(CURL *curl, CURLINFO info, ...) {
+  (void)curl;
+  cr_assert_eq(info, CURLINFO_RESPONSE_CODE);
+  va_list args;
+  va_start(args, info);
+  *va_arg(args, long *) = 200;
+  va_end(args);
+  return CURLE_OK;
+}
+
+static void send_fixture_bytes(const void *data, size_t size) {
+  cr_assert_eq(transfer_fixture.write((char *)data, 1, size, transfer_fixture.write_data), size);
+}
+
+CURLcode __wrap_curl_easy_perform(CURL *curl) {
+  (void)curl;
+  const unsigned char accepted[] = {58,2,8,1};
+  unsigned char video_header[] = {8,3,18,11,'f','i','x','t','u','r','e','1','2','3','4',
+      24,160,1,72,1,96,232,7};
+  unsigned char audio_header[sizeof(video_header)];
+  memcpy(audio_header, video_header, sizeof(audio_header));
+  audio_header[1] = 4;
+  audio_header[16] = 140;
+  unsigned char data[160];
+  size_t length = 0;
+  switch (++transfer_fixture.calls) {
+  case 1: {
+    cr_assert(strstr(transfer_fixture.url, "rr1.googlevideo.com"));
+    send_fixture_bytes(accepted, sizeof(accepted));
+    append_part(data, &length, 20, video_header, sizeof(video_header));
+    send_fixture_bytes(data, length);
+    const unsigned char prefix[] = {21,0xf0,1,0,0x30,0,3};
+    send_fixture_bytes(prefix, sizeof(prefix));
+    unsigned char block[65536];
+    memset(block, 'v', sizeof(block));
+    for (size_t i = 0; i < transfer_bytes; i += sizeof(block))
+      send_fixture_bytes(block, sizeof(block));
+    const unsigned char end[] = {22,1,3};
+    send_fixture_bytes(end, sizeof(end));
+    break;
+  }
+  case 2: {
+    cr_assert(strstr(transfer_fixture.url, "rn=1"));
+    cr_assert_eq(atomic_load(&transfer_fixture.job->bytes_downloaded), transfer_bytes);
+    const unsigned char reload[] = {46,0};
+    send_fixture_bytes(reload, sizeof(reload));
+    break;
+  }
+  case 3: {
+    cr_assert_str_eq(transfer_fixture.url,
+        "https://rr2.googlevideo.com/videoplayback?sabr=1&rn=0");
+    unsigned char token[32];
+    memset(token, 'R', sizeof(token));
+    const unsigned char config[] = {0x2a,1,9}, cookie[] = {0x1a,3,'n','e','w'};
+    const unsigned char saved_range[] = {0x0a,3,8,160,1,0x10,0,0x18,232,7,0x20,1,0x28,1};
+    cr_assert(contains_bytes(transfer_fixture.body, transfer_fixture.length, config, sizeof(config)));
+    cr_assert(contains_bytes(transfer_fixture.body, transfer_fixture.length, token, sizeof(token)));
+    cr_assert(contains_bytes(transfer_fixture.body, transfer_fixture.length, cookie, sizeof(cookie)));
+    cr_assert(contains_bytes(transfer_fixture.body, transfer_fixture.length, saved_range, sizeof(saved_range)));
+    send_fixture_bytes(accepted, sizeof(accepted));
+    video_header[19] = 2;
+    const unsigned char video_meta[] = {10,11,'f','i','x','t','u','r','e','1','2','3','4',
+        18,3,8,160,1,32,2};
+    const unsigned char audio_meta[] = {10,11,'f','i','x','t','u','r','e','1','2','3','4',
+        18,3,8,140,1,32,1};
+    append_part(data, &length, 42, video_meta, sizeof(video_meta));
+    append_part(data, &length, 42, audio_meta, sizeof(audio_meta));
+    append_part(data, &length, 20, video_header, sizeof(video_header));
+    append_part(data, &length, 21, (const unsigned char *)"\3v", 2);
+    append_part(data, &length, 22, (const unsigned char *)"\3", 1);
+    append_part(data, &length, 20, audio_header, sizeof(audio_header));
+    append_part(data, &length, 21, (const unsigned char *)"\4a", 2);
+    append_part(data, &length, 22, (const unsigned char *)"\4", 1);
+    send_fixture_bytes(data, length);
+    break;
+  }
+  default: cr_assert_fail("unexpected extra SABR request");
+  }
+  return CURLE_OK;
+}
+
+bool __wrap_ipc_request_youtube_context(const IpcYoutubeContextChallenge *challenge) {
+  cr_assert_eq(challenge->download_id, transfer_fixture.job->id);
+  cr_assert_eq(atomic_load(&transfer_fixture.job->bytes_downloaded), transfer_bytes);
+  transfer_fixture.challenges++;
+  if (transfer_fixture.refresh_available) {
+    char encoded[128];
+    encode_capture(encoded, 9, 'R');
+    youtube_submit_context(challenge->download_id, challenge->challenge + 1, "", "");
+    youtube_submit_context(challenge->download_id, challenge->challenge, renewed_url, encoded);
+  }
+  return transfer_fixture.refresh_available;
+}
+
+static void run_reload_transfer(bool refresh_available) {
+  char dir[] = "/tmp/cdm-sabr-test-XXXXXX";
+  cr_assert_not_null(mkdtemp(dir));
+  cr_assert_eq(db_init(":memory:"), 0);
+  RequestOptions request = {.browser_context = true, .youtube_height = 1440};
+  strcpy(request.youtube_sabr_url, "https://rr1.googlevideo.com/videoplayback?sabr=1");
+  encode_capture(request.youtube_request_b64, 1, 'T');
+  Download job = {.id = 1, .reserved_file = true, .request = &request,
+      .url = "https://www.youtube.com/watch?v=fixture1234", .site_format_id = "160"};
+  snprintf(job.dest_path, sizeof(job.dest_path), "%s/video.mp4", dir);
+  FILE *reservation = fopen(job.dest_path, "wb");
+  cr_assert_not_null(reservation);
+  fclose(reservation);
+  cr_assert_eq(db_insert_reserved_download(job.id, job.url, job.dest_path, NULL), 0);
+  transfer_fixture.job = &job;
+  transfer_fixture.refresh_available = refresh_available;
+
+  cr_assert_eq(youtube_run_download(&job), refresh_available ? 0 : ENGINE_YOUTUBE_CONTEXT_REQUIRED);
+  cr_assert_eq(transfer_fixture.challenges, 1);
+  cr_assert_eq(transfer_fixture.calls, refresh_available ? 3 : 2);
+  cr_assert_eq(atomic_load(&job.bytes_downloaded), transfer_bytes + (refresh_available ? 1 : 0));
+  if (refresh_available) {
+    char companion[1100];
+    snprintf(companion, sizeof(companion), "%s.audio.m4a", job.dest_path);
+    cr_assert_eq(unlink(companion), 0);
+  } else {
+    cr_assert_not_null(job.media_checkpoint);
+    queue_manager_discard_media_checkpoint(&job);
+  }
+  cr_assert_eq(unlink(job.dest_path), 0);
+  cr_assert_eq(rmdir(dir), 0);
+  db_close();
+}
+
+Test(youtube_sabr, a_mid_transfer_reload_keeps_progress_when_the_tab_cannot_refresh) {
+  run_reload_transfer(false);
+}
+
+Test(youtube_sabr, a_mid_transfer_reload_retries_with_the_fresh_capture_and_saved_range) {
+  run_reload_transfer(true);
+}
+#endif
 
 Test(youtube_sabr, checkpoint_identity_ignores_auth_but_requires_identical_track_versions) {
   YoutubeSelection original = {.video_id = "fixture1234", .video_itag = 160,

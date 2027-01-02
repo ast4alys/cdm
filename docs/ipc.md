@@ -106,6 +106,9 @@ The daemon closes the connection if a request payload exceeds `IPC_MAX_FRAME_SIZ
 | 97 | `MSG_GET_DETAILS_V3` | Type 37 request and reply, followed on success by the type 96 mirror list. |
 | 98 | `MSG_MANIFEST_PROBE_V1` | JSON with a direct manifest `url` and optional `selection` and request options → length-prefixed media catalog JSON. |
 | 99 | `MSG_ADD_MANIFEST_V1` | JSON with `url`, `dest_path`, optional `selection`, and add options → `IpcAddResponse`. |
+| 100 | `MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1` | Empty → byte `IPC_RESULT_OK`, then YouTube context events. Optional extension to v25. |
+| 101 | `MSG_YOUTUBE_CONTEXT_NEEDED_V1` | Event with two `uint32_t` values, the download ID and the challenge ID. |
+| 102 | `MSG_YOUTUBE_CONTEXT_V1` | JSON with `download_id`, `challenge`, `youtube_sabr_url`, and `youtube_request`. No reply. |
 
 ### Direct manifest messages
 

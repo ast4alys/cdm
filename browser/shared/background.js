@@ -19,6 +19,7 @@ const observedHeaders = new Map();
 const responseFilenames = new Map();
 const driveRedirects = new Map();
 const youtubeSessions = new Map();
+let youtubeCaptureGeneration = 0;
 const youtubeProbes = new Map();
 const youtubeWaiters = new Map();
 const youtubeRefreshes = new Map();
@@ -205,13 +206,14 @@ function observeYouTubePlayback(details) {
     if (youtubeSessions.size >= 64 && !previous)
       clearYouTubeFrame(youtubeSessions.keys().next().value);
     const entry = {session, at: Date.now(), tabId: details.tabId, frameId: details.frameId,
+      generation: ++youtubeCaptureGeneration,
       videoId: youtubeVideoIdFromPage(details.documentUrl || details.originUrl || "")};
     youtubeSessions.set(key, entry);
     settleYouTubeWaiter(key, entry);
   } catch (_) { /* Other requests and malformed playback data are ignored. */ }
 }
 
-function youtubeSession(sender, videoId) {
+function youtubeSessionEntry(sender, videoId, after = 0) {
   const key = youtubeFrameKey(sender.tab.id, sender.frameId);
   const entry = youtubeSessions.get(key);
   if (!entry) return null;
@@ -220,7 +222,11 @@ function youtubeSession(sender, videoId) {
     return null;
   }
   // Unbound or different-video authorization is never reused after SPA navigation.
-  return entry.videoId === videoId ? entry.session : null;
+  return entry.videoId === videoId && entry.generation > after ? entry : null;
+}
+
+function youtubeSession(sender, videoId) {
+  return youtubeSessionEntry(sender, videoId)?.session;
 }
 
 function forgetOldHeaders() {
@@ -463,6 +469,10 @@ function updateQueue(message) {
 function handleNativeMessage(message) {
   if (!message || typeof message.type !== "string") return;
   if (message.type === "hello" || message.type === "hello_reply") return;
+  if (message.type === "youtube_context_needed") {
+    void replyWithYouTubeContext(message);
+    return;
+  }
   if (message.type === "download_state") {
     updateQueue(message);
     const state = String(message.state || message.status || "").toLowerCase();
@@ -494,6 +504,7 @@ function handleNativeMessage(message) {
     updateQueue(message);
     if (["error", "failed"].includes(message.state)) {
       restoreOffer(record);
+      if (record?.youtubeContext) pendingOffers.delete(message.request_id);
       showError("The cdm download failed", cdmLog.warn);
     } else if (["complete", "dismissed", "canceled"].includes(message.state))
       finishOffer(record, message.state);
@@ -507,13 +518,16 @@ function connectHost() {
   port.onMessage.addListener(handleNativeMessage);
   port.onDisconnect.addListener(() => {
     if (hostPort === port) hostPort = null;
-    for (const record of [...pendingOffers.values()]) restoreOffer(record);
+    for (const record of [...pendingOffers.values()]) {
+      restoreOffer(record);
+      if (record.youtubeContext) pendingOffers.delete(record.requestId);
+    }
     if (queueDownloads.size) updateQueueBadge();
   });
   const version = safeValue(cdmApi.runtime.getManifest?.().version || "0.4.0.1", 32);
   port.postMessage({type: "hello", protocol: 1, browser: CDM_BROWSER,
     extension_version: version,
-    capabilities: ["download_state", "offer_state", "media_selection"]});
+    capabilities: ["download_state", "offer_state", "media_selection", "youtube_context"]});
   return port;
 }
 
@@ -700,6 +714,7 @@ async function offerDownload(item, url, options = {}) {
     if (sharing !== sessionSharingReady) context = {};
     if (!policy.authorizationOrigins.has(originFor(url))) delete context.authorization;
     const port = connectHost();
+    if (media?.youtubeContext) entry.youtubeContext = media.youtubeContext;
     port.postMessage({type: "set_site_exclusions", sites: policy.sites});
     port.postMessage({
       type: media ? "media_offer" : "download_offer",
@@ -1018,7 +1033,8 @@ async function validateCurrentYouTube(sender, expectedId) {
 
 async function settleYouTubeWaiter(key, entry) {
   const waiter = youtubeWaiters.get(key);
-  if (!waiter || waiter.done) return;
+  if (!waiter || waiter.done || entry.generation <= waiter.after ||
+      (entry.videoId && entry.videoId !== waiter.videoId)) return;
   const valid = await validateCurrentYouTube(waiter.sender, waiter.videoId);
   if (youtubeSessions.get(key) !== entry || waiter.done) return;
   if (valid) {
@@ -1027,8 +1043,8 @@ async function settleYouTubeWaiter(key, entry) {
   }
 }
 
-function refreshYouTubeSession(sender, videoId) {
-  if (youtubeSession(sender, videoId)) return Promise.resolve(true);
+function refreshYouTubeSession(sender, videoId, after = 0) {
+  if (youtubeSessionEntry(sender, videoId, after)) return Promise.resolve(true);
   const key = youtubeFrameKey(sender.tab.id, sender.frameId);
   const frame = mediaFrame(sender.tab.id, sender.frameId);
   if (youtubeRefreshes.has(key)) return youtubeRefreshes.get(key);
@@ -1036,16 +1052,17 @@ function refreshYouTubeSession(sender, videoId) {
     const valid = await validateCurrentYouTube(sender, videoId);
     if (!valid || !currentMediaFrame(sender.tab.id, sender.frameId, frame)) return false;
     const currentSender = valid.sender;
-    if (youtubeSession(sender, videoId)) return true;
+    if (youtubeSessionEntry(sender, videoId, after)) return true;
     const unbound = youtubeSessions.get(key);
-    if (unbound && !unbound.videoId && Date.now() - unbound.at <= YOUTUBE_SESSION_MS) {
+    if (unbound && !unbound.videoId && unbound.generation > after &&
+        Date.now() - unbound.at <= YOUTUBE_SESSION_MS) {
       // The request was genuinely observed within the original TTL; only its
       // page/video relationship was missing. Validate the player before binding.
       unbound.videoId = videoId;
       return true;
     }
     let resolveWaiter;
-    const waiter = {videoId, sender: currentSender, done: false, timer: null,
+    const waiter = {videoId, sender: currentSender, after, done: false, timer: null,
       promise: new Promise(resolve => { resolveWaiter = resolve; })};
     waiter.finish = result => {
       if (waiter.done) return;
@@ -1073,6 +1090,29 @@ function refreshYouTubeSession(sender, videoId) {
   })().finally(() => youtubeRefreshes.delete(key));
   youtubeRefreshes.set(key, task);
   return task;
+}
+
+async function replyWithYouTubeContext({request_id, challenge}) {
+  const port = hostPort;
+  if (!port || !Number.isInteger(challenge) || challenge < 1 || challenge > 0xffffffff) return;
+  const reply = {type: "youtube_context", request_id, challenge};
+  const record = pendingOffers.get(request_id);
+  const source = record?.youtubeContext;
+  try {
+    if (source?.current() && await refreshYouTubeSession(source.sender, source.videoId, source.generation) &&
+        source.current() && pendingOffers.get(request_id) === record) {
+      const latest = youtubeSessionEntry(source.sender, source.videoId, source.generation);
+      const selected = CdmYouTubeSabrCapture.select(latest?.session, source.format.itag, source.format);
+      if (selected) {
+        source.generation = latest.generation;
+        reply.youtube_sabr_url = selected.url;
+        reply.youtube_request = selected.request;
+      }
+    }
+  } catch (_) { /* Report an unavailable capture to the waiting daemon. */ }
+  if (hostPort === port) {
+    try { port.postMessage(reply); } catch (_) { /* Disconnected. */ }
+  }
 }
 
 const dailymotionPlayers = new Set(["https://geo.dailymotion.com",
@@ -1644,20 +1684,23 @@ async function offerCandidate(candidate, sender, selectionInput) {
       ? format.estimatedBytes : 0;
     candidate.totalBytes = format.totalBytes || directEstimate;
     candidate.youtubeItag = format.adaptive === true ? format.itag : 0;
-    let sabrSelection = null, youtubeHeight = 0;
+    let sabrSelection = null, youtubeHeight = 0, youtubeContext = null;
     if (format.adaptive === true) {
+      const capture = youtubeSessionEntry(sender, candidate.youtube.videoId);
       sabrSelection = CdmYouTubeSabrCapture.select(
-        youtubeSession(sender, candidate.youtube.videoId), format.itag, format);
+        capture?.session, format.itag, format);
       youtubeHeight = parseInt(format.quality, 10);
       if (!sabrSelection || !Number.isInteger(youtubeHeight) || youtubeHeight < 1 || youtubeHeight > 4320)
         return {ok: false, refreshRequired: true};
+      youtubeContext = {sender: valid.sender, videoId: candidate.youtube.videoId, format,
+        generation: capture.generation, current};
       const audioBytes = valid.found.audioSizes.get(sabrSelection.audioItag);
       const videoBytes = Number.isSafeInteger(format.videoBytes) && format.videoBytes > 0
         ? format.videoBytes : 0;
       const combined = videoBytes && audioBytes ? videoBytes + audioBytes : 0;
       candidate.totalBytes = Number.isSafeInteger(combined) ? combined : 0;
     }
-    media = {...candidate, youtubeSession: sabrSelection, youtubeHeight,
+    media = {...candidate, youtubeSession: sabrSelection, youtubeHeight, youtubeContext,
       title: valid.found.title, author: valid.found.author,
       thumbnailUrl: valid.found.thumbnailUrl, duration: valid.found.duration};
   }

@@ -62,16 +62,20 @@ typedef struct {
   IpcBrowserOfferState reported_state;
   uint64_t reported_bytes;
   char reported_status[24];
+  bool youtube_session;
+  uint32_t youtube_challenge;
 } HostOffer;
 
 static HostOffer g_offers[HOST_MAX_OFFERS];
 
 static IpcConnection g_event_daemon = IPC_INVALID_CONNECTION;
 static bool g_events_enabled;
+static bool g_youtube_context_enabled;
 static uint16_t g_event_daemon_version;
 static time_t g_event_retry_at;
 static unsigned char g_event_bytes[65536];
 static size_t g_event_used;
+static void drop_event_daemon(void);
 
 #ifdef _WIN32
 static bool sibling_executable(const char *name, char *out, size_t capacity) {
@@ -804,6 +808,11 @@ static bool handle_hello(const cJSON *root) {
                       "unsupported native messaging protocol");
 
   g_events_enabled = true;
+  const cJSON *capabilities_in = cJSON_GetObjectItemCaseSensitive(root, "capabilities");
+  const cJSON *capability;
+  cJSON_ArrayForEach(capability, capabilities_in)
+    if (cJSON_IsString(capability) && !strcmp(capability->valuestring, "youtube_context"))
+      g_youtube_context_enabled = true;
   uint16_t daemon_version = 0;
   if (ensure_daemon_running()) {
     IpcConnection daemon = ipc_client_connect_compatible(1000, &daemon_version);
@@ -904,6 +913,38 @@ static bool handle_batch(const cJSON *root) {
   return ok;
 }
 
+static void forward_youtube_context(cJSON *root) {
+  char request_id[IPC_BROWSER_REQUEST_ID_MAX];
+  if (!copy_field(root, "request_id", request_id, sizeof(request_id), true)) return;
+  HostOffer *slot = find_offer_slot(request_id);
+  const cJSON *challenge = cJSON_GetObjectItemCaseSensitive(root, "challenge");
+  if (!slot || !slot->youtube_challenge || !cJSON_IsNumber(challenge) ||
+      challenge->valuedouble != slot->youtube_challenge ||
+      !ipc_connection_valid(g_event_daemon)) return;
+
+  char url[2048], request[22000];
+  cJSON *reply = cJSON_CreateObject();
+  bool valid = reply && copy_field(root, "youtube_sabr_url", url, sizeof(url), false) &&
+      copy_field(root, "youtube_request", request, sizeof(request), false) &&
+      cJSON_AddNumberToObject(reply, "download_id", slot->offer.download_id) &&
+      cJSON_AddNumberToObject(reply, "challenge", slot->youtube_challenge) &&
+      cJSON_AddItemToObject(reply, "youtube_sabr_url", cJSON_CreateStringReference(url)) &&
+      cJSON_AddItemToObject(reply, "youtube_request", cJSON_CreateStringReference(request));
+  char *payload = valid ? cJSON_PrintUnformatted(reply) : NULL;
+  if (payload && strlen(payload) <= IPC_MAX_FRAME_SIZE) {
+    MsgHeader header = {.length = (uint32_t)strlen(payload), .type = MSG_YOUTUBE_CONTEXT_V1};
+    if (ipc_write_exact(g_event_daemon, &header, sizeof(header)) == 0 &&
+        ipc_write_exact(g_event_daemon, payload, header.length) == 0)
+      slot->youtube_challenge = 0;
+    else
+      drop_event_daemon();
+  }
+  clear_json(payload);
+  cJSON_Delete(reply);
+  clear_bytes(url, sizeof(url));
+  clear_bytes(request, sizeof(request));
+}
+
 static bool handle_message_impl(const char *json) {
   /* cJSON string values have no separate length; reject escaped NUL first. */
   for (const char *p = json; *p; p++) {
@@ -926,6 +967,12 @@ static bool handle_message_impl(const char *json) {
     bool ok = handle_hello(root);
     cJSON_Delete(root);
     return ok;
+  }
+  if (cJSON_IsString(type) && strcmp(type->valuestring, "youtube_context") == 0) {
+    forward_youtube_context(root);
+    clear_context_fields(root);
+    cJSON_Delete(root);
+    return true;
   }
   if (cJSON_IsString(type) && strcmp(type->valuestring, "set_site_exclusions") == 0) {
     bool ok = configure_exclusions(root);
@@ -1070,6 +1117,8 @@ static bool handle_message_impl(const char *json) {
   bool launch = slot->offer.offer_id != registered.offer_id &&
                 registered.state == IPC_BROWSER_WAITING;
   slot->offer = registered;
+  slot->youtube_session = has_youtube_session;
+  slot->youtube_challenge = 0;
   slot->reported_state = registered.state;
   slot->reported_bytes = 0;
   slot->reported_status[0] = '\0';
@@ -1196,6 +1245,21 @@ static bool connect_event_daemon(void) {
     g_event_retry_at = time(NULL) + 1;
     return true;
   }
+  if (version >= 25 && g_youtube_context_enabled) {
+    /* Older v25 daemons close an unknown request. Negotiate before subscribing
+     * to the regular events so the legacy connection still works. */
+    MsgHeader header = {.length = 0, .type = MSG_YOUTUBE_CONTEXT_SUBSCRIBE_V1};
+    uint8_t ready;
+    if (ipc_write_exact(daemon, &header, sizeof(header)) != 0 ||
+        ipc_read_exact(daemon, &ready, sizeof(ready)) != 0 || ready != IPC_RESULT_OK) {
+      ipc_client_disconnect(daemon);
+      daemon = ipc_client_connect_compatible(1000, &version);
+      if (!ipc_connection_valid(daemon)) {
+        g_event_retry_at = time(NULL) + 1;
+        return true;
+      }
+    }
+  }
   bool subscribed = ipc_send_subscribe_v2(daemon) == 0;
   if (subscribed && version >= 20) {
     MsgHeader header = {.length = 0, .type = MSG_BROWSER_OFFER_SUBSCRIBE_V1};
@@ -1256,6 +1320,8 @@ static bool consume_event_frames(void) {
                   header.length == sizeof(IpcProgressV2)) ||
                  (header.type == MSG_BROWSER_OFFER_EVENT_V1 &&
                   header.length == sizeof(IpcBrowserOffer)) ||
+                 (header.type == MSG_YOUTUBE_CONTEXT_NEEDED_V1 &&
+                  header.length == sizeof(IpcYoutubeContextChallenge)) ||
                  (header.type == MSG_STATUS_EVENT &&
                   header.length >= 12 && header.length <= IPC_MAX_FRAME_SIZE) ||
                  ((header.type == MSG_CONFIG_CHANGED_V1 ||
@@ -1276,6 +1342,19 @@ static bool consume_event_frames(void) {
       IpcBrowserOffer offer;
       memcpy(&offer, payload, sizeof(offer));
       ok = handle_offer_event(&offer);
+    } else if (header.type == MSG_YOUTUBE_CONTEXT_NEEDED_V1) {
+      IpcYoutubeContextChallenge request;
+      memcpy(&request, payload, sizeof(request));
+      HostOffer *slot = offer_by_download(request.download_id);
+      if (slot && slot->youtube_session) {
+        slot->youtube_challenge = request.challenge;
+        cJSON *reply = cJSON_CreateObject();
+        ok = reply && cJSON_AddStringToObject(reply, "type", "youtube_context_needed") &&
+            cJSON_AddStringToObject(reply, "request_id", slot->offer.request_id) &&
+            cJSON_AddNumberToObject(reply, "challenge", request.challenge) &&
+            native_send(reply);
+        cJSON_Delete(reply);
+      }
     }
     if (!ok) return false;
     g_event_used -= total;

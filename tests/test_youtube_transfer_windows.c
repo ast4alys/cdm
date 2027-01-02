@@ -97,7 +97,7 @@ int main(void) {
         !(flags & HANDLE_FLAG_INHERIT));
   CHECK(youtube_response_append(&response, ump, 1));
   CHECK(youtube_response_append(&response, ump + 1, len - 1));
-  CHECK(response.media_bytes == 12 && youtube_response_map(&response));
+  CHECK(youtube_response_map(&response));
   CHECK(youtube_process_ump(response.data, response.length, "fixture1234", &video, &audio));
   youtube_response_close(&response);
   CHECK(video.last_segment == 2 && audio.last_segment == 2 &&
@@ -130,7 +130,7 @@ int main(void) {
   segment(ump, &len, 4, 140, 3, "bad", true);
   segment(ump, &len, 5, 160, 3, "BAD", true);
   const char *error;
-  CHECK(!youtube_process_ump_ex(ump, len, "fixture1234", &video, &audio, &error) &&
+  CHECK(!youtube_process_ump_ex(ump, len, "fixture1234", &video, &audio, &error, NULL) &&
         strcmp(error, "YouTube returned overlapping segments for one track") == 0);
   CHECK(memcmp(&video, &saved_v, sizeof(video)) == 0 &&
         memcmp(&audio, &saved_a, sizeof(audio)) == 0);

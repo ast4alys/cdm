@@ -53,6 +53,11 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
             -Wl,--wrap=dash_discard_state)
     elseif(TEST_NAME STREQUAL test_file_io)
         target_link_options(${TEST_NAME} PRIVATE -Wl,--wrap=posix_fallocate -Wl,--wrap=pwrite)
+    elseif(TEST_NAME STREQUAL test_youtube_sabr AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(${TEST_NAME} PRIVATE CDM_TEST_SABR_TRANSFER)
+        target_link_options(${TEST_NAME} PRIVATE
+            -Wl,--wrap=curl_easy_setopt -Wl,--wrap=curl_easy_perform
+            -Wl,--wrap=curl_easy_getinfo -Wl,--wrap=ipc_request_youtube_context)
     elseif(TEST_NAME STREQUAL test_tray AND DOWNLOADMGR_ENABLE_TRAY
            AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
            AND TRAY_GIO_FOUND AND TRAY_MENU_FOUND)
